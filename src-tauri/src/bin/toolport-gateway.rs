@@ -1115,6 +1115,21 @@ impl ResourceSubscriptionTable {
             .is_some_and(|uris| uris.contains_key(uri))
     }
 
+    /// Every subscription `session` holds, with its origin, in address order.
+    fn subscriptions_of(&self, session: &str) -> Vec<(String, SubscriptionOrigin)> {
+        let mut held: Vec<(String, SubscriptionOrigin)> = self
+            .by_session
+            .get(session)
+            .map(|uris| {
+                uris.iter()
+                    .map(|(uri, origin)| (uri.clone(), origin.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        held.sort();
+        held
+    }
+
     /// The origin `session`'s subscription to `uri` rides on.
     fn origin_of(&self, session: &str, uri: &str) -> Option<&SubscriptionOrigin> {
         self.by_session.get(session).and_then(|uris| uris.get(uri))
@@ -9921,8 +9936,28 @@ fn listed_tools_current(record: &ListedTools, digest: &[u8; 32]) -> bool {
         == Some(digest)
 }
 
-fn notify_tools_changed(stdio: &SessionState, mcp_sessions: Option<&McpSessions>) {
-    notify_list_changed(stdio, mcp_sessions, "notifications/tools/list_changed");
+/// Every catalog may have changed: tell the stdio client and each session
+/// that can still see some server.
+fn notify_tools_changed(stdio: &SessionState, mcp_sessions: Option<&McpSessions>, reg: &Registry) {
+    let method = "notifications/tools/list_changed";
+    notify_list_changed(stdio, method);
+    let Some(sessions) = mcp_sessions else {
+        return;
+    };
+    let sessions: Vec<Arc<SessionState>> = sessions
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .values()
+        .cloned()
+        .collect();
+    let msg = json!({ "jsonrpc": "2.0", "method": method });
+    for session in sessions {
+        if session.takes_notifications()
+            && session_scope_now(reg, &session).is_none_or(|scope| !scope.is_empty())
+        {
+            push_scoped_notice(&session, &msg);
+        }
+    }
 }
 
 /// A shared downstream's catalog is visible to every session authorized for
@@ -9947,7 +9982,7 @@ fn notify_tools_changed_for_catalog_diff(
         &stdio.listed_tools,
         &listed_catalog_digest(current_router, current, None, &owners),
     ) {
-        notify_list_changed(stdio, None, "notifications/tools/list_changed");
+        notify_list_changed(stdio, "notifications/tools/list_changed");
     }
     let Some(sessions) = mcp_sessions else {
         return;
@@ -9970,7 +10005,14 @@ fn notify_tools_changed_for_catalog_diff(
         if !session.takes_notifications() {
             continue;
         }
-        let owner = session.owner.clone();
+        let owner = owner_now(reg, &session);
+        if owner
+            .as_ref()
+            .and_then(|owner| owner.scope.as_ref())
+            .is_some_and(Vec::is_empty)
+        {
+            continue;
+        }
         let (published_change, now) =
             *catalogs_by_scope.entry(owner.clone()).or_insert_with(|| {
                 let unscoped = || {
@@ -10038,7 +10080,7 @@ fn notify_tools_changed_for_catalog_diff(
         }
         scoped += 1;
         if let Some(json) = session.notification_json(&msg) {
-            if session.push_message(json, None) {
+            if session.push_notice(json) {
                 queued += 1;
             } else {
                 dropped += 1;
@@ -10102,15 +10144,15 @@ fn visible_changed_list(
 fn notify_list_changed_for_router_diff(
     stdio: &SessionState,
     mcp_sessions: Option<&McpSessions>,
-    previous: &Router,
-    current: &Router,
+    (previous, current): (&Router, &Router),
+    reg: &Registry,
     kind: ChangedListKind,
 ) {
     let method = match kind {
         ChangedListKind::Resources => "notifications/resources/list_changed",
         ChangedListKind::Prompts => "notifications/prompts/list_changed",
     };
-    notify_list_changed(stdio, None, method);
+    notify_list_changed(stdio, method);
     let Some(sessions) = mcp_sessions else {
         return;
     };
@@ -10126,7 +10168,7 @@ fn notify_list_changed_for_router_diff(
         if !session.takes_notifications() {
             continue;
         }
-        let scope = session.owner.as_ref().and_then(|owner| owner.scope.clone());
+        let scope = session_scope_now(reg, &session);
         let changed = *changed_by_scope.entry(scope.clone()).or_insert_with(|| {
             let allowed = scope.map(|scope| {
                 scope
@@ -10136,30 +10178,25 @@ fn notify_list_changed_for_router_diff(
             visible_changed_list(previous, allowed.as_ref(), kind)
                 != visible_changed_list(current, allowed.as_ref(), kind)
         });
-        if !changed {
-            continue;
-        }
-        if let Some(json) = session.notification_json(&msg) {
-            if !session.push_message(json, None) {
-                eprintln!("toolport: MCP session could not take a notification; dropped");
-            }
+        if changed {
+            push_scoped_notice(&session, &msg);
         }
     }
 }
 
-/// Announce `notifications/prompts/list_changed` after `hidePrompts` flipped for
-/// `servers`. The stdio client always hears it. An HTTP session hears it only when
+/// Announce `method` after something about `servers` changed, such as
+/// `hidePrompts` flipping. The stdio client always hears it. An HTTP session hears it only when
 /// its scope can see one of those servers (an unscoped session sees them all), so a
 /// client limited to other servers learns nothing about the toggle. Matching by
 /// server id also covers a daemon's `${ROOT}` servers, which only per-session
 /// rooted views hold and a base-router diff therefore cannot see.
-fn notify_prompts_changed_for_servers(
+fn notify_list_changed_for_servers(
     stdio: &SessionState,
     mcp_sessions: Option<&McpSessions>,
-    servers: &HashSet<String>,
+    reg: &Registry,
+    (servers, method): (&HashSet<String>, &str),
 ) {
-    let method = "notifications/prompts/list_changed";
-    notify_list_changed(stdio, None, method);
+    notify_list_changed(stdio, method);
     let Some(sessions) = mcp_sessions else {
         return;
     };
@@ -10174,21 +10211,20 @@ fn notify_prompts_changed_for_servers(
         if !session.takes_notifications() {
             continue;
         }
-        let in_scope = match session
-            .owner
-            .as_ref()
-            .and_then(|owner| owner.scope.as_ref())
+        if session_scope_now(reg, &session)
+            .is_none_or(|scope| scope.iter().any(|id| servers.contains(id)))
         {
-            Some(scope) => scope.iter().any(|id| servers.contains(id)),
-            None => true,
-        };
-        if !in_scope {
-            continue;
+            push_scoped_notice(&session, &msg);
         }
-        if let Some(json) = session.notification_json(&msg) {
-            if !session.push_message(json, None) {
-                eprintln!("toolport: MCP session could not take a notification; dropped");
-            }
+    }
+}
+
+/// Queue a list-changed notice for one session behind the updates it is
+/// already waiting for.
+fn push_scoped_notice(session: &Arc<SessionState>, msg: &Value) {
+    if let Some(json) = session.notification_json(msg) {
+        if !session.push_notice(json) {
+            eprintln!("toolport: MCP session could not take a notification; dropped");
         }
     }
 }
@@ -10294,23 +10330,19 @@ fn drain_stdio_deferred(stdio: &SessionState) {
     }
 }
 
-/// Emit a bare JSON-RPC `list_changed` notification to the client so it re-fetches
-/// the named list. Used for resources/prompts (which have no persisted cache) and,
-/// via `notify_tools_changed`, for tools. Writes stdio once the peer has
-/// handshaked; when HTTP MCP sessions are present, also fans the same notification
-/// over every live session's SSE queue (SOU-328) so streamable-HTTP clients see
-/// list changes.
+/// Emit a bare JSON-RPC `list_changed` notification to the stdio client so it
+/// re-fetches the named list, once the peer has handshaked. HTTP sessions hear
+/// it from the scoped fanouts above, each checked against the session's current
+/// scope.
 ///
 /// Before the handshake the stdio copy is queued rather than written: see
 /// [`SessionState::stdio_client_ready`] for why putting it on the wire early breaks
-/// the client
-/// that is still on its way to sending `initialize`. The HTTP fanout is not gated
-/// - an MCP session only exists after that session initialized.
+/// the client that is still on its way to sending `initialize`.
 ///
 /// `stdio` is the gateway's stdio client session. Both the sink it writes to and
 /// the protocol era that decides whether it may write at all are session state,
 /// so one owner holds them instead of two process-wide flags.
-fn notify_list_changed(stdio: &SessionState, mcp_sessions: Option<&McpSessions>, method: &str) {
+fn notify_list_changed(stdio: &SessionState, method: &str) {
     if let Some(stdout) = stdio.stdio_stdout() {
         if !stdio.is_modern_upstream() {
             let ready = {
@@ -10331,15 +10363,12 @@ fn notify_list_changed(stdio: &SessionState, mcp_sessions: Option<&McpSessions>,
             }
         }
     }
-    if let Some(sessions) = mcp_sessions {
-        let msg = json!({ "jsonrpc": "2.0", "method": method });
-        fanout_mcp_notification(sessions, &msg);
-    }
 }
 
 /// Queue a server→client JSON-RPC notification on every non-expired MCP session
 /// (SOU-328). Best-effort: a session that cannot take the message drops its copy
 /// and the rest continue, so one stuck client cannot block the others.
+#[cfg(test)]
 fn fanout_mcp_notification(mcp_sessions: &McpSessions, msg: &Value) {
     let sessions: Vec<Arc<SessionState>> = mcp_sessions
         .lock()
@@ -10394,53 +10423,65 @@ fn deliver_resource_updated(
         }
         addressed
     };
+    let origin = SubscriptionOrigin::new(producer, uri);
     for (client_uri, targets) in addressed {
         deliver_resource_update_to(
             stdio,
             mcp_sessions,
             &client_uri,
             targets,
-            (registry, producer),
+            (registry, subs, &origin),
         );
     }
 }
 
-/// Whether `server` is inside the scope a session was minted with.
-fn minted_scope_admits(owner: Option<&McpSessionOwner>, server: &str) -> bool {
-    owner
-        .and_then(|owner| owner.scope.as_ref())
-        .is_none_or(|scope| scope.iter().any(|id| id == server))
-}
-
-/// Whether a session minted for `owner` may still receive traffic from
-/// `server`: the server is inside the scope the session was minted with, and
-/// inside its identity's scope under the current registry. A client whose
-/// profile was narrowed, or that was removed, stops receiving at once rather
-/// than when its session next makes a request.
-fn session_admits(reg: &Registry, session: &SessionState, server: &str) -> bool {
-    let owner = session.owner.as_ref();
-    if !minted_scope_admits(owner, server) {
-        return false;
-    }
-    let Some(owner) = owner else {
-        return true;
-    };
-    let enabled = |profile: &str| {
+/// The servers a session may hear from now: the scope it was minted with,
+/// narrowed to its identity's scope under the current registry. `None` is
+/// every server; a removed client has an empty scope. A client whose profile
+/// was narrowed, or that was removed, stops receiving at once rather than when
+/// its session next makes a request.
+fn session_scope_now(reg: &Registry, session: &SessionState) -> Option<Vec<String>> {
+    let owner = session.owner.as_ref()?;
+    let enabled = |profile: &str| -> Vec<String> {
         reg.enabled_servers_for(profile)
             .iter()
-            .any(|entry| entry.id == server)
+            .map(|entry| entry.id.clone())
+            .collect()
     };
-    if let Some(client) = owner.identity.strip_prefix("client:") {
-        return reg
-            .http_clients
-            .iter()
-            .find(|entry| entry.id == client)
-            .is_some_and(|client| client.profile.trim().is_empty() || enabled(&client.profile));
-    }
-    if let Some(client_id) = owner.identity.strip_prefix("adapter:") {
-        return enabled(&adapter_current_profile(reg, session, client_id));
-    }
-    true
+    let current = if let Some(client) = owner.identity.strip_prefix("client:") {
+        match reg.http_clients.iter().find(|entry| entry.id == client) {
+            None => Some(Vec::new()),
+            Some(client) if client.profile.trim().is_empty() => None,
+            Some(client) => Some(enabled(&client.profile)),
+        }
+    } else if let Some(client_id) = owner.identity.strip_prefix("adapter:") {
+        Some(enabled(&adapter_current_profile(reg, session, client_id)))
+    } else {
+        None
+    };
+    let mut scope = match (owner.scope.clone(), current) {
+        (None, current) => current?,
+        (Some(minted), None) => minted,
+        (Some(minted), Some(current)) => minted
+            .into_iter()
+            .filter(|server| current.contains(server))
+            .collect(),
+    };
+    scope.sort();
+    scope.dedup();
+    Some(scope)
+}
+
+/// The session's owner with its scope as [`session_scope_now`] decides it.
+fn owner_now(reg: &Registry, session: &SessionState) -> Option<McpSessionOwner> {
+    let mut owner = session.owner.clone()?;
+    owner.scope = session_scope_now(reg, session);
+    Some(owner)
+}
+
+/// Whether a session may still receive traffic from `server`.
+fn session_admits(reg: &Registry, session: &SessionState, server: &str) -> bool {
+    session_scope_now(reg, session).is_none_or(|scope| scope.iter().any(|id| id == server))
 }
 
 /// The launch context an adapter session's profile resolves from.
@@ -10477,7 +10518,11 @@ fn deliver_resource_update_to(
     mcp_sessions: &McpSessions,
     uri: &str,
     targets: Vec<String>,
-    (registry, producer): (&Arc<Mutex<Registry>>, &str),
+    (registry, subs, origin): (
+        &Arc<Mutex<Registry>>,
+        &Arc<Mutex<ResourceSubscriptionTable>>,
+        &SubscriptionOrigin,
+    ),
 ) {
     if targets.is_empty() {
         return;
@@ -10506,178 +10551,257 @@ fn deliver_resource_update_to(
             let _ = write_json_line(&mut *out, &msg);
         }
     }
-    if !session_ids.is_empty() {
-        let targets: Vec<Arc<SessionState>> = {
-            let sessions = mcp_sessions
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            session_ids
-                .iter()
-                .filter_map(|sid| sessions.get(sid).cloned())
-                .collect()
-        };
-        // This runs on the producer's reader thread, so it never waits on the
-        // registry lock: a holder that is itself waiting on this server would
-        // deadlock. When the lock is busy, or earlier updates are still waiting
-        // for it, the update waits too and is checked against the registry
-        // once it is free. Authorization the registry no longer grants is
-        // never used, and nothing is lost to contention.
-        let deferred = DeferredUpdates::global();
-        let reg = if deferred.is_idle() {
-            match registry.try_lock() {
-                Ok(reg) => Some(reg),
-                Err(std::sync::TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
-                Err(std::sync::TryLockError::WouldBlock) => None,
-            }
-        } else {
-            None
-        };
-        let Some(reg) = reg else {
-            deferred.defer(registry, targets, producer, uri, &msg);
-            return;
-        };
-        let admitted: Vec<Arc<SessionState>> = targets
+    let targets: Vec<(String, Arc<SessionState>)> = {
+        let sessions = mcp_sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        session_ids
             .into_iter()
-            .filter(|session| session_admits(&reg, session, producer))
-            .collect();
-        drop(reg);
-        for session in admitted {
-            push_resource_update(&session, &msg);
-        }
-    }
-}
-
-/// Write one `notifications/resources/updated` to a session that may have it.
-fn push_resource_update(session: &SessionState, msg: &Value) {
-    if !session.takes_notifications() {
-        return;
-    }
-    let Some(json) = session.notification_json(msg) else {
-        return;
+            .filter_map(|sid| sessions.get(&sid).cloned().map(|session| (sid, session)))
+            .collect()
     };
-    if !session.push_message(json, None) {
-        eprintln!("toolport: MCP session could not take resources/updated; dropped");
+    for (session_id, session) in targets {
+        session.offer_update(PendingUpdate {
+            registry: Arc::clone(registry),
+            subs: Arc::clone(subs),
+            session_id,
+            client_uri: uri.to_string(),
+            origin: origin.clone(),
+        });
     }
 }
 
-/// One `resources/updated` waiting for the registry before it is checked.
-struct DeferredUpdate {
+/// One `resources/updated` for a session, with what it must still be true
+/// of when it is delivered: the session holds this subscription, on this
+/// origin, and may see its server.
+struct PendingUpdate {
     registry: Arc<Mutex<Registry>>,
-    session: Arc<SessionState>,
-    producer: String,
-    uri: String,
-    msg: Value,
+    subs: Arc<Mutex<ResourceSubscriptionTable>>,
+    session_id: String,
+    client_uri: String,
+    origin: SubscriptionOrigin,
 }
 
-/// Updates that arrived while the registry was busy. They are delivered in
-/// arrival order, each checked against the registry as it is when the lock
-/// comes free, by one drainer thread that runs only while the queue is
-/// non-empty. A repeat of an update already waiting for the same session
-/// is folded into it, which keeps the queue bounded by live subscriptions.
-#[derive(Default)]
-struct DeferredUpdates {
-    queue: Mutex<DeferredQueue>,
+impl PendingUpdate {
+    fn still_holds(&self, reg: &Registry, session: &SessionState) -> bool {
+        session_admits(reg, session, &self.origin.owner)
+            && self
+                .subs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .origin_of(&self.session_id, &self.client_uri)
+                == Some(&self.origin)
+    }
+
+    fn message(&self) -> Value {
+        json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/resources/updated",
+            "params": { "uri": self.client_uri }
+        })
+    }
+}
+
+/// What a session's notification queue holds while an update waits for the
+/// registry. Everything sent to the session after that update waits behind
+/// it, so nothing overtakes it.
+enum Notice {
+    Update(PendingUpdate),
+    /// A notification already checked and rendered for this session.
+    Ready(String),
+    /// More updates waited than the queue keeps: on delivery, every
+    /// subscription the session still holds is reported updated.
+    Resync {
+        registry: Arc<Mutex<Registry>>,
+        subs: Arc<Mutex<ResourceSubscriptionTable>>,
+        session_id: String,
+    },
 }
 
 #[derive(Default)]
-struct DeferredQueue {
-    items: std::collections::VecDeque<DeferredUpdate>,
+struct NoticeQueue {
+    items: VecDeque<Notice>,
     draining: bool,
 }
 
-/// Hard ceiling on waiting updates, beyond the per-session folding.
-const MAX_DEFERRED_UPDATES: usize = 4096;
+/// Updates one session keeps waiting before they turn into one resync.
+/// Repeats for one address fold together, so this counts distinct
+/// subscriptions.
+const MAX_WAITING_NOTICES: usize = 256;
 
-impl DeferredUpdates {
-    fn global() -> &'static DeferredUpdates {
-        static DEFERRED: OnceLock<DeferredUpdates> = OnceLock::new();
-        DEFERRED.get_or_init(DeferredUpdates::default)
-    }
-
-    fn lock(&self) -> std::sync::MutexGuard<'_, DeferredQueue> {
-        self.queue
+impl SessionState {
+    fn notices(&self) -> std::sync::MutexGuard<'_, NoticeQueue> {
+        self.notices
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Whether nothing is waiting, so a new update may go straight out
-    /// without overtaking an earlier one.
-    fn is_idle(&self) -> bool {
-        let queue = self.lock();
-        queue.items.is_empty() && !queue.draining
+    /// Deliver `update` now if nothing is waiting and the registry is free,
+    /// or queue it. This runs on the producer's reader thread, so it never
+    /// waits on the registry: a holder waiting on this server would
+    /// deadlock. A queued update is checked when the registry is free, so
+    /// authorization the registry no longer grants is never used.
+    fn offer_update(self: &Arc<Self>, update: PendingUpdate) {
+        let mut queue = self.notices();
+        if queue.items.is_empty() && !queue.draining {
+            let reg = match update.registry.try_lock() {
+                Ok(reg) => Some(reg),
+                Err(std::sync::TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
+                Err(std::sync::TryLockError::WouldBlock) => None,
+            };
+            if let Some(reg) = reg {
+                if update.still_holds(&reg, self) {
+                    self.push_notice_now(&update.message());
+                }
+                return;
+            }
+        }
+        let waiting = queue.items.iter().any(|notice| {
+            matches!(notice, Notice::Update(queued)
+                if queued.client_uri == update.client_uri && queued.origin == update.origin)
+        });
+        if !waiting {
+            self.enqueue(&mut queue, Notice::Update(update));
+        }
     }
 
-    fn defer(
-        &'static self,
-        registry: &Arc<Mutex<Registry>>,
-        sessions: Vec<Arc<SessionState>>,
-        producer: &str,
-        uri: &str,
-        msg: &Value,
-    ) {
-        let mut queue = self.lock();
-        for session in sessions {
-            let waiting = queue.items.iter().any(|item| {
-                Arc::ptr_eq(&item.session, &session)
-                    && item.producer == producer
-                    && item.msg == *msg
-            });
-            if waiting {
-                continue;
-            }
-            if queue.items.len() >= MAX_DEFERRED_UPDATES {
-                eprintln!("toolport: too many resources/updated waiting for the registry; dropped");
-                break;
-            }
-            queue.items.push_back(DeferredUpdate {
-                registry: Arc::clone(registry),
-                session,
-                producer: producer.to_string(),
-                uri: uri.to_string(),
-                msg: msg.clone(),
-            });
+    /// Send a rendered notification, behind any update waiting for this
+    /// session.
+    fn push_notice(self: &Arc<Self>, json: String) -> bool {
+        let mut queue = self.notices();
+        if queue.items.is_empty() && !queue.draining {
+            return self.push_message(json, None);
         }
-        if queue.draining || queue.items.is_empty() {
+        let waiting = queue
+            .items
+            .iter()
+            .any(|notice| matches!(notice, Notice::Ready(queued) if *queued == json));
+        if !waiting {
+            self.enqueue(&mut queue, Notice::Ready(json));
+        }
+        true
+    }
+
+    fn push_notice_now(&self, msg: &Value) {
+        if !self.takes_notifications() {
+            return;
+        }
+        if let Some(json) = self.notification_json(msg) {
+            if !self.push_message(json, None) {
+                eprintln!("toolport: MCP session could not take resources/updated; dropped");
+            }
+        }
+    }
+
+    fn enqueue(self: &Arc<Self>, queue: &mut NoticeQueue, notice: Notice) {
+        if queue.items.len() >= MAX_WAITING_NOTICES {
+            // Too much is waiting: the waiting updates become one resync,
+            // where the first of them was, which reports every subscription
+            // still held when it is delivered, this update's included.
+            let mut kept = VecDeque::with_capacity(queue.items.len());
+            let mut resync = false;
+            for queued in queue.items.drain(..) {
+                match queued {
+                    Notice::Update(update) if !resync => {
+                        resync = true;
+                        kept.push_back(Notice::Resync {
+                            registry: update.registry,
+                            subs: update.subs,
+                            session_id: update.session_id,
+                        });
+                    }
+                    Notice::Update(_) => {}
+                    Notice::Resync { .. } if resync => {}
+                    other => {
+                        resync |= matches!(other, Notice::Resync { .. });
+                        kept.push_back(other);
+                    }
+                }
+            }
+            queue.items = kept;
+            if resync && matches!(notice, Notice::Update(_)) {
+                return self.start_draining(queue);
+            }
+        }
+        queue.items.push_back(notice);
+        self.start_draining(queue);
+    }
+
+    fn start_draining(self: &Arc<Self>, queue: &mut NoticeQueue) {
+        if queue.draining {
             return;
         }
         queue.draining = true;
-        drop(queue);
+        let session = Arc::clone(self);
         let spawned = std::thread::Builder::new()
-            .name("toolport-deferred-updates".to_string())
-            .spawn(move || self.drain());
+            .name("toolport-session-notices".to_string())
+            .spawn(move || session.drain_notices());
         if spawned.is_err() {
-            eprintln!("toolport: could not start the resources/updated drainer; retrying on the next update");
-            self.lock().draining = false;
+            eprintln!("toolport: could not start a session notification drainer; retrying on the next one");
+            queue.draining = false;
         }
     }
 
-    /// Deliver every waiting update, then stop.
-    fn drain(&self) {
+    /// Deliver everything waiting, in order, then stop. A closed session's
+    /// queue is dropped.
+    fn drain_notices(self: Arc<Self>) {
         loop {
-            let item = {
-                let mut queue = self.lock();
+            let notice = {
+                let mut queue = self.notices();
+                if !self.takes_notifications() {
+                    queue.items.clear();
+                }
                 match queue.items.pop_front() {
-                    Some(item) => item,
+                    Some(notice) => notice,
                     None => {
                         queue.draining = false;
                         return;
                     }
                 }
             };
-            let admitted = {
-                let reg = item
-                    .registry
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                session_admits(&reg, &item.session, &item.producer)
-            };
-            if admitted {
-                push_resource_update(&item.session, &item.msg);
-            } else {
-                eprintln!(
-                    "toolport: resources/updated for '{}' from '{}' withheld; the session no longer has that server",
-                    item.uri, item.producer
-                );
+            match notice {
+                Notice::Ready(json) => {
+                    if !self.push_message(json, None) {
+                        eprintln!("toolport: MCP session could not take a notification; dropped");
+                    }
+                }
+                Notice::Update(update) => {
+                    let reg = update
+                        .registry
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let holds = update.still_holds(&reg, &self);
+                    drop(reg);
+                    if holds {
+                        self.push_notice_now(&update.message());
+                    }
+                }
+                Notice::Resync {
+                    registry,
+                    subs,
+                    session_id,
+                } => {
+                    let reg = registry
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let held: Vec<(String, SubscriptionOrigin)> = subs
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .subscriptions_of(&session_id);
+                    let admitted: Vec<String> = held
+                        .into_iter()
+                        .filter(|(_, origin)| session_admits(&reg, &self, &origin.owner))
+                        .map(|(uri, _)| uri)
+                        .collect();
+                    drop(reg);
+                    for uri in admitted {
+                        self.push_notice_now(&json!({
+                            "jsonrpc": "2.0",
+                            "method": "notifications/resources/updated",
+                            "params": { "uri": uri }
+                        }));
+                    }
+                }
             }
         }
     }
@@ -11887,16 +12011,29 @@ fn reconcile_to_checked(
         .clone();
     let retry_capture =
         integrity::definition_reviews_need_capture(profile, &current.integrity_candidate_names());
-    reconcile_to_with(router, stdio, mcp_sessions, want, retry_capture, |next| {
-        let tools = next.shared_tools();
-        requarantine_if_needed(registry, next, tools, profile);
-    })
+    let reg = registry
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    reconcile_to_with(
+        router,
+        stdio,
+        mcp_sessions,
+        &reg,
+        want,
+        retry_capture,
+        |next| {
+            let tools = next.shared_tools();
+            requarantine_if_needed(registry, next, tools, profile);
+        },
+    )
 }
 
 fn reconcile_to_with(
     router: &Arc<Mutex<Arc<Router>>>,
     stdio: &SessionState,
     mcp_sessions: Option<&McpSessions>,
+    reg: &Registry,
     want: BTreeSet<String>,
     retry_capture: bool,
     gate: impl Fn(&mut Router),
@@ -11924,7 +12061,7 @@ fn reconcile_to_with(
         *live = Arc::new(next);
         drop(live);
         glog("quarantine set changed on disk; checked restored definitions before re-filtering exposed tools");
-        notify_tools_changed(stdio, mcp_sessions);
+        notify_tools_changed(stdio, mcp_sessions, reg);
         return true;
     }
     // A racing writer wins. Keep its live router and retry on the next watcher tick;
@@ -11994,7 +12131,15 @@ fn reconcile_to(
     mcp_sessions: Option<&McpSessions>,
     want: BTreeSet<String>,
 ) -> bool {
-    reconcile_to_with(router, stdio, mcp_sessions, want, false, |_| {})
+    reconcile_to_with(
+        router,
+        stdio,
+        mcp_sessions,
+        &Registry::default(),
+        want,
+        false,
+        |_| {},
+    )
 }
 
 /// A fail-closed catalog serves nothing, so the last-good cache must go too
@@ -12148,7 +12293,7 @@ impl HostState {
         });
         if router_is_fail_closed(router) {
             clear_catalog_for_fail_closed(cached_tools, profile);
-            notify_tools_changed(stdio, mcp_sessions);
+            notify_tools_changed(stdio, mcp_sessions, &self.registry_now());
             return;
         }
         if !tools.is_empty() {
@@ -12197,11 +12342,7 @@ impl HostState {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clone();
-            let reg = self
-                .registry
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clone();
+            let reg = self.registry_now();
             notify_tools_changed_for_catalog_diff(
                 stdio,
                 mcp_sessions,
@@ -12213,7 +12354,7 @@ impl HostState {
                 previous_adapter_tools,
             );
         } else {
-            notify_tools_changed(stdio, mcp_sessions);
+            notify_tools_changed(stdio, mcp_sessions, &self.registry_now());
         }
         gateway_memory::request(tools.len());
     }
@@ -12510,7 +12651,12 @@ struct WatchLoopState {
     last_mtime: Option<SystemTime>,
     /// Router-relevant slice of the last applied registry (excludes team metadata).
     last_relevant: Value,
+    /// What each server declared, and whether that was confirmed, at the
+    /// last tick.
+    last_declarations: Declarations,
 }
+
+type Declarations = HashMap<String, (bool, Arc<serde_json::Map<String, Value>>)>;
 
 impl WatchLoopState {
     fn new(host: &HostState) -> Self {
@@ -12524,6 +12670,11 @@ impl WatchLoopState {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner),
             ),
+            last_declarations: host
+                .router
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .declarations(),
         }
     }
 }
@@ -12695,8 +12846,8 @@ fn adopt_reconnected_servers(
         notify_list_changed_for_router_diff(
             stdio,
             Some(&host.mcp_sessions),
-            &previous_router,
-            &current,
+            (&previous_router, &current),
+            &host.registry_now(),
             ChangedListKind::Resources,
         );
     }
@@ -12704,8 +12855,8 @@ fn adopt_reconnected_servers(
         notify_list_changed_for_router_diff(
             stdio,
             Some(&host.mcp_sessions),
-            &previous_router,
-            &current,
+            (&previous_router, &current),
+            &host.registry_now(),
             ChangedListKind::Prompts,
         );
     }
@@ -12727,6 +12878,45 @@ fn adopt_reconnected_servers(
     );
     eprintln!("toolport: {msg}");
     glog(&msg);
+}
+
+/// Tell clients when a server's skills declaration is confirmed by a live
+/// connection or changes, so one that cached discovery or a listing while it
+/// was unconfirmed reads it again. Skills ride on resources, so the notice
+/// is `resources/list_changed`, sent to sessions that may see the server.
+fn announce_skills_declarations(
+    host: &HostState,
+    stdio: &SessionState,
+    state: &mut WatchLoopState,
+) {
+    let now = host
+        .router
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .declarations();
+    let declares = |entry: Option<&(bool, Arc<serde_json::Map<String, Value>>)>| {
+        entry.is_some_and(|(_, extensions)| {
+            extensions.contains_key(conduit_lib::mcp_skills::EXTENSION)
+        })
+    };
+    let changed: HashSet<String> = now
+        .keys()
+        .chain(state.last_declarations.keys())
+        .filter(|server| {
+            let (before, after) = (state.last_declarations.get(*server), now.get(*server));
+            before != after && (declares(before) || declares(after))
+        })
+        .cloned()
+        .collect();
+    state.last_declarations = now;
+    if !changed.is_empty() {
+        notify_list_changed_for_servers(
+            stdio,
+            Some(&host.mcp_sessions),
+            &host.registry_now(),
+            (&changed, "notifications/resources/list_changed"),
+        );
+    }
 }
 
 /// One iteration of the registry watcher (no sleep).
@@ -12794,6 +12984,7 @@ fn watch_tick(
         host.invalidate_root_views();
         host.invalidate_tool_scope_views();
     }
+    announce_skills_declarations(host, stdio, state);
     // A live downstream server that changed its own tool set (sent
     // tools/list_changed) sets this. Swap before acting so a notification
     // arriving mid-refresh is caught on the next tick rather than lost.
@@ -12918,9 +13109,14 @@ fn watch_tick(
         if policy_changed {
             host.invalidate_root_views();
             host.invalidate_tool_scope_views();
-            notify_tools_changed(stdio, mcp_sessions);
+            notify_tools_changed(stdio, mcp_sessions, &new_reg);
             if !prompts_toggled.is_empty() {
-                notify_prompts_changed_for_servers(stdio, mcp_sessions, &prompts_toggled);
+                notify_list_changed_for_servers(
+                    stdio,
+                    mcp_sessions,
+                    &new_reg,
+                    (&prompts_toggled, "notifications/prompts/list_changed"),
+                );
             }
             glog("registry policy changed; enforcing it on live connections");
             eprintln!("toolport: registry policy changed; enforcing it on live connections");
@@ -13086,8 +13282,8 @@ fn watch_tick(
             notify_list_changed_for_router_diff(
                 stdio,
                 mcp_sessions,
-                &previous,
-                &current,
+                (&previous, &current),
+                &host.registry_now(),
                 ChangedListKind::Resources,
             );
             eprintln!("toolport: downstream resources/list_changed, refreshed + sent");
@@ -13114,8 +13310,8 @@ fn watch_tick(
             notify_list_changed_for_router_diff(
                 stdio,
                 mcp_sessions,
-                &previous,
-                &current,
+                (&previous, &current),
+                &host.registry_now(),
                 ChangedListKind::Prompts,
             );
             eprintln!("toolport: downstream prompts/list_changed, refreshed + sent");
@@ -13436,6 +13632,14 @@ struct HostState {
 }
 
 impl HostState {
+    /// The registry as published now.
+    fn registry_now(&self) -> Registry {
+        self.registry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
     fn http_service_lease_active(&self) -> bool {
         self.http_service_lease
             .lock()
@@ -13576,12 +13780,15 @@ impl HostState {
             let Some(view) = old_views.get(&keys) else {
                 continue;
             };
+            let Some(current) = owner_now(&reg, session) else {
+                continue;
+            };
             for &kind in &kinds {
                 before.push((
                     Arc::clone(session),
                     keys.clone(),
                     kind,
-                    visible_root_list(view, owner, &reg, kind),
+                    visible_root_list(view, &current, &reg, kind),
                 ));
             }
         }
@@ -13636,10 +13843,13 @@ impl HostState {
             if !session.takes_notifications() {
                 continue;
             }
-            let (Some(owner), Some(view)) = (session.owner.as_ref(), committed.get(&keys)) else {
+            let (Some(owner), Some(view)) = (owner_now(&reg, &session), committed.get(&keys))
+            else {
                 continue;
             };
-            if prior == visible_root_list(view, owner, &reg, kind) {
+            if owner.scope.as_ref().is_some_and(Vec::is_empty)
+                || prior == visible_root_list(view, &owner, &reg, kind)
+            {
                 continue;
             }
             let method = if kind == downstream::change::TOOLS {
@@ -13649,12 +13859,7 @@ impl HostState {
             } else {
                 "notifications/prompts/list_changed"
             };
-            let msg = json!({ "jsonrpc": "2.0", "method": method });
-            if let Some(json) = session.notification_json(&msg) {
-                if !session.push_message(json, None) {
-                    eprintln!("toolport: MCP session could not take a root catalog notification");
-                }
-            }
+            push_scoped_notice(&session, &json!({ "jsonrpc": "2.0", "method": method }));
         }
     }
 
@@ -15231,6 +15436,8 @@ struct SessionState {
     /// Delivery and cleanup resolve the adapter's current profile from these
     /// and the registry, never from the profile captured at minting.
     adapter_launch: Mutex<AdapterLaunch>,
+    /// Notifications waiting behind an update that waits for the registry.
+    notices: Mutex<NoticeQueue>,
     root_refreshing: AtomicBool,
     root_refreshed: AtomicBool,
     /// The stdio client's progress hand-off, created on first use: one writer
@@ -15319,6 +15526,7 @@ impl SessionState {
             client_cwd: Mutex::new(None),
             client_root_override: Mutex::new(None),
             adapter_launch: Mutex::new(AdapterLaunch::default()),
+            notices: Mutex::new(NoticeQueue::default()),
             root_refreshing: AtomicBool::new(false),
             root_refreshed: AtomicBool::new(false),
             stdio_progress: OnceLock::new(),
@@ -15620,6 +15828,11 @@ impl SessionState {
         }
         self.cancellations.close();
         self.closed.store(true, Ordering::SeqCst);
+        self.notices
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .items
+            .clear();
         self.wait.1.notify_all();
     }
 
@@ -16631,7 +16844,11 @@ fn finish_self_heal_build(
             .server_count(),
         tools.len()
     ));
-    notify_tools_changed(&state.stdio_upstream, Some(&state.mcp_sessions));
+    notify_tools_changed(
+        &state.stdio_upstream,
+        Some(&state.mcp_sessions),
+        &state.registry_now(),
+    );
 }
 
 /// Finish the startup background build: publish the freshly built router through the
@@ -16722,7 +16939,7 @@ fn finish_startup_build(
     if let Some(tools) = persisted_tools {
         save_tool_cache(&tools, profile);
     }
-    notify_tools_changed(stdio, Some(&host.mcp_sessions));
+    notify_tools_changed(stdio, Some(&host.mcp_sessions), &host.registry_now());
     glog(&format!(
         "background build: initial catalog announced; servers={}",
         serde_json::to_string(&announced_servers).unwrap()
@@ -25273,7 +25490,11 @@ mod tests {
         };
         let tools_changed = "notifications/tools/list_changed".to_string();
 
-        notify_tools_changed(&state.stdio_upstream, Some(&state.mcp_sessions));
+        notify_tools_changed(
+            &state.stdio_upstream,
+            Some(&state.mcp_sessions),
+            &state.registry_now(),
+        );
         assert!(methods(&session).contains(&tools_changed));
         assert!(!methods(&lifetime).contains(&tools_changed));
 
@@ -40209,8 +40430,8 @@ mod tests {
 
         // The background build lands while the client is still starting up. Twice,
         // because a ${ROOT} rebuild follows the cold build in a real session.
-        notify_list_changed(&stdio, None, method);
-        notify_list_changed(&stdio, None, method);
+        notify_list_changed(&stdio, method);
+        notify_list_changed(&stdio, method);
         assert_eq!(
             deferred_count(&stdio, method),
             1,
@@ -40239,7 +40460,7 @@ mod tests {
 
         // From here it goes straight out with nothing queued.
         let after = "notifications/toolport-test-handshake/after";
-        notify_list_changed(&stdio, None, after);
+        notify_list_changed(&stdio, after);
         assert_eq!(deferred_count(&stdio, after), 0);
 
         // A second release must not re-drain or re-announce.
@@ -40265,7 +40486,7 @@ mod tests {
         let method = "notifications/toolport-test-initorder/list_changed";
 
         // The opening request has been read, but no reply has been written.
-        notify_list_changed(&stdio, None, method);
+        notify_list_changed(&stdio, method);
         assert_eq!(deferred_count(&stdio, method), 1);
 
         // The pipelined follow-up marks the peer ready on the reader thread.
@@ -40278,7 +40499,7 @@ mod tests {
         );
         // And a notification arriving in this window must not slip out either.
         let during = "notifications/toolport-test-initorder/during";
-        notify_list_changed(&stdio, None, during);
+        notify_list_changed(&stdio, during);
         assert_eq!(deferred_count(&stdio, during), 1);
 
         // The worker writes the reply; now the queue may go.
@@ -40304,7 +40525,7 @@ mod tests {
         let method = "notifications/toolport-test-modern/list_changed";
 
         // Queued while the peer's version was still unknown.
-        notify_list_changed(&stdio, None, method);
+        notify_list_changed(&stdio, method);
         assert_eq!(deferred_count(&stdio, method), 1);
 
         // Its first post-`initialize` message declares the modern version, which
@@ -40320,7 +40541,7 @@ mod tests {
 
         // And nothing new is banked for it either.
         let later = "notifications/toolport-test-modern/later";
-        notify_list_changed(&stdio, None, later);
+        notify_list_changed(&stdio, later);
         assert_eq!(deferred_count(&stdio, later), 0);
     }
 
@@ -43219,6 +43440,7 @@ mod tests {
         let mut state = WatchLoopState {
             last_mtime: None,
             last_relevant: json!({}),
+            last_declarations: Default::default(),
         };
 
         // One host whose fields are this test's own handles, so the tick
@@ -43293,6 +43515,7 @@ mod tests {
         let mut state = WatchLoopState {
             last_mtime: None,
             last_relevant: json!({}),
+            last_declarations: Default::default(),
         };
 
         let watch_host = host_from_parts(
@@ -43365,6 +43588,7 @@ mod tests {
         let mut state = WatchLoopState {
             last_mtime: None,
             last_relevant: router_relevant(&live),
+            last_declarations: Default::default(),
         };
         let server_handler: ServerRequestHandler = Arc::new(|_| None);
         let router = router_with_registry_policy(&live);
@@ -43451,10 +43675,14 @@ mod tests {
             ("elsewhere".into(), Arc::clone(&elsewhere)),
         ]);
         let stdio = test_stdio_session();
-        notify_prompts_changed_for_servers(
+        notify_list_changed_for_servers(
             &stdio,
             Some(&sessions),
-            &HashSet::from(["rooted".to_string()]),
+            &Registry::default(),
+            (
+                &HashSet::from(["rooted".to_string()]),
+                "notifications/prompts/list_changed",
+            ),
         );
         assert_eq!(rooted.outbound.lock().unwrap().len(), 1);
         assert_eq!(unscoped.outbound.lock().unwrap().len(), 1);
@@ -43492,6 +43720,7 @@ mod tests {
         let mut watcher = WatchLoopState {
             last_mtime: None,
             last_relevant: router_relevant(&on_disk),
+            last_declarations: Default::default(),
         };
         let host = host_from_parts(
             Arc::new(Mutex::new(live)),
@@ -43605,6 +43834,7 @@ mod tests {
         let mut watcher = WatchLoopState {
             last_mtime: None,
             last_relevant: router_relevant(&live),
+            last_declarations: Default::default(),
         };
         let host = host_from_parts(
             Arc::new(Mutex::new(live.clone())),
@@ -43786,6 +44016,7 @@ mod tests {
         let mut state = WatchLoopState {
             last_mtime: None,
             last_relevant: json!({}),
+            last_declarations: Default::default(),
         };
 
         let watch_host = host_from_parts(
@@ -43888,6 +44119,7 @@ mod tests {
         let mut state = WatchLoopState {
             last_mtime: None,
             last_relevant: json!({}),
+            last_declarations: Default::default(),
         };
 
         // One host whose fields are this test's own handles, so the tick
@@ -43978,6 +44210,7 @@ mod tests {
         let mut state = WatchLoopState {
             last_mtime: mtime(&reg_path),
             last_relevant: router_relevant(&registry.lock().unwrap()),
+            last_declarations: Default::default(),
         };
 
         // First tick: pick up the quarantined tool from disk.
@@ -48699,13 +48932,13 @@ mod tests {
         let method = "notifications/toolport-test-era/list_changed";
         // No subscription filter was opened, so a modern peer gets no bare frame
         // and nothing is banked for it either.
-        notify_list_changed(&modern, None, method);
+        notify_list_changed(&modern, method);
         assert_eq!(
             deferred_count(&modern, method),
             0,
             "nothing withheld for a modern peer"
         );
-        notify_list_changed(&legacy, None, method);
+        notify_list_changed(&legacy, method);
         assert_eq!(
             deferred_count(&legacy, method),
             1,

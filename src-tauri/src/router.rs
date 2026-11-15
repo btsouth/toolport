@@ -784,9 +784,13 @@ struct UnconfirmedState {
 
 /// The shortest and longest `ttlMs` discovery asks for while a server's
 /// declarations are unconfirmed: 5 seconds, doubling while nothing about
-/// the server changes, up to the settled five minutes.
+/// the server changes, up to one minute. Sessions with a notification
+/// stream hear `resources/list_changed` when a skills declaration is
+/// confirmed or changes; a sessionless client has no such path, so this
+/// bounds how stale its cached discovery can be. Discovery is answered from
+/// memory, so the cost is one local request a minute per such client.
 pub const UNCONFIRMED_DISCOVERY_TTL: (Duration, Duration) =
-    (Duration::from_secs(5), Duration::from_secs(300));
+    (Duration::from_secs(5), Duration::from_secs(60));
 
 impl ServerSlot {
     fn new(id: String, server: DownstreamServer, reconnect: Option<Reconnect>) -> Self {
@@ -1893,6 +1897,10 @@ pub struct Router {
     resource_templates: Vec<Value>,
     /// Resource template uriTemplate -> owning server id. First writer wins.
     template_routes: HashMap<String, String>,
+    /// Each server's own `resources/list` and `resources/templates/list`
+    /// rows as of this view's build, before the collision rule merged them.
+    /// Read without touching the server's connection.
+    server_rows: HashMap<String, (Arc<Vec<Value>>, Arc<Vec<Value>>)>,
     /// Aggregated prompts, names namespaced like tools.
     prompts: Vec<Value>,
     /// Exposed prompt name -> (server id, original prompt name).
@@ -2562,6 +2570,13 @@ impl Router {
         if !tools.is_empty() {
             self.catalog_servers.insert(server_id.to_string());
         }
+        self.server_rows.insert(
+            server_id.to_string(),
+            (
+                Arc::new(resources.to_vec()),
+                Arc::new(resource_templates.to_vec()),
+            ),
+        );
         let tool_names = self.allocate_names(server_id, tools.names());
         for (idx, orig) in tools.names().into_iter().enumerate() {
             let Some(orig) = orig else {
@@ -2891,6 +2906,19 @@ impl Router {
                     .extensions_known()
             })
             .map(|slot| slot.id.clone())
+            .collect()
+    }
+
+    /// What each server's current connection declares, and whether a live
+    /// connection in this process confirmed it, read without locking any
+    /// connection.
+    pub fn declarations(&self) -> HashMap<String, (bool, Arc<serde_json::Map<String, Value>>)> {
+        self.servers
+            .iter()
+            .map(|slot| {
+                let declared = slot.declared();
+                (slot.id.clone(), (declared.confirmed, declared.extensions))
+            })
             .collect()
     }
 
@@ -3693,30 +3721,20 @@ impl Router {
 
     /// One server's own `resources/list` rows, before the first-writer
     /// collision rule merges them with other servers' rows.
-    pub fn server_resources(&self, server_id: &str) -> Vec<Value> {
-        let Some(&index) = self.by_id.get(server_id) else {
-            return Vec::new();
-        };
-        self.servers[index]
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .resources
-            .clone()
+    pub fn server_resources(&self, server_id: &str) -> Arc<Vec<Value>> {
+        self.server_rows
+            .get(server_id)
+            .map(|(resources, _)| Arc::clone(resources))
+            .unwrap_or_default()
     }
 
     /// One server's own `resources/templates/list` rows, before the
     /// first-writer collision rule merges them with other servers' rows.
-    pub fn server_resource_templates(&self, server_id: &str) -> Vec<Value> {
-        let Some(&index) = self.by_id.get(server_id) else {
-            return Vec::new();
-        };
-        self.servers[index]
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .resource_templates
-            .clone()
+    pub fn server_resource_templates(&self, server_id: &str) -> Arc<Vec<Value>> {
+        self.server_rows
+            .get(server_id)
+            .map(|(_, templates)| Arc::clone(templates))
+            .unwrap_or_default()
     }
 
     /// What this router's servers said about their MCP Skills.
@@ -4210,6 +4228,7 @@ impl Router {
         self.resource_routes.clear();
         self.resource_templates.clear();
         self.template_routes.clear();
+        self.server_rows.clear();
         self.prompts.clear();
         self.prompt_routes.clear();
         // Snapshot catalogs under each slot lock, then normalize/index without
@@ -10937,8 +10956,8 @@ for line in sys.stdin:
         assert_eq!(seconds(4), Some(5));
         assert_eq!(seconds(5), Some(10));
         assert_eq!(seconds(12), Some(20));
-        assert_eq!(seconds(100), Some(160));
-        assert_eq!(seconds(10_000), Some(300));
+        assert_eq!(seconds(100), Some(60));
+        assert_eq!(seconds(10_000), Some(60));
         // A new connection is a change: back to 5 seconds from then.
         slot.generation.fetch_add(1, Ordering::AcqRel);
         assert_eq!(seconds(10_001), Some(5));

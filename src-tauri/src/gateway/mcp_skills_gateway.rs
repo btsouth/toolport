@@ -217,25 +217,10 @@ enum Answer {
     Silent,
 }
 
-/// Whether `rows` (one server's `resources/list`) show it serves `uri`.
-fn rows_serve(rows: &[Value], uri: &str, kind: Kind) -> bool {
-    let prefix = format!("{uri}/");
-    rows.iter().any(|row| {
-        row.get("uri")
-            .and_then(Value::as_str)
-            .is_some_and(|listed| match kind {
-                Kind::File => listed == uri,
-                Kind::Directory => listed.starts_with(&prefix),
-                Kind::Skill => false,
-            })
-    })
-}
-
 /// Rows of `key` (`uri` or `uriTemplate`) a declaring server publishes under
 /// `skill://` are replaced by their namespaced form, taken from that server's
-/// own list so a first-writer collision cannot hide one. Another server's raw
-/// row that decodes to a declaring server's namespace is dropped: requests for
-/// that address route to the declaring server, so the row could not be used.
+/// own list so a first-writer collision cannot hide one. Every other row is
+/// kept as it is: an address a server lists routes to that server.
 fn namespace_rows(
     router: &Router,
     allowed: Option<&HashSet<String>>,
@@ -260,11 +245,7 @@ fn namespace_rows(
         if !is_skill_scheme(uri) {
             return true;
         }
-        let owned_by_declaring =
-            owner_of(uri).is_some_and(|owner| declaring.contains(owner.as_str()));
-        let shadows = mcp_skills::parse_exposed_uri(uri)
-            .is_some_and(|(server, _)| declaring.contains(server.as_str()));
-        !owned_by_declaring && !shadows
+        !owner_of(uri).is_some_and(|owner| declaring.contains(owner.as_str()))
     });
     for server in &servers {
         for mut row in rows_of(server) {
@@ -293,7 +274,7 @@ pub(super) fn list_resources(
         resources,
         "uri",
         |uri| router.resource_server(uri).map(str::to_string),
-        |server| router.server_resources(server),
+        |server| router.server_resources(server).to_vec(),
     )
 }
 
@@ -314,7 +295,7 @@ pub(super) fn list_resource_templates(
                 .resource_template_server(template)
                 .map(str::to_string)
         },
-        |server| router.server_resource_templates(server),
+        |server| router.server_resource_templates(server).to_vec(),
     )
 }
 
@@ -555,32 +536,25 @@ impl SkillsRequest<'_> {
 
     /// Resolve `uri` to the one origin that serves it for `kind`.
     ///
-    /// Two readings exist. As a gateway address it names (server, original)
-    /// when its authority decodes to an in-scope server that declares the
-    /// extension. As an original address it names every in-scope server that
-    /// serves it literally. Exactly one origin across both readings resolves;
+    /// An address a server lists as a resource, or matches with a resource
+    /// template, is that server's ordinary resource, routed exactly as
+    /// without the extension. Otherwise two readings exist. As a gateway
+    /// address it names (server, original) when its authority decodes to an
+    /// in-scope server that declares the extension. As an original address
+    /// it names every in-scope declaring server that serves it literally, the
+    /// named one included. Exactly one origin across both readings resolves;
     /// several are ambiguous. A server that does not answer cannot be shown
     /// not to serve the address: it makes an original-address reading
     /// ambiguous, but not a gateway address, which Toolport itself issued.
     fn resolve_address(&self, uri: &str, kind: Kind) -> Resolution {
         let router = self.router;
-        // A gateway address names a declaring server, or, for a file, any
-        // server that lists the original as a resource. The latter is how an
-        // ambiguity error can name a server without the extension.
+        if kind == Kind::File && router.resource_server(uri).is_some() {
+            return Resolution::Nothing;
+        }
         let prefixed = mcp_skills::parse_exposed_uri(uri)
             .filter(|(server, _)| router.has_server(server) && in_scope(server, self.allowed))
             .and_then(|(server, original)| {
-                let settings = match skills_settings(router, &server) {
-                    Some(settings) => settings,
-                    None if kind == Kind::File
-                        && (router.resource_server(&original) == Some(server.as_str())
-                            || rows_serve(&router.server_resources(&server), &original, kind)) =>
-                    {
-                        Value::Null
-                    }
-                    None => return None,
-                };
-                Some(Origin {
+                skills_settings(router, &server).map(|settings| Origin {
                     server,
                     original,
                     settings,
@@ -588,21 +562,11 @@ impl SkillsRequest<'_> {
                     prefixed: true,
                 })
             });
-        // Every scheme resolves the same way: each in-scope server that
-        // declares the extension is asked, from what is known where that is
-        // enough and its own answers where it is not. Knowing one server
-        // serves an address is evidence it is there, never that it is alone.
-        // The server a gateway address names is not asked about the same
-        // address read literally once a fresh entry of its own shows it
-        // serves the address it names: Toolport issued that address for that
-        // file, and would have issued another for a literal one.
-        let decided = prefixed
-            .as_ref()
-            .filter(|origin| self.known_to_serve(&origin.server, &origin.original, kind))
-            .map(|origin| origin.server.clone());
-        let ask = router.mcp_skills_servers(|server| {
-            in_scope(server, self.allowed) && decided.as_deref() != Some(server)
-        });
+        // Each in-scope declaring server is asked, from what is known where
+        // that is enough and its own answers where it is not. Knowing one
+        // server serves an address is evidence it is there, never that it is
+        // alone, and knowing the gateway reading says nothing of the literal.
+        let ask = router.mcp_skills_servers(|server| in_scope(server, self.allowed));
         if prefixed.is_none() && ask.is_empty() {
             return Resolution::Nothing;
         }
@@ -620,40 +584,6 @@ impl SkillsRequest<'_> {
                 }),
                 Answer::Silent => silent.push(server.clone()),
                 Answer::Absent => {}
-            }
-        }
-        // An address ordinary routing owns stays with its ordinary owner,
-        // chosen exactly as without the extension. Only a server that answers
-        // it serves the address as a skill file can contest it; a server that
-        // does not answer never takes an address another server lists.
-        if prefixed.is_none() && kind != Kind::Skill {
-            if let Some(ordinary) = router
-                .resource_server(uri)
-                .filter(|server| in_scope(server, self.allowed))
-            {
-                return self.contest_ordinary(uri, ordinary, owners);
-            }
-        }
-        // No skills origin serves or might serve the original address: it is
-        // an ordinary resource, and the ordinary rules decide who owns it.
-        if prefixed.is_none() && owners.is_empty() && silent.is_empty() {
-            return Resolution::Nothing;
-        }
-        // A listed resource row shows a server serves the address too.
-        if kind != Kind::Skill {
-            for server in router.server_ids() {
-                if in_scope(&server, self.allowed)
-                    && !owners.iter().any(|owner| owner.server == server)
-                    && rows_serve(&router.server_resources(&server), uri, kind)
-                {
-                    owners.push(Origin {
-                        settings: skills_settings(router, &server).unwrap_or(Value::Null),
-                        server,
-                        original: uri.to_string(),
-                        raw: false,
-                        prefixed: false,
-                    });
-                }
             }
         }
         let address = |origin: &Origin| mcp_skills::expose_uri(&origin.server, &origin.original);
@@ -677,30 +607,6 @@ impl SkillsRequest<'_> {
         }
     }
 
-    /// Resolve an address ordinary routing gives to `ordinary`. It stays an
-    /// ordinary read unless a declaring server answered that it serves it as
-    /// a skill file: the ordinary owner itself makes it that skill file, and
-    /// any other server makes it ambiguous, naming both.
-    fn contest_ordinary(
-        &self,
-        uri: &str,
-        ordinary: &str,
-        mut claimants: Vec<Origin>,
-    ) -> Resolution {
-        let address = |origin: &Origin| mcp_skills::expose_uri(&origin.server, &origin.original);
-        if claimants.iter().all(|claimant| claimant.server == ordinary) {
-            return match claimants.pop() {
-                Some(own) => Resolution::One(own),
-                None => Resolution::Nothing,
-            };
-        }
-        let mut candidates: Vec<String> = claimants.iter().map(address).collect();
-        if !claimants.iter().any(|claimant| claimant.server == ordinary) {
-            candidates.push(mcp_skills::expose_uri(ordinary, uri));
-        }
-        Resolution::Ambiguous(ambiguous(self.id.clone(), &candidates, &[]))
-    }
-
     /// Resolve the request's `uri` for a skills method, or the error to send.
     fn resolve(&self, kind: Kind) -> Result<Origin, Value> {
         let Some(uri) = self.uri() else {
@@ -711,8 +617,8 @@ impl SkillsRequest<'_> {
             ));
         };
         match self.resolve_address(uri, kind) {
-            Resolution::One(origin) if !origin.settings.is_null() => Ok(origin),
-            Resolution::One(_) | Resolution::Nothing => Err(not_served(self.id.clone(), uri)),
+            Resolution::One(origin) => Ok(origin),
+            Resolution::Nothing => Err(not_served(self.id.clone(), uri)),
             Resolution::Ambiguous(response) => Err(response),
         }
     }
@@ -1038,13 +944,8 @@ pub(super) fn read_skill_file(request: SkillsRequest<'_>) -> Option<Value> {
         Resolution::Nothing => return None,
         Resolution::Ambiguous(response) => return Some(response),
     };
-    let file = if origin.settings.is_null() {
-        None
-    } else {
-        request.skill_file(&origin)
-    };
-    Some(match file {
-        Some(SkillFile::Pinned) => read_verbatim(&request, &uri, origin),
+    Some(match request.skill_file(&origin) {
+        Some(SkillFile::Pinned(entry)) => read_verbatim(&request, &uri, origin, &entry),
         Some(SkillFile::Generated) => read_ordinary(&request, origin, true),
         None => {
             let expose = origin.prefixed;
@@ -1055,9 +956,9 @@ pub(super) fn read_skill_file(request: SkillsRequest<'_>) -> Option<Value> {
 
 /// What kind of skill file an origin's address is.
 enum SkillFile {
-    /// The skill's `SKILL.md`, or a manifest file with a `digest`: the entry
-    /// pins these exact bytes.
-    Pinned,
+    /// The skill's `SKILL.md`, or a manifest file with a `digest`: the entry,
+    /// as known when the read began, pins these exact bytes.
+    Pinned(Value),
     /// A file a dynamic skill generates, or a manifest file without a digest.
     Generated,
 }
@@ -1075,29 +976,29 @@ impl SkillsRequest<'_> {
         {
             return None;
         }
+        // The entry is taken once, here: the response is checked against
+        // what pinned it when the read began, however long the read takes.
         let knowledge = self.router.mcp_skills_knowledge();
         let pinned = mcp_skills::owning_skills(&origin.original, Kind::File)
             .into_iter()
             .find_map(
                 |skill_md| match knowledge.lookup(&origin.server, &skill_md) {
-                    Known::Skill(entry) => Some(
-                        skill_md == origin.original
-                            || mcp_skills::lists_with_digest(&entry, &origin.original),
-                    ),
+                    Known::Skill(entry) => Some((skill_md, entry)),
                     _ => None,
                 },
-            );
-        // An entry that expired since the answer gets the defenses: nothing
-        // pins the bytes any more.
-        Some(if pinned == Some(true) {
-            SkillFile::Pinned
-        } else {
-            SkillFile::Generated
+            )
+            .filter(|(skill_md, entry)| {
+                *skill_md == origin.original
+                    || mcp_skills::lists_with_digest(entry, &origin.original)
+            });
+        Some(match pinned {
+            Some((_, entry)) => SkillFile::Pinned(entry),
+            None => SkillFile::Generated,
         })
     }
 }
 
-fn read_verbatim(request: &SkillsRequest<'_>, uri: &str, origin: Origin) -> Value {
+fn read_verbatim(request: &SkillsRequest<'_>, uri: &str, origin: Origin, entry: &Value) -> Value {
     let Origin {
         server,
         original,
@@ -1120,7 +1021,7 @@ fn read_verbatim(request: &SkillsRequest<'_>, uri: &str, origin: Origin) -> Valu
         .unwrap_or_default();
     let pinned: Vec<bool> = blocks
         .iter()
-        .map(|block| request.block_is_pinned(&server, block))
+        .map(|block| block_is_pinned(&server, entry, block))
         .collect();
     let (verbatim, others): (Vec<_>, Vec<_>) = blocks
         .into_iter()
@@ -1210,33 +1111,19 @@ fn read_verbatim(request: &SkillsRequest<'_>, uri: &str, origin: Origin) -> Valu
     )
 }
 
-impl SkillsRequest<'_> {
-    /// Whether the skill that owns `block`'s own address, as `server` last
-    /// described it, pins exactly the bytes the block delivers. A manifest
-    /// that lists a digest the bytes do not match (or one Toolport cannot
-    /// check) is recorded as a finding.
-    fn block_is_pinned(&self, server: &str, block: &Value) -> bool {
-        let Some(address) = block.get("uri").and_then(Value::as_str) else {
-            return false;
-        };
-        let knowledge = self.router.mcp_skills_knowledge();
-        let entry = mcp_skills::owning_skills(address, Kind::File)
-            .into_iter()
-            .find_map(|skill_md| match knowledge.lookup(server, &skill_md) {
-                Known::Skill(entry) => Some(entry),
-                _ => None,
-            });
-        let Some(entry) = entry else {
-            return false;
-        };
-        match mcp_skills::verify_pinned_block(&entry, block) {
-            Ok(()) => true,
-            Err(failure) => {
-                if failure.is_finding() {
-                    integrity::record_skill_file_digest_mismatch(server, address, failure.reason());
-                }
-                false
+/// Whether `entry` (the skill that pinned the file asked for) pins exactly
+/// the bytes `block` delivers for the block's own address. A manifest that
+/// lists a digest the bytes do not match, or one Toolport cannot check, is
+/// recorded as a finding.
+fn block_is_pinned(server: &str, entry: &Value, block: &Value) -> bool {
+    match mcp_skills::verify_pinned_block(entry, block) {
+        Ok(()) => true,
+        Err(failure) => {
+            if failure.is_finding() {
+                let address = block.get("uri").and_then(Value::as_str).unwrap_or("");
+                integrity::record_skill_file_digest_mismatch(server, address, failure.reason());
             }
+            false
         }
     }
 }

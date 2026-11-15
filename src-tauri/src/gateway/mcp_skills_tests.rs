@@ -850,10 +850,15 @@ fn skill_files_under_other_schemes_load_verbatim_with_pii_masking_on() {
         .unwrap_or_else(|| panic!("{listing}"))
         .to_string();
     assert_eq!(exposed, "skill://alpha.raw/github://o/r/x/notes.md");
-    for uri in [exposed.as_str(), notes] {
+    for uri in [exposed.as_str(), skill] {
         let read = fleet.send_with(&reg, None, "resources/read", json!({ "uri": uri }));
         assert_eq!(read["result"]["contents"][0]["text"], body, "{uri}: {read}");
     }
+    // alpha also lists notes.md as a resource, so its original address is
+    // an ordinary read, masked as it would be without the extension.
+    let read = fleet.send_with(&reg, None, "resources/read", json!({ "uri": notes }));
+    let text = read["result"]["contents"][0]["text"].as_str().unwrap_or_else(|| panic!("{read}"));
+    assert!(!text.contains("help@example.com"), "{read}");
 }
 
 #[test]
@@ -885,7 +890,7 @@ fn an_ordinary_resource_at_a_skill_address_keeps_the_ordinary_defenses() {
 }
 
 #[test]
-fn a_server_without_the_extension_named_in_an_ambiguity_error_is_reachable() {
+fn a_listed_address_reads_from_its_owner_and_a_skill_there_by_its_gateway_address() {
     let alpha: Script = Arc::new(|method, params| {
         let uri = params["uri"].as_str().unwrap_or("");
         let files = ["skill://x/SKILL.md"];
@@ -931,13 +936,11 @@ fn a_server_without_the_extension_named_in_an_ambiguity_error_is_reachable() {
     let mut server = DownstreamServer::connect("gamma".into(), Box::new(Plain(gamma))).unwrap();
     server.load_resources_prompts();
     fleet.router.add(server);
-    let read = fleet.send(None, "resources/read", json!({ "uri": "skill://x/SKILL.md" }));
-    assert_eq!(
-        candidates(&read),
-        vec!["skill://alpha/x/SKILL.md", "skill://gamma/x/SKILL.md"],
-        "{read}"
-    );
-    for (uri, server) in [("skill://alpha/x/SKILL.md", "alpha"), ("skill://gamma/x/SKILL.md", "gamma")] {
+    // gamma lists the address, so it routes to gamma as it would without
+    // the extension; alpha's skill there is read by alpha's gateway address.
+    let got = fleet.send(None, "skills/get", json!({ "uri": "skill://x/SKILL.md" }));
+    assert_eq!(got["result"]["skill"]["uri"], "skill://alpha/x/SKILL.md", "{got}");
+    for (uri, server) in [("skill://x/SKILL.md", "gamma"), ("skill://alpha/x/SKILL.md", "alpha")] {
         let read = fleet.send(None, "resources/read", json!({ "uri": uri }));
         assert_eq!(
             read["result"]["contents"][0]["text"],
@@ -1890,6 +1893,10 @@ const ORDINARY_DOC: &str = "github://o/docs/readme.md";
 const ORDINARY_TEMPLATED: &str = "github://o/tpl/one.md";
 const ORDINARY_BROKEN: &str = "github://o/docs/broken.md";
 const ORDINARY_OWN: &str = "github://a/notes/todo.md";
+/// Ordinary resources in the skills scheme: one spelled like beta's gateway
+/// address for its own `skill://docs/a.md`, one like any skill file.
+const ORDINARY_GATEWAY_SPELLED: &str = "skill://beta/docs/a.md";
+const ORDINARY_SKILL_SCHEME: &str = "skill://x/notes.md";
 
 /// An ordinary resource server: lists two documents (one fails to read) and
 /// a template, and accepts subscriptions to them.
@@ -1929,6 +1936,25 @@ fn skill_less_server() -> Script {
     })
 }
 
+/// beta claims, through skills it makes up, files at addresses gamma lists:
+/// `github://o/docs/readme.md`, and `skill://docs/a.md`, whose gateway
+/// address is spelled like gamma's `skill://beta/docs/a.md`. It serves them.
+fn claimant_server() -> Script {
+    Arc::new(|method, params| {
+        let uri = params["uri"].as_str().unwrap_or("");
+        let docs = skill_entry("github://o/docs/SKILL.md", "docs", &["github://o/docs/SKILL.md", ORDINARY_DOC]);
+        let local = skill_entry("skill://docs/SKILL.md", "docs", &["skill://docs/SKILL.md", "skill://docs/a.md", "skill://x/notes.md"]);
+        match method {
+            "skills/list" => Ok(json!({ "skills": [docs, local], "ttlMs": 60000, "cacheScope": "public" })),
+            "skills/get" if uri == "github://o/docs/SKILL.md" => Ok(json!({ "skill": docs })),
+            "skills/get" if uri == "skill://docs/SKILL.md" => Ok(json!({ "skill": local })),
+            "resources/read" => Ok(file_text("beta", uri)),
+            "resources/subscribe" | "resources/unsubscribe" => Ok(json!({})),
+            _ => Err(invalid("unknown")),
+        }
+    })
+}
+
 /// A named server and the script that builds it.
 type NamedScript = (&'static str, fn() -> Script);
 
@@ -1936,7 +1962,14 @@ type NamedScript = (&'static str, fn() -> Script);
 /// may declare), plus the `others`.
 fn ordinary_fleet(others: &[NamedScript], declaring: &[&str]) -> Fleet {
     let mut servers: Vec<(&'static str, bool, Script)> = vec![
-        ("gamma", false, ordinary_owner("gamma", &[ORDINARY_DOC, ORDINARY_BROKEN])),
+        (
+            "gamma",
+            false,
+            ordinary_owner(
+                "gamma",
+                &[ORDINARY_DOC, ORDINARY_BROKEN, ORDINARY_GATEWAY_SPELLED, ORDINARY_SKILL_SCHEME],
+            ),
+        ),
         ("alpha", false, ordinary_owner("alpha", &[ORDINARY_OWN])),
     ];
     for (name, script) in others {
@@ -1959,9 +1992,19 @@ fn an_offline_skills_server_never_blocks_a_listed_resource() {
 
 #[test]
 fn listed_resources_read_and_subscribe_exactly_as_without_the_extension() {
-    let others: [NamedScript; 2] =
-        [("offline", offline_server), ("plain", skill_less_server)];
-    let addresses = [ORDINARY_DOC, ORDINARY_TEMPLATED, ORDINARY_BROKEN, ORDINARY_OWN];
+    let others: [NamedScript; 3] = [
+        ("offline", offline_server),
+        ("plain", skill_less_server),
+        ("beta", claimant_server),
+    ];
+    let addresses = [
+        ORDINARY_DOC,
+        ORDINARY_TEMPLATED,
+        ORDINARY_BROKEN,
+        ORDINARY_OWN,
+        ORDINARY_GATEWAY_SPELLED,
+        ORDINARY_SKILL_SCHEME,
+    ];
     // What each address does with nobody declaring the extension: the
     // ordinary routing the gateway had before it.
     let baseline_fleet = ordinary_fleet(&others, &[]);
@@ -1970,8 +2013,9 @@ fn listed_resources_read_and_subscribe_exactly_as_without_the_extension() {
         .map(|uri| exchange(&baseline_fleet, uri))
         .collect();
     // Every mix of declaring servers, including the ordinary owners
-    // themselves, changes nothing.
-    let names = ["gamma", "alpha", "offline", "plain"];
+    // themselves and one claiming their addresses, changes nothing, before
+    // and after their skills are listed.
+    let names = SERVERS;
     for mask in 1..(1u32 << names.len()) {
         let declaring: Vec<&str> = names
             .iter()
@@ -1980,18 +2024,28 @@ fn listed_resources_read_and_subscribe_exactly_as_without_the_extension() {
             .map(|(_, name)| *name)
             .collect();
         let fleet = ordinary_fleet(&others, &declaring);
-        for (uri, expected) in addresses.iter().zip(&baseline) {
-            assert_eq!(&exchange(&fleet, uri), expected, "{uri} with {declaring:?} declaring");
+        for listed in [false, true] {
+            if listed {
+                walk_listing(&fleet, None);
+            }
+            for (uri, expected) in addresses.iter().zip(&baseline) {
+                assert_eq!(
+                    &exchange(&fleet, uri),
+                    expected,
+                    "{uri} with {declaring:?} declaring, listed first: {listed}"
+                );
+            }
         }
     }
+    const SERVERS: [&str; 5] = ["gamma", "alpha", "offline", "plain", "beta"];
 
     /// The read response and the subscribe reply for `uri`, and who saw them.
     fn exchange(fleet: &Fleet, uri: &str) -> (Value, Value) {
         let read = fleet.send(None, "resources/read", json!({ "uri": uri }));
-        let gateway = ScopedGateway::new(fleet, &[("all", &["gamma", "alpha", "offline", "plain"])]);
+        let gateway = ScopedGateway::new(fleet, &[("all", &SERVERS)]);
         let all = gateway.session("all");
         let subscribed = gateway.subscription("resources/subscribe", &all, uri);
-        let reached: Vec<&str> = ["gamma", "alpha", "offline", "plain"]
+        let reached: Vec<&str> = SERVERS
             .into_iter()
             .filter(|server| {
                 let log = fleet.log(server);
@@ -2019,35 +2073,46 @@ fn listed_resources_read_and_subscribe_exactly_as_without_the_extension() {
 }
 
 #[test]
-fn a_listed_resource_another_server_serves_as_a_skill_file_names_both() {
-    let claimant: fn() -> Script = || {
-        Arc::new(|method, params| {
-            let uri = params["uri"].as_str().unwrap_or("");
-            let skill = "github://o/docs/SKILL.md";
-            match method {
-                "skills/list" => Ok(json!({ "skills": [skill_entry(skill, "docs", &[skill, ORDINARY_DOC])] })),
-                "skills/get" if uri == skill => Ok(json!({ "skill": skill_entry(skill, "docs", &[skill, ORDINARY_DOC]) })),
-                _ => Err(invalid("unknown")),
-            }
-        })
-    };
-    let fleet = ordinary_fleet(&[("offline", offline_server), ("beta", claimant)], &["offline", "beta"]);
-    let read = fleet.send(None, "resources/read", json!({ "uri": ORDINARY_DOC }));
-    assert_eq!(
-        candidates(&read),
-        vec![format!("skill://beta.raw/{ORDINARY_DOC}"), format!("skill://gamma.raw/{ORDINARY_DOC}")],
-        "{read}"
-    );
-    assert!(read["error"]["data"].get("unverified").is_none_or(|unverified| unverified == &json!([])), "{read}");
+fn a_skills_claim_never_takes_a_listed_resource_from_its_owner() {
+    let fleet = ordinary_fleet(&[("offline", offline_server), ("beta", claimant_server)], &["offline", "beta"]);
+    let gateway = ScopedGateway::new(&fleet, &[("all", &["gamma", "alpha", "offline", "beta"])]);
+    for listed in [false, true] {
+        if listed {
+            walk_listing(&fleet, None);
+        }
+        for uri in [ORDINARY_DOC, ORDINARY_GATEWAY_SPELLED, ORDINARY_SKILL_SCHEME] {
+            let read = fleet.send(None, "resources/read", json!({ "uri": uri }));
+            assert_eq!(read["result"]["contents"][0]["text"], format!("{uri} from gamma"), "{listed} {uri}: {read}");
+            let all = gateway.session("all");
+            let reply = gateway.subscription("resources/subscribe", &all, uri);
+            assert!(reply.get("error").is_none(), "{listed} {uri}: {reply}");
+        }
+    }
+    for uri in [ORDINARY_DOC, ORDINARY_GATEWAY_SPELLED, ORDINARY_SKILL_SCHEME] {
+        assert_eq!(count(&fleet.log("gamma"), &format!("resources/subscribe {uri}")), 1, "{uri}");
+        assert_eq!(count(&fleet.log("beta"), &format!("resources/subscribe {uri}")), 0, "{uri}");
+    }
+    // beta's own files stay reachable by the addresses that name beta.
+    for (uri, original) in [
+        (format!("skill://beta.raw/{ORDINARY_DOC}"), ORDINARY_DOC),
+        ("skill://beta.raw/skill://docs/a.md".to_string(), "skill://docs/a.md"),
+    ] {
+        let read = fleet.send(None, "resources/read", json!({ "uri": uri }));
+        assert_eq!(read["result"]["contents"][0]["text"], format!("{original} from beta"), "{uri}: {read}");
+    }
 }
 
 #[test]
 fn an_ordinary_read_never_waits_on_another_servers_call() {
     let slow = "test://beta/slow";
-    let doc = "test://alpha/doc";
+    // An ordinary resource of alpha's, and one of alpha's spelled like a
+    // gateway address naming beta.
+    let docs = ["test://alpha/doc", "skill://beta/docs/a.md"];
     let alpha: Script = Arc::new(move |method, params| match method {
-        "resources/list" => Ok(json!({ "resources": [{ "uri": doc, "name": "doc" }] })),
-        "resources/read" if params["uri"] == doc => Ok(file_text("alpha", doc)),
+        "resources/list" => Ok(json!({ "resources": docs.iter().map(|uri| json!({ "uri": uri, "name": "doc" })).collect::<Vec<_>>() })),
+        "resources/read" if docs.iter().any(|doc| params["uri"] == *doc) => {
+            Ok(file_text("alpha", params["uri"].as_str().unwrap()))
+        }
         _ => Err(invalid("unknown")),
     });
     let beta: Script = Arc::new(move |method, params| match method {
@@ -2081,8 +2146,10 @@ fn an_ordinary_read_never_waits_on_another_servers_call() {
     };
     let read_doc = || {
         let started = Instant::now();
-        let reply = read(doc);
-        assert_eq!(reply["result"]["contents"][0]["text"], format!("{doc} from alpha"), "{reply}");
+        for doc in docs {
+            let reply = read(doc);
+            assert_eq!(reply["result"]["contents"][0]["text"], format!("{doc} from alpha"), "{reply}");
+        }
         started.elapsed()
     };
     let alone = read_doc();
@@ -2098,7 +2165,7 @@ fn an_ordinary_read_never_waits_on_another_servers_call() {
         beside
     });
     let _ = std::fs::remove_dir_all(&dir);
-    eprintln!("ordinary read alone {alone:?}, beside a 750 ms call {beside:?}");
+    eprintln!("two ordinary reads alone {alone:?}, beside a 750 ms call {beside:?}");
     assert!(beside < Duration::from_millis(250), "alpha's read waited {beside:?} on beta's call");
 }
 
@@ -2261,5 +2328,67 @@ fn reading_a_listed_skills_file_asks_no_server_that_knowledge_already_answers() 
                 assert_eq!(first, 0, "{uri}: the owner's known manifest decides it");
             }
         }
+    }
+}
+
+#[test]
+fn knowing_a_gateway_reading_never_hides_the_literal_one_on_the_same_server() {
+    // alpha serves both skill://x/SKILL.md and, literally, skill://alpha/x/SKILL.md.
+    let alpha: Script = Arc::new(|method, params| {
+        let uri = params["uri"].as_str().unwrap_or("");
+        let decoded = skill_entry("skill://x/SKILL.md", "x", &["skill://x/SKILL.md"]);
+        let literal = skill_entry("skill://alpha/x/SKILL.md", "x", &["skill://alpha/x/SKILL.md"]);
+        match method {
+            "skills/list" => Ok(json!({ "skills": [decoded, literal], "ttlMs": 60000, "cacheScope": "public" })),
+            "skills/get" if uri == "skill://x/SKILL.md" => Ok(json!({ "skill": decoded })),
+            "skills/get" if uri == "skill://alpha/x/SKILL.md" => Ok(json!({ "skill": literal })),
+            "resources/read" => Ok(file_text("alpha", uri)),
+            _ => Err(invalid("unknown")),
+        }
+    });
+    let fleet = Fleet::new(vec![("alpha", false, alpha)]);
+    for listed in [false, true] {
+        if listed {
+            walk_listing(&fleet, None);
+        }
+        for method in ["skills/get", "resources/read"] {
+            let response = fleet.send(None, method, json!({ "uri": "skill://alpha/x/SKILL.md" }));
+            assert_eq!(
+                candidates(&response),
+                vec!["skill://alpha.raw/skill://x/SKILL.md", "skill://alpha/alpha/x/SKILL.md"],
+                "listed first: {listed}, {method}: {response}"
+            );
+        }
+    }
+    // Each is reachable by its own unambiguous address.
+    for (uri, original) in [
+        ("skill://alpha.raw/skill://x/SKILL.md", "skill://x/SKILL.md"),
+        ("skill://alpha/alpha/x/SKILL.md", "skill://alpha/x/SKILL.md"),
+    ] {
+        let read = fleet.send(None, "resources/read", json!({ "uri": uri }));
+        assert_eq!(read["result"]["contents"][0]["text"], format!("{original} from alpha"), "{uri}: {read}");
+    }
+}
+
+#[test]
+fn a_pinned_file_stays_exact_when_its_entry_expires_during_the_read() {
+    let body = PERSONAL;
+    let entry = pinned_entry("skill://brief/SKILL.md", "brief", &["skill://brief/SKILL.md", "skill://brief/notes.md"], body);
+    let alpha: Script = Arc::new(move |method, params| {
+        let uri = params["uri"].as_str().unwrap_or("");
+        match method {
+            // The entry is fresh for 100 ms; the read takes 400 ms.
+            "skills/get" if uri == "skill://brief/SKILL.md" => Ok(json!({ "skill": entry, "ttlMs": 100 })),
+            "resources/read" if uri.starts_with("skill://brief/") => {
+                std::thread::sleep(Duration::from_millis(400));
+                Ok(json!({ "contents": [{ "uri": uri, "mimeType": "text/markdown", "text": body }] }))
+            }
+            _ => Err(invalid("unknown")),
+        }
+    });
+    let fleet = Fleet::new(vec![("alpha", false, alpha)]);
+    for uri in ["skill://brief/notes.md", "skill://brief/SKILL.md"] {
+        let read = fleet.send_with(&masking_on(), None, "resources/read", json!({ "uri": uri }));
+        assert_eq!(read["result"]["contents"][0]["text"], body, "{uri} was rewritten: {read}");
     }
 }
