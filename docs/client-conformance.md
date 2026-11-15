@@ -121,16 +121,33 @@ own SKILL.md files.
   files of dynamic skills resolve. Knowing one server serves an address never
   proves no other does, and a partial listing never counts as proof that a server
   lacks something. An address no declaring server serves is an ordinary resource.
-  Only ancestors whose directory name is a valid skill name are asked about, a
-  server stops at the first skill it has, each question is asked once however
-  many clients ask it at the same moment, at most 4 questions are in flight per
-  server, and each answer is kept for the server's TTL (5 seconds when it gives
-  none). Servers are asked concurrently under their usual timeouts. A server that
-  cannot be reached makes an original address ambiguous (`error.data.unverified`)
-  but not a gateway address.
-- A skill file whose bytes its entry pins (the skill's `SKILL.md`, or a manifest
-  file listed with a `digest`), in any scheme, is delivered byte for byte, so the
-  published `digest` and `size` match. PII masking cannot rewrite it, so with
+  An address a server lists in `resources/list` or matches with a resource
+  template routes exactly as it does without the extension. Only a declaring
+  server that answers that it serves the address as a skill file can contest
+  that, and then the address is ambiguous with both named; a server that does
+  not answer never blocks it. A fresh entry a server already gave for a skill
+  that encloses an address decides it for that server with no questions.
+  Otherwise only ancestors whose directory name is a valid skill name are asked
+  about, a server stops at the first skill it has, each question is asked once
+  however many clients ask it at the same moment, at most 4 questions are in
+  flight per server, and each answer is kept for the server's TTL (5 seconds when
+  it gives none). Servers are asked concurrently under their usual timeouts. A
+  server that does not answer is not asked again for 10 seconds unless it
+  reconnects sooner. A server that cannot be reached makes an address no server
+  lists ambiguous (`error.data.unverified`), but not a gateway address. Finding
+  the servers that declare the extension never waits on a call another server
+  is running.
+- Each block of a skill file read is judged by its own address. A block the
+  manifest lists with a `sha256:` digest (the one algorithm the extension
+  defines: 64 lowercase hex digits) is delivered byte for byte once its bytes
+  hash to that digest and match the listed `size`, when one is given, so the
+  published values stay true. The skill's own `SKILL.md` is kept exact the same
+  way when the manifest lists no digest for it, since hosts compare its
+  frontmatter with the entry. Any other block, including one the server returns
+  for some other address, gets the usual masking and content defense. A listed
+  digest that does not match, is malformed or uses another algorithm (or a size
+  that does not match) is recorded in the security log, and that block gets the
+  usual defenses too. For the blocks kept exact, PII masking cannot rewrite it, so with
   masking on it runs as a detector: personal data in such a file is delivered
   unmasked, recorded in the security log (server, file and count) and reported in
   the result under `_meta["app.toolport/screening"]`. A read is refused only when
