@@ -79,16 +79,21 @@ own SKILL.md files.
   over a handshake connection are relayed too.
 - Capability negotiation does not race the first connect. Each server's extension
   declarations are saved with its cached catalog (and dropped with it when the
-  server's launch settings change), so a restart advertises them at once. A server
-  with nothing saved yet (first run, a new server) gets up to 2 seconds, in
-  parallel with the others in scope, before `initialize` or `server/discover`
+  server's launch settings change), so a restart advertises them at once. A saved
+  declaration is provisional: advertising it starts that server in the background,
+  and as soon as it connects its live declaration replaces the saved one, in
+  discovery and on disk, whether the extension was added or removed. A server that
+  cannot connect keeps its saved declaration and is retried on its usual backoff.
+  A server with nothing saved yet (first run, a new server) gets up to 2 seconds,
+  in parallel with the others in scope, before `initialize` or `server/discover`
   answers; a server that is slower or never connects does not hold it longer.
-  While a server's declarations are still unknown, `server/discover` carries a
-  5 second `ttlMs` so a modern client discovers again soon. A handshake session
-  cannot be told about a change: if the extension appears later it is still
-  served to a client that asks, and if it was advertised and every declaring
-  server goes away, `skills/list` answers an empty listing instead of method not
-  found.
+  Until every server in scope has confirmed its declarations in this process,
+  `server/discover` carries a 5 second `ttlMs` so a modern client discovers again
+  soon, then 5 minutes. A handshake session keeps what `initialize` told it: if
+  the extension appears later it is advertised from the next `initialize` (and is
+  still served to a client that asks), and if it was advertised and every
+  declaring server goes away, `skills/list` answers an empty listing instead of
+  method not found.
 - Skill identity is the pair of server and URI. Every skill address from a
   declaring server is exposed under that server in skill entries, manifests,
   `resources/list`, `resources/templates/list`, directory reads, read results,
@@ -110,31 +115,50 @@ own SKILL.md files.
   ambiguous. Toolport never picks one; the error lists an unambiguous address for
   each origin in `error.data.candidates` (the `.raw` form names a server's own
   address exactly), and requests made with a `.raw` address get results in that
-  form. Whether a server serves an address comes from the server: its listing
-  entries and its `skills/get` answer for each `SKILL.md` that could own the
-  address, so unlisted skills and the files of dynamic skills resolve. A partial
-  listing never counts as proof that a server lacks something. Servers are asked
-  concurrently under their usual timeouts and each answer is kept for the
-  server's TTL (5 seconds when it gives none). A server that cannot be reached
-  makes an original address ambiguous (`error.data.unverified`) but not a
-  gateway address.
-- Skill files, in any scheme, are delivered byte for byte, so the published
-  `digest` and `size` match. PII masking does not apply to them. A read is
-  refused only when the file forges Toolport's own voice (text like
-  `[Toolport: ...`) or block mode would block it as a high-confidence injection.
-  The error names the server, the file and the reason, and the refusal is
-  recorded in the security log. An ordinary resource at a skills address keeps
-  the usual masking and content defense. Frontmatter strings other than `name`
+  form. Every scheme resolves the same way. Whether a server serves an address
+  comes from the server: its listing entries and its `skills/get` answer for each
+  `SKILL.md` that could own the address, nearest first, so unlisted skills and the
+  files of dynamic skills resolve. Knowing one server serves an address never
+  proves no other does, and a partial listing never counts as proof that a server
+  lacks something. An address no declaring server serves is an ordinary resource.
+  Only ancestors whose directory name is a valid skill name are asked about, a
+  server stops at the first skill it has, each question is asked once however
+  many clients ask it at the same moment, at most 4 questions are in flight per
+  server, and each answer is kept for the server's TTL (5 seconds when it gives
+  none). Servers are asked concurrently under their usual timeouts. A server that
+  cannot be reached makes an original address ambiguous (`error.data.unverified`)
+  but not a gateway address.
+- A skill file whose bytes its entry pins (the skill's `SKILL.md`, or a manifest
+  file listed with a `digest`), in any scheme, is delivered byte for byte, so the
+  published `digest` and `size` match. PII masking cannot rewrite it, so with
+  masking on it runs as a detector: personal data in such a file is delivered
+  unmasked, recorded in the security log (server, file and count) and reported in
+  the result under `_meta["app.toolport/screening"]`. A read is refused only when
+  the file forges Toolport's own voice (text like `[Toolport: ...`) or block mode
+  would block it as a high-confidence injection. The error names the server, the
+  file and the reason, and the refusal is recorded in the security log. The
+  supporting files of a dynamic skill have no digest to keep true, so they get the
+  usual masking and content defense, as does an ordinary resource at a skills
+  address. Frontmatter strings other than `name`
   are neutralized in listings, and entries carry `_meta["app.toolport/provenance"]`.
 - `skills/list` is paginated: each page is at most one upstream page, and the
   opaque `nextCursor` carries the server and its own cursor, so nothing is cut
-  off however large the fleet is. A server that fails is skipped, and a server
+  off however large the fleet is. Cursors are signed for the session and server
+  scope they were issued to; a cursor that was altered, came from another client
+  or scope, or was issued before Toolport restarted is refused with an error that
+  says to restart the listing. Sending the same cursor again returns the same
+  page. A server that fails is skipped, and a server
   whose cursors repeat ends its listing with a logged warning; such a page lists
   them in `_meta["app.toolport/partialListing"]` and caps `ttlMs` at 5 seconds.
 - Subscriptions (`resources/subscribe`, `resources/unsubscribe` and
   `subscriptions/listen`) resolve skill addresses the same way and subscribe on
-  the origin with its own address; `notifications/resources/updated` comes back
-  under the address each client subscribed to. A completion on a gateway
+  the origin with its own address. Subscriptions are counted per origin, so two
+  servers serving the same address are two subscriptions, and
+  `notifications/resources/updated` from an origin reaches only the clients
+  subscribed to that origin, under the address each one used, while their scope
+  still includes that server. When a registry change takes a server out of a
+  client's scope, that client stops receiving its updates at once and the
+  downstream subscription closes when no client in scope still holds it. A completion on a gateway
   template goes to its origin, and skill addresses in its values come back in
   gateway form.
 
