@@ -4858,6 +4858,27 @@ impl Router {
         )
     }
 
+    /// Read `uri` from `server_id` itself, whichever server first listed it.
+    /// For an address the caller already resolved to one origin.
+    pub fn read_resource_on_server(
+        &self,
+        server_id: &str,
+        uri: &str,
+        cancel: Option<CancelContext>,
+        meta: Option<&Value>,
+        mrtr: Option<&MrtrRequest>,
+    ) -> Result<Value, String> {
+        let slot = self.authorized_slot(server_id)?;
+        self.call_with_retry(
+            &slot,
+            cancel.as_ref(),
+            mrtr.is_some_and(|request| !request.is_empty()),
+            ReplayPolicy::ReadOnly,
+            SlotAccess::Shared,
+            |server| server.read_resource_with_cancel_and_mrtr(uri, cancel.clone(), meta, mrtr),
+        )
+    }
+
     /// Subscribe to resource-updated notifications on the owning downstream
     /// (concrete first-writer, then template expansion — same as
     /// [`read_resource`]). SOU-394.

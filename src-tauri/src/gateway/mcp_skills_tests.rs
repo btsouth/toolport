@@ -282,6 +282,10 @@ impl Transport for ScriptFake {
     }
 }
 
+fn unknown_method() -> downstream::TransportError {
+    downstream::TransportError::Rpc(json!({ "code": -32601, "message": "method not found" }))
+}
+
 fn invalid(message: &str) -> downstream::TransportError {
     downstream::TransportError::Rpc(json!({ "code": -32602, "message": message }))
 }
@@ -755,3 +759,127 @@ fn the_same_other_scheme_skill_from_two_servers_keeps_both_origins() {
     let read = fleet.send(None, "resources/read", json!({ "uri": "github://shared/x/SKILL.md" }));
     assert_eq!(candidates(&read), uris, "{read}");
 }
+
+#[test]
+fn skill_files_under_other_schemes_load_verbatim_with_pii_masking_on() {
+    let skill = "github://o/r/x/SKILL.md";
+    let notes = "github://o/r/x/notes.md";
+    let body = "Write to help@example.com or call +1 415 555 0100.";
+    let alpha: Script = Arc::new(move |method, params| {
+        let uri = params["uri"].as_str().unwrap_or("");
+        match method {
+            "skills/list" => Ok(json!({ "skills": [skill_entry(skill, "x", &[skill, notes])] })),
+            "skills/get" if uri == skill => Ok(json!({ "skill": skill_entry(skill, "x", &[skill, notes]) })),
+            "resources/list" => Ok(json!({ "resources": [{ "uri": notes, "name": "notes" }] })),
+            "resources/read" if uri == notes || uri == skill => Ok(json!({
+                "contents": [{ "uri": uri, "mimeType": "text/markdown", "text": body }]
+            })),
+            _ => Err(invalid("unknown")),
+        }
+    });
+    let fleet = Fleet::new(vec![("alpha", false, alpha)]);
+    let reg = Registry {
+        pii_redaction: true,
+        ..Registry::default()
+    };
+    let listing = fleet.send_with(&reg, None, "skills/list", json!({}));
+    let exposed = listing["result"]["skills"][0]["resources"][1]["uri"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{listing}"))
+        .to_string();
+    assert_eq!(exposed, "skill://alpha.raw/github://o/r/x/notes.md");
+    for uri in [exposed.as_str(), notes] {
+        let read = fleet.send_with(&reg, None, "resources/read", json!({ "uri": uri }));
+        assert_eq!(read["result"]["contents"][0]["text"], body, "{uri}: {read}");
+    }
+}
+
+#[test]
+fn an_ordinary_resource_at_a_skill_address_keeps_the_ordinary_defenses() {
+    let body = "Mail help@example.com";
+    let alpha: Script = Arc::new(move |method, params| {
+        let uri = params["uri"].as_str().unwrap_or("");
+        match method {
+            "skills/list" => Ok(json!({ "skills": [] })),
+            "resources/list" => Ok(json!({ "resources": [{ "uri": "skill://notes.txt", "name": "notes" }] })),
+            "resources/read" if uri == "skill://notes.txt" => Ok(json!({
+                "contents": [{ "uri": uri, "mimeType": "text/plain", "text": body }]
+            })),
+            _ => Err(invalid("unknown")),
+        }
+    });
+    let fleet = Fleet::new(vec![("alpha", false, alpha)]);
+    let reg = Registry {
+        pii_redaction: true,
+        ..Registry::default()
+    };
+    for uri in ["skill://alpha/notes.txt", "skill://notes.txt"] {
+        let read = fleet.send_with(&reg, None, "resources/read", json!({ "uri": uri }));
+        let text = read["result"]["contents"][0]["text"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{uri}: {read}"));
+        assert!(!text.contains("help@example.com"), "{uri}: not a skill file, so PII masking applies: {read}");
+    }
+}
+
+#[test]
+fn a_server_without_the_extension_named_in_an_ambiguity_error_is_reachable() {
+    let alpha: Script = Arc::new(|method, params| {
+        let uri = params["uri"].as_str().unwrap_or("");
+        let files = ["skill://x/SKILL.md"];
+        match method {
+            "skills/list" => Ok(json!({ "skills": [skill_entry("skill://x/SKILL.md", "x", &files)] })),
+            "skills/get" if uri == "skill://x/SKILL.md" => Ok(json!({ "skill": skill_entry(uri, "x", &files) })),
+            "resources/read" if uri == "skill://x/SKILL.md" => Ok(file_text("alpha", uri)),
+            _ => Err(invalid("unknown")),
+        }
+    });
+    let gamma = ScriptFake {
+        log: Arc::new(Mutex::new(Vec::new())),
+        directory_read: false,
+        script: Arc::new(|method, params| match method {
+            "resources/list" => Ok(json!({ "resources": [{ "uri": "skill://x/SKILL.md", "name": "x" }] })),
+            "resources/read" if params["uri"] == "skill://x/SKILL.md" => {
+                Ok(file_text("gamma", "skill://x/SKILL.md"))
+            }
+            _ => Err(invalid("unknown")),
+        }),
+    };
+    let mut fleet = Fleet::new(vec![("alpha", false, alpha)]);
+    // gamma speaks the handshake protocol and does not declare MCP Skills.
+    struct Plain(ScriptFake);
+    impl Transport for Plain {
+        fn request(&mut self, method: &str, params: Value) -> Result<Value, downstream::TransportError> {
+            match method {
+                "initialize" => Ok(json!({
+                    "protocolVersion": "2025-06-18",
+                    "capabilities": { "resources": {} },
+                    "serverInfo": { "name": "gamma", "version": "1" }
+                })),
+                "server/discover" => Err(unknown_method()),
+                _ => self.0.request(method, params),
+            }
+        }
+        fn notify(&mut self, method: &str, params: Value) -> Result<(), downstream::TransportError> {
+            self.0.notify(method, params)
+        }
+    }
+    let mut server = DownstreamServer::connect("gamma".into(), Box::new(Plain(gamma))).unwrap();
+    server.load_resources_prompts();
+    fleet.router.add(server);
+    let read = fleet.send(None, "resources/read", json!({ "uri": "skill://x/SKILL.md" }));
+    assert_eq!(
+        candidates(&read),
+        vec!["skill://alpha/x/SKILL.md", "skill://gamma/x/SKILL.md"],
+        "{read}"
+    );
+    for (uri, server) in [("skill://alpha/x/SKILL.md", "alpha"), ("skill://gamma/x/SKILL.md", "gamma")] {
+        let read = fleet.send(None, "resources/read", json!({ "uri": uri }));
+        assert_eq!(
+            read["result"]["contents"][0]["text"],
+            format!("skill://x/SKILL.md from {server}"),
+            "{uri}: {read}"
+        );
+    }
+}
+

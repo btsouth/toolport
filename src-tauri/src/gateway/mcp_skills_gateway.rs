@@ -161,6 +161,8 @@ pub(super) struct Origin {
     pub settings: Value,
     /// The client named it with the raw spelling, so results keep it.
     pub raw: bool,
+    /// The client named it with its gateway address, not the original.
+    pub prefixed: bool,
 }
 
 /// How an address resolved.
@@ -293,6 +295,8 @@ pub(super) struct SkillsRequest<'a> {
     pub cancel: Option<downstream::CancelContext>,
     pub live_router: Option<&'a Arc<Mutex<Arc<Router>>>>,
     pub cache_scoped: bool,
+    /// The client the request is attributed to (its PII session).
+    pub client: Option<&'a str>,
 }
 
 impl SkillsRequest<'_> {
@@ -456,14 +460,28 @@ impl SkillsRequest<'_> {
     /// ambiguous, but not a gateway address, which Toolport itself issued.
     fn resolve_address(&self, uri: &str, kind: Kind) -> Resolution {
         let router = self.router;
+        // A gateway address names a declaring server, or, for a file, any
+        // server that lists the original as a resource. The latter is how an
+        // ambiguity error can name a server without the extension.
         let prefixed = mcp_skills::parse_exposed_uri(uri)
             .filter(|(server, _)| router.has_server(server) && in_scope(server, self.allowed))
             .and_then(|(server, original)| {
-                skills_settings(router, &server).map(|settings| Origin {
+                let settings = match skills_settings(router, &server) {
+                    Some(settings) => settings,
+                    None if kind == Kind::File
+                        && (router.resource_server(&original) == Some(server.as_str())
+                            || rows_serve(&router.server_resources(&server), &original, kind)) =>
+                    {
+                        Value::Null
+                    }
+                    None => return None,
+                };
+                Some(Origin {
                     server,
                     original,
                     settings,
                     raw: mcp_skills::uses_raw_form(uri),
+                    prefixed: true,
                 })
             });
         let declaring = router.mcp_skills_servers(|server| in_scope(server, self.allowed));
@@ -492,6 +510,7 @@ impl SkillsRequest<'_> {
                     original: uri.to_string(),
                     settings: settings.clone(),
                     raw: false,
+                    prefixed: false,
                 }),
                 Answer::Silent => silent.push(server.clone()),
                 Answer::Absent => {}
@@ -509,6 +528,7 @@ impl SkillsRequest<'_> {
                         server,
                         original: uri.to_string(),
                         raw: false,
+                        prefixed: false,
                     });
                 }
             }
@@ -661,6 +681,7 @@ fn read_directory(request: SkillsRequest<'_>) -> Value {
         original,
         settings,
         raw,
+        ..
     } = match request.resolve(Kind::Directory) {
         Ok(origin) => origin,
         Err(response) => return response,
@@ -699,58 +720,119 @@ fn read_directory(request: SkillsRequest<'_>) -> Value {
     }
 }
 
-/// `resources/read` of a skill file: an address exactly one in-scope origin
-/// serves, which is a declaring server. `None` when no skill origin is known
-/// for it, so the ordinary resource path (with its own scope guard) handles
-/// it; that includes an address only a server without the extension lists.
+/// `resources/read` of an address in the skills namespace: one exactly one
+/// in-scope origin serves. `None` when no such origin is known, so the
+/// ordinary resource path (with its own scope guard) handles it.
 ///
-/// A skill file is delivered verbatim, byte for byte, so the digest and size
-/// its listing published stay true and the skill loads. Skill files are
-/// server-published instructions, not user data, so PII pseudonymization is
-/// not applied. Toolport-voice neutralization and content defense run only as
-/// detectors on a copy: the read is refused (with an audit entry) when the
-/// file forges Toolport's own voice or content defense would block it.
-/// Altered bytes are never returned.
+/// A skill file (an address a declaring server's skill lists, or that a
+/// dynamic skill owns, in any scheme) is delivered verbatim, byte for byte,
+/// so the digest and size its listing published stay true and the skill
+/// loads. Skill files are server-published instructions, not user data, so
+/// PII pseudonymization is not applied. Toolport-voice neutralization and
+/// content defense run only as detectors on a copy: the read is refused (with
+/// an audit entry) when the file forges Toolport's own voice or content
+/// defense would block it. Altered bytes are never returned. Anything else at
+/// such an address is an ordinary resource of its origin and gets the
+/// ordinary defenses, read from that origin itself.
 pub(super) fn read_skill_file(request: SkillsRequest<'_>) -> Option<Value> {
     let uri = request.uri()?.to_string();
-    let Origin {
-        server,
-        original,
-        settings,
-        raw,
-    } = match request.resolve_address(&uri, Kind::File) {
+    let origin = match request.resolve_address(&uri, Kind::File) {
         Resolution::One(origin) => origin,
         Resolution::Nothing => return None,
         Resolution::Ambiguous(response) => return Some(response),
     };
-    if settings.is_null() {
-        // Only a server without the extension serves it: an ordinary resource.
-        return None;
+    let skill_file = !origin.settings.is_null()
+        && request.answer(&origin.server, &origin.settings, &origin.original, Kind::File)
+            == Answer::Serves;
+    if skill_file {
+        Some(read_verbatim(&request, &uri, origin))
+    } else {
+        Some(read_ordinary(&request, origin))
     }
+}
+
+fn read_verbatim(request: &SkillsRequest<'_>, uri: &str, origin: Origin) -> Value {
+    let Origin {
+        server,
+        original,
+        raw,
+        ..
+    } = origin;
     let id = request.id.clone();
     let mut result = match request.forward(&server, "resources/read", json!({ "uri": original })) {
         Ok(result) => result,
-        Err(e) => return Some(downstream_error(id, &server, &e)),
+        Err(e) => return downstream_error(id, &server, &e),
     };
     if let Some(reason) = skill_file_refusal(request.reg, &server, &result) {
         integrity::record_skill_file_refusal(&server, &original, reason);
-        return Some(error(
+        return error(
             id,
             -32603,
             &format!(
                 "Toolport: refused skill file '{}' from server '{}': {reason}. Skill files are delivered unchanged or not at all.",
-                integrity::sanitize_wrapper_label(&uri),
+                integrity::sanitize_wrapper_label(uri),
                 integrity::sanitize_wrapper_label(&server)
             ),
-        ));
+        );
     }
     integrity::label_untrusted_result(&server, &mut result);
     mcp_skills::expose_read_result(&server, &mut result, raw);
     let hint = CacheHint::from_result(&result);
-    Some(success(
-        id,
-        cacheable_for_upstream(result, hint, request.cache_scoped),
-    ))
+    success(id, cacheable_for_upstream(result, hint, request.cache_scoped))
+}
+
+/// An ordinary resource at a skills-namespace address, read from its origin
+/// with the ordinary defenses. Its block addresses keep the form the client
+/// used: the gateway form for a gateway address, the original otherwise.
+fn read_ordinary(request: &SkillsRequest<'_>, origin: Origin) -> Value {
+    let Origin {
+        server,
+        original,
+        raw,
+        prefixed,
+        ..
+    } = origin;
+    let id = request.id.clone();
+    let mrtr = MrtrRequest::from_params(request.params());
+    let client_meta = request.client_meta();
+    let (_progress_route, relay_owned) = prepare_progress(client_meta.as_ref(), &server);
+    let client_meta = relay_owned.or(client_meta);
+    let read = prepare_dispatch(
+        request.router,
+        request.live_router,
+        DispatchTarget::Server(&server),
+        request.cancel.as_ref(),
+        !mrtr.is_empty(),
+    )
+    .and_then(|()| {
+        request.router.read_resource_on_server(
+            &server,
+            &original,
+            request.cancel.clone(),
+            client_meta.as_ref(),
+            (!mrtr.is_empty()).then_some(&mrtr),
+        )
+    });
+    let mut result = match read {
+        Ok(result) => result,
+        Err(e) => return downstream_error(id, &server, &e),
+    };
+    if let Err(message) = defend_resource_result(
+        request.router,
+        request.reg,
+        request.client,
+        request.allowed,
+        Some(&server),
+        &original,
+        &mut result,
+    ) {
+        return error(id, -32602, &message);
+    }
+    if prefixed {
+        mcp_skills::expose_read_result(&server, &mut result, raw);
+    }
+    let hint = CacheHint::from_result(&result);
+    success(id, cacheable_for_upstream(result, hint, request.cache_scoped))
 }
 
 /// Why a skill file read must be refused, if it must. Runs the detectors on a

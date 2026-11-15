@@ -7711,6 +7711,63 @@ fn tool_surface_with_code_mode(
     }
 }
 
+/// The ordinary defenses for a `resources/read` result `owner` returned for
+/// `uri` (the address the server itself used): PII pseudonymization,
+/// Toolport-voice neutralization, content defense and the untrusted label.
+/// MCP App HTML for a host that negotiated it is passed raw. `Err` carries
+/// the block message when content defense refuses the result.
+#[allow(clippy::too_many_arguments)]
+fn defend_resource_result(
+    router: &Router,
+    reg: &Registry,
+    client: Option<&str>,
+    allowed: Option<&std::collections::HashSet<String>>,
+    owner: Option<&str>,
+    uri: &str,
+    result: &mut Value,
+) -> Result<(), String> {
+    // MCP App HTML is executable UI payload for the host's
+    // sandbox, not model-facing resource text. The Apps spec
+    // requires the raw document so the host can apply its CSP;
+    // wrapping a scanner hit would corrupt the HTML. Only take
+    // this path after the modern host explicitly negotiates UI
+    // support and the response matches the reserved URI + MIME.
+    let preserve_mcp_app = relays_mcp_app_html_to_active_client(router, allowed)
+        && owner.is_some_and(|server| server_supports_mcp_app_html(router, server))
+        && is_mcp_app_resource_result(uri, result);
+    // Content defense: a resource is as attacker-controllable as a tool
+    // result, so scan it for injection and label any flagged text as data.
+    // Block mode (SOU-345) uses the owning server id for the exempt map
+    // and still runs when contentDefense is off but block is on.
+    // Independent of content defense: PII redaction is its own
+    // setting, and nesting it under the injection guard would make
+    // it silently do nothing whenever content defense was off.
+    if !preserve_mcp_app {
+        // Same owning-server id content defense uses below, so a
+        // resource's values are credited to the server that served it.
+        // PII origins stay on the raw registry id (see
+        // a_resource_and_a_tool_on_one_server_share_an_origin_identity).
+        pseudonymize_if_enabled(reg, client, owner.unwrap_or(uri), result);
+        // Always-on: do not let a resource body speak as Toolport
+        // when content defense is off (SBS-896). Skip MCP App HTML.
+        integrity::neutralize_untrusted_result(result);
+    }
+    if !preserve_mcp_app && (reg.content_defense_effective() || reg.block_on_injection_effective())
+    {
+        // Wrapper / block message get a sanitized owner, never the
+        // raw URI (SBS-896). Exempt-map lookup keeps the raw owner.
+        let wrapper_label = owner
+            .map(integrity::sanitize_wrapper_label)
+            .unwrap_or_else(|| "resource".to_string());
+        let block = reg.should_block_injection_for(owner.unwrap_or("resource"));
+        if let Some(msg) = integrity::defend_content(&wrapper_label, "resource", result, block) {
+            return Err(msg);
+        }
+    }
+    integrity::label_untrusted_result(owner.unwrap_or("resource"), result);
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_request_with_cancel(
     host: &HostState,
@@ -8499,6 +8556,7 @@ fn handle_request_with_cancel(
                     cancel: cancel.clone(),
                     live_router,
                     cache_scoped,
+                    client,
                 })
             {
                 return Some(response);
@@ -8553,58 +8611,12 @@ fn handle_request_with_cancel(
                 )
             }) {
                 Ok(mut result) => {
-                    // MCP App HTML is executable UI payload for the host's
-                    // sandbox, not model-facing resource text. The Apps spec
-                    // requires the raw document so the host can apply its CSP;
-                    // wrapping a scanner hit would corrupt the HTML. Only take
-                    // this path after the modern host explicitly negotiates UI
-                    // support and the response matches the reserved URI + MIME.
-                    let preserve_mcp_app = relays_mcp_app_html_to_active_client(router, allowed)
-                        && router
-                            .resource_server(uri)
-                            .is_some_and(|server| server_supports_mcp_app_html(router, server))
-                        && is_mcp_app_resource_result(uri, &result);
-                    // Content defense: a resource is as attacker-controllable as a tool
-                    // result, so scan it for injection and label any flagged text as data.
-                    // Block mode (SOU-345) uses the owning server id for the exempt map
-                    // and still runs when contentDefense is off but block is on.
-                    // Independent of content defense: PII redaction is its own
-                    // setting, and nesting it under the injection guard would make
-                    // it silently do nothing whenever content defense was off.
-                    if !preserve_mcp_app {
-                        // Same owning-server id content defense uses below, so a
-                        // resource's values are credited to the server that served it.
-                        // PII origins stay on the raw registry id (see
-                        // a_resource_and_a_tool_on_one_server_share_an_origin_identity).
-                        let owner = router.resource_server(uri).unwrap_or(uri);
-                        pseudonymize_if_enabled(reg, client, owner, &mut result);
-                        // Always-on: do not let a resource body speak as Toolport
-                        // when content defense is off (SBS-896). Skip MCP App HTML.
-                        integrity::neutralize_untrusted_result(&mut result);
+                    let owner = router.resource_server(uri);
+                    if let Err(msg) = defend_resource_result(
+                        router, reg, client, allowed, owner, uri, &mut result,
+                    ) {
+                        return Some(error(id, -32602, &msg));
                     }
-                    if !preserve_mcp_app
-                        && (reg.content_defense_effective() || reg.block_on_injection_effective())
-                    {
-                        let owner = router.resource_server(uri);
-                        // Wrapper / block message get a sanitized owner, never the
-                        // raw URI (SBS-896). Exempt-map lookup keeps the raw owner.
-                        let wrapper_label = owner
-                            .map(integrity::sanitize_wrapper_label)
-                            .unwrap_or_else(|| "resource".to_string());
-                        let block = reg.should_block_injection_for(owner.unwrap_or("resource"));
-                        if let Some(msg) = integrity::defend_content(
-                            &wrapper_label,
-                            "resource",
-                            &mut result,
-                            block,
-                        ) {
-                            return Some(error(id, -32602, &msg));
-                        }
-                    }
-                    integrity::label_untrusted_result(
-                        router.resource_server(uri).unwrap_or("resource"),
-                        &mut result,
-                    );
                     let hint = CacheHint::from_result(&result);
                     Some(success(
                         id,
@@ -8871,6 +8883,7 @@ fn handle_request_with_cancel(
                     cancel,
                     live_router,
                     cache_scoped,
+                    client,
                 },
             ))
         }
