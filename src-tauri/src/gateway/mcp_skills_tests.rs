@@ -1344,3 +1344,85 @@ fn retrying_a_listing_page_returns_the_same_skills() {
     assert_eq!(third["result"]["skills"].as_array().unwrap().len(), 2, "{third}");
     assert!(third["result"].get("nextCursor").is_none(), "{third}");
 }
+
+const OTHER_LISTED: &str = "github://o/r/s/SKILL.md";
+const OTHER_LISTED_FILE: &str = "github://o/r/s/a.md";
+const OTHER_DYNAMIC: &str = "github://o/r/dyn/SKILL.md";
+const OTHER_DYNAMIC_FILE: &str = "github://o/r/dyn/data/today.md";
+
+/// alpha serves a listed skill and a dynamic one under `github://`. beta
+/// serves the listed skill too but leaves it out of its listing.
+fn other_scheme_fleet() -> Fleet {
+    let dynamic_entry = || {
+        json!({
+            "uri": OTHER_DYNAMIC,
+            "frontmatter": { "name": "dyn", "description": "d" },
+            "resources": "dynamic"
+        })
+    };
+    let alpha: Script = Arc::new(move |method, params| {
+        let uri = params["uri"].as_str().unwrap_or("");
+        let files = [OTHER_LISTED, OTHER_LISTED_FILE];
+        match method {
+            "skills/list" => Ok(json!({ "skills": [skill_entry(OTHER_LISTED, "s", &files), dynamic_entry()] })),
+            "skills/get" if uri == OTHER_LISTED => Ok(json!({ "skill": skill_entry(uri, "s", &files) })),
+            "skills/get" if uri == OTHER_DYNAMIC => Ok(json!({ "skill": dynamic_entry() })),
+            "resources/read"
+                if files.contains(&uri) || uri == OTHER_DYNAMIC || uri.starts_with("github://o/r/dyn/data/") =>
+            {
+                Ok(file_text("alpha", uri))
+            }
+            _ => Err(invalid("unknown")),
+        }
+    });
+    let beta: Script = Arc::new(|method, params| {
+        let uri = params["uri"].as_str().unwrap_or("");
+        let files = [OTHER_LISTED, OTHER_LISTED_FILE];
+        match method {
+            "skills/list" => Ok(json!({ "skills": [] })),
+            "skills/get" if uri == OTHER_LISTED => Ok(json!({ "skill": skill_entry(uri, "s", &files) })),
+            "resources/read" if files.contains(&uri) => Ok(file_text("beta", uri)),
+            _ => Err(invalid("unknown")),
+        }
+    });
+    Fleet::new(vec![("alpha", false, alpha), ("beta", false, beta)])
+}
+
+#[test]
+fn a_dynamic_skills_files_under_another_scheme_resolve_by_their_original_address() {
+    for confirm_first in [true, false] {
+        let fleet = other_scheme_fleet();
+        if confirm_first {
+            let got = fleet.send(None, "skills/get", json!({ "uri": OTHER_DYNAMIC }));
+            assert_eq!(got["result"]["skill"]["resources"], "dynamic", "{got}");
+        }
+        let read = fleet.send(None, "resources/read", json!({ "uri": OTHER_DYNAMIC_FILE }));
+        assert_eq!(
+            read["result"]["contents"][0]["text"],
+            format!("{OTHER_DYNAMIC_FILE} from alpha"),
+            "confirmed first: {confirm_first}: {read}"
+        );
+    }
+}
+
+#[test]
+fn a_known_claimant_never_proves_an_other_scheme_address_is_unique() {
+    let fleet = other_scheme_fleet();
+    // alpha's manifest is now known; beta's listing left the skill out.
+    walk_listing(&fleet, None);
+    for uri in [OTHER_LISTED, OTHER_LISTED_FILE] {
+        let read = fleet.send(None, "resources/read", json!({ "uri": uri }));
+        assert_eq!(
+            candidates(&read),
+            vec![
+                format!("skill://alpha.raw/{uri}"),
+                format!("skill://beta.raw/{uri}")
+            ],
+            "{uri}: {read}"
+        );
+    }
+    assert!(
+        fleet.log("alpha").iter().chain(fleet.log("beta").iter()).all(|line| !line.starts_with("resources/read")),
+        "an ambiguous address is never read"
+    );
+}
