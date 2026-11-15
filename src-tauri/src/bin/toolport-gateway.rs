@@ -994,7 +994,7 @@ impl OpenGate {
 /// calling `finish_open_*`, clear the opening gate and fail waiters (WS1-4).
 struct LeadOpenGuard {
     subscriptions: Arc<Mutex<ResourceSubscriptionTable>>,
-    uri: String,
+    origin: SubscriptionOrigin,
     gate: Arc<OpenGate>,
     armed: bool,
 }
@@ -1014,13 +1014,17 @@ impl Drop for LeadOpenGuard {
             .subscriptions
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        // Only finish if this gate is still the in-flight open for the URI.
+        // Only finish if this gate is still the in-flight open for the origin.
         let still_ours = table
             .opening
-            .get(&self.uri)
+            .get(&self.origin)
             .is_some_and(|g| Arc::ptr_eq(g, &self.gate));
         if still_ours {
-            table.finish_open_err(&self.uri, &self.gate, "resource subscribe aborted".into());
+            table.finish_open_err(
+                &self.origin,
+                &self.gate,
+                "resource subscribe aborted".into(),
+            );
         }
     }
 }
@@ -1037,36 +1041,64 @@ enum BeginSubscribe {
     Wait(Arc<OpenGate>),
 }
 
+/// Where a subscription's updates come from: the server that owns it and the
+/// address that server itself uses. Two servers serving the same address are
+/// two origins, and a skills gateway address shares its origin with the
+/// original address it stands for.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+struct SubscriptionOrigin {
+    owner: String,
+    downstream: String,
+}
+
+impl SubscriptionOrigin {
+    fn new(owner: &str, downstream: &str) -> Self {
+        Self {
+            owner: owner.to_string(),
+            downstream: downstream.to_string(),
+        }
+    }
+}
+
 /// Per-session / per-URI resource subscription tracking for SOU-394.
 ///
 /// Policy: always-on proxy. The gateway advertises `resources.subscribe` and
 /// fails closed when no owner can subscribe (unknown URI, out of scope, or
-/// downstream reject). Downstream subscribe is reference-counted: first
-/// upstream session for a URI opens the downstream sub; last close drops it.
-/// Concurrent first-subscribers single-flight via [`OpenGate`].
+/// downstream reject). Downstream subscribe is reference-counted per origin:
+/// the first upstream holder of `(server, downstream address)` opens it and the
+/// last one to leave closes it. Each holder keeps the client-facing address it
+/// subscribed with, so an update reaches exactly the clients subscribed to that
+/// origin, under their own address. Concurrent first subscribers single-flight
+/// via [`OpenGate`].
 #[derive(Default)]
 struct ResourceSubscriptionTable {
-    /// session_id -> subscribed URIs
-    by_session: HashMap<String, HashSet<String>>,
-    /// uri -> sessions interested in updates
-    by_uri: HashMap<String, HashSet<String>>,
-    /// uri -> owning downstream server id (set when the first session subscribes)
-    uri_owner: HashMap<String, String>,
-    /// uri -> gate while the first downstream subscribe is in flight
-    opening: HashMap<String, Arc<OpenGate>>,
-    /// uri -> the address its owner uses, when the client-facing address is
-    /// a skills gateway address (`skill://alpha/x` is `skill://x` on alpha).
-    /// Absent when they are the same.
-    downstream: HashMap<String, String>,
+    /// session id -> client-facing address -> the origin it rides on
+    by_session: HashMap<String, HashMap<String, SubscriptionOrigin>>,
+    /// origin -> every `(session, client-facing address)` holding it
+    holders: HashMap<SubscriptionOrigin, HashSet<(String, String)>>,
+    /// origin -> gate while its first downstream subscribe is in flight
+    opening: HashMap<SubscriptionOrigin, Arc<OpenGate>>,
 }
 
 impl ResourceSubscriptionTable {
     fn total_count(&self) -> usize {
-        self.by_uri.values().map(|s| s.len()).sum()
+        self.by_session.values().map(HashMap::len).sum()
+    }
+
+    /// Whether `session` holds a subscription to the client-facing `uri`.
+    fn holds(&self, session: &str, uri: &str) -> bool {
+        self.by_session
+            .get(session)
+            .is_some_and(|uris| uris.contains_key(uri))
+    }
+
+    /// The origin `session`'s subscription to `uri` rides on.
+    fn origin_of(&self, session: &str, uri: &str) -> Option<&SubscriptionOrigin> {
+        self.by_session.get(session).and_then(|uris| uris.get(uri))
     }
 
     fn check_limits(&self, session: &str) -> Result<(), String> {
-        let session_count = self.by_session.get(session).map(|s| s.len()).unwrap_or(0);
+        let session_count = self.by_session.get(session).map(HashMap::len).unwrap_or(0);
         if session_count >= MAX_RESOURCE_SUBS_PER_SESSION {
             return Err(format!(
                 "subscription limit ({MAX_RESOURCE_SUBS_PER_SESSION}) reached for this session"
@@ -1080,272 +1112,267 @@ impl ResourceSubscriptionTable {
         Ok(())
     }
 
-    fn insert_local(&mut self, session: &str, uri: &str, owner: &str) {
+    fn insert_local(&mut self, session: &str, uri: &str, origin: &SubscriptionOrigin) {
         self.by_session
             .entry(session.to_string())
             .or_default()
-            .insert(uri.to_string());
-        self.by_uri
-            .entry(uri.to_string())
+            .insert(uri.to_string(), origin.clone());
+        self.holders
+            .entry(origin.clone())
             .or_default()
-            .insert(session.to_string());
-        self.uri_owner
-            .entry(uri.to_string())
-            .or_insert_with(|| owner.to_string());
+            .insert((session.to_string(), uri.to_string()));
+    }
+
+    /// A session already subscribed to `uri` asked again. The same origin is
+    /// idempotent; another origin means the address now resolves elsewhere,
+    /// which must not silently move or double the subscription.
+    fn check_existing(
+        &self,
+        session: &str,
+        uri: &str,
+        origin: &SubscriptionOrigin,
+    ) -> Result<bool, String> {
+        match self.origin_of(session, uri) {
+            None => Ok(false),
+            Some(held) if held == origin => Ok(true),
+            Some(_) => Err(format!(
+                "'{}' is already subscribed from another server; unsubscribe it first",
+                integrity::sanitize_wrapper_label(uri)
+            )),
+        }
     }
 
     /// Register local interest without coordinating an opening race (tests /
-    /// simple paths). `Ok(true)` when this is the first session for `uri`.
+    /// simple paths). `Ok(true)` when this is the first holder of its origin.
     #[cfg(test)]
     fn add(&mut self, session: &str, uri: &str, owner: &str) -> Result<bool, String> {
-        if self
-            .by_session
-            .get(session)
-            .is_some_and(|s| s.contains(uri))
-        {
+        self.add_origin(session, uri, &SubscriptionOrigin::new(owner, uri))
+    }
+
+    #[cfg(test)]
+    fn add_origin(
+        &mut self,
+        session: &str,
+        uri: &str,
+        origin: &SubscriptionOrigin,
+    ) -> Result<bool, String> {
+        if self.check_existing(session, uri, origin)? {
             return Ok(false);
         }
         self.check_limits(session)?;
-        let first_global = !self.uri_owner.contains_key(uri);
-        self.insert_local(session, uri, owner);
-        Ok(first_global)
+        let first = !self.holders.contains_key(origin);
+        self.insert_local(session, uri, origin);
+        Ok(first)
     }
 
-    /// Begin a subscribe with single-flight for the first downstream open.
+    /// Begin a subscribe with single-flight for the origin's first downstream
+    /// open.
     fn begin_subscribe(
         &mut self,
         session: &str,
         uri: &str,
-        owner: &str,
+        origin: &SubscriptionOrigin,
     ) -> Result<BeginSubscribe, String> {
-        if let Some(gate) = self.opening.get(uri) {
+        if let Some(gate) = self.opening.get(origin) {
             return Ok(BeginSubscribe::Wait(Arc::clone(gate)));
         }
-        if self
-            .by_session
-            .get(session)
-            .is_some_and(|s| s.contains(uri))
-        {
+        if self.check_existing(session, uri, origin)? {
             return Ok(BeginSubscribe::AlreadyLocal);
         }
         self.check_limits(session)?;
-        if self.uri_owner.contains_key(uri) {
-            // Downstream already open for other sessions.
-            self.insert_local(session, uri, owner);
+        if self.holders.contains_key(origin) {
+            // Downstream already open for other holders.
+            self.insert_local(session, uri, origin);
             return Ok(BeginSubscribe::Joined);
         }
-        // First global subscriber: claim leadership.
+        // First holder of this origin: claim leadership.
         let gate = OpenGate::new();
-        self.opening.insert(uri.to_string(), Arc::clone(&gate));
-        self.insert_local(session, uri, owner);
+        self.opening.insert(origin.clone(), Arc::clone(&gate));
+        self.insert_local(session, uri, origin);
         Ok(BeginSubscribe::Lead(gate))
     }
 
     /// Downstream open succeeded; release waiters.
-    fn finish_open_ok(&mut self, uri: &str, gate: &OpenGate) {
-        self.opening.remove(uri);
+    fn finish_open_ok(&mut self, origin: &SubscriptionOrigin, gate: &OpenGate) {
+        self.opening.remove(origin);
         gate.finish(Ok(()));
     }
 
-    /// Downstream open failed; drop every local holder for `uri` and release
+    /// Downstream open failed; drop every local holder of `origin` and release
     /// waiters with the error so they must retry rather than stay half-subscribed.
-    fn finish_open_err(&mut self, uri: &str, gate: &OpenGate, err: String) {
-        self.clear_uri(uri);
-        self.opening.remove(uri);
+    fn finish_open_err(&mut self, origin: &SubscriptionOrigin, gate: &OpenGate, err: String) {
+        self.clear_origin(origin);
+        self.opening.remove(origin);
         gate.finish(Err(err));
     }
 
     /// After a successful wait, join the now-open subscription.
-    fn join_open(&mut self, session: &str, uri: &str, owner: &str) -> Result<(), String> {
-        if self
-            .by_session
-            .get(session)
-            .is_some_and(|s| s.contains(uri))
-        {
+    fn join_open(
+        &mut self,
+        session: &str,
+        uri: &str,
+        origin: &SubscriptionOrigin,
+    ) -> Result<(), String> {
+        if self.check_existing(session, uri, origin)? {
             return Ok(());
         }
-        if !self.uri_owner.contains_key(uri) {
+        if !self.holders.contains_key(origin) {
             return Err("downstream resource subscription is not open".to_string());
         }
         self.check_limits(session)?;
-        self.insert_local(session, uri, owner);
+        self.insert_local(session, uri, origin);
         Ok(())
     }
 
-    /// The address `uri`'s owner uses for it.
-    fn downstream_of(&self, uri: &str) -> String {
-        self.downstream
-            .get(uri)
-            .cloned()
-            .unwrap_or_else(|| uri.to_string())
-    }
-
-    /// Record the address the owner uses for a client-facing `uri`.
-    fn set_downstream(&mut self, uri: &str, downstream: &str) {
-        if uri == downstream {
-            self.downstream.remove(uri);
-        } else {
-            self.downstream
-                .insert(uri.to_string(), downstream.to_string());
+    /// Remove one subscription. Returns its origin when this was the origin's
+    /// last holder, so the caller closes the downstream subscription.
+    fn remove(&mut self, session: &str, uri: &str) -> Option<SubscriptionOrigin> {
+        let uris = self.by_session.get_mut(session)?;
+        let origin = uris.remove(uri)?;
+        if uris.is_empty() {
+            self.by_session.remove(session);
         }
-    }
-
-    /// Whether another open client-facing address shares `owner`'s
-    /// downstream subscription to `downstream`, so it must stay open.
-    fn shares_downstream(&self, except: &str, owner: &str, downstream: &str) -> bool {
-        self.uri_owner.iter().any(|(uri, uri_owner)| {
-            uri != except
-                && uri_owner == owner
-                && !self.opening.contains_key(uri)
-                && self.downstream_of(uri) == downstream
-        })
-    }
-
-    /// The client-facing addresses `producer` owns whose downstream address is
-    /// `downstream`, for fanning out its `notifications/resources/updated`.
-    fn uris_for_update(&self, producer: &str, downstream: &str) -> Vec<String> {
-        let mut uris: Vec<String> = self
-            .uri_owner
-            .iter()
-            .filter(|(uri, owner)| {
-                owner.as_str() == producer && self.downstream_of(uri) == downstream
-            })
-            .map(|(uri, _)| uri.clone())
-            .collect();
-        uris.sort();
-        uris
-    }
-
-    fn forget_downstream(&mut self, uri: &str) {
-        self.downstream.remove(uri);
-    }
-
-    /// Remove one subscription. Returns the owner when this was the last session
-    /// for the URI (caller should drop the downstream subscription).
-    fn remove(&mut self, session: &str, uri: &str) -> Option<String> {
-        let had = self
-            .by_session
-            .get_mut(session)
-            .is_some_and(|s| s.remove(uri));
-        if !had {
+        let holders = self.holders.get_mut(&origin)?;
+        holders.remove(&(session.to_string(), uri.to_string()));
+        if !holders.is_empty() {
             return None;
         }
-        if let Some(set) = self.by_session.get(session) {
-            if set.is_empty() {
-                self.by_session.remove(session);
-            }
-        }
-        if let Some(sessions) = self.by_uri.get_mut(uri) {
-            sessions.remove(session);
-            if sessions.is_empty() {
-                self.by_uri.remove(uri);
-                self.opening.remove(uri);
-                let downstream = self.downstream_of(uri);
-                let owner = self.uri_owner.remove(uri);
-                self.forget_downstream(uri);
-                return owner.filter(|owner| !self.shares_downstream(uri, owner, &downstream));
-            }
-        }
-        None
+        self.holders.remove(&origin);
+        self.opening.remove(&origin);
+        Some(origin)
     }
 
     /// Drop every subscription for a disconnected session. Returns
     /// `(downstream uri, owner)` pairs that need a downstream unsubscribe.
     fn drop_session(&mut self, session: &str) -> Vec<(String, String)> {
-        let Some(uris) = self.by_session.remove(session) else {
-            return Vec::new();
-        };
-        let mut need_unsub = Vec::new();
-        for uri in uris {
-            if let Some(sessions) = self.by_uri.get_mut(&uri) {
-                sessions.remove(session);
-                if sessions.is_empty() {
-                    self.by_uri.remove(&uri);
-                    self.opening.remove(&uri);
-                    let downstream = self.downstream_of(&uri);
-                    self.forget_downstream(&uri);
-                    if let Some(owner) = self.uri_owner.remove(&uri) {
-                        if !self.shares_downstream(&uri, &owner, &downstream) {
-                            need_unsub.push((downstream, owner));
-                        }
-                    }
-                }
-            }
-        }
+        let uris: Vec<String> = self
+            .by_session
+            .get(session)
+            .map(|uris| uris.keys().cloned().collect())
+            .unwrap_or_default();
+        let mut need_unsub: Vec<(String, String)> = uris
+            .iter()
+            .filter_map(|uri| self.remove(session, uri))
+            .map(|origin| (origin.downstream, origin.owner))
+            .collect();
+        need_unsub.sort();
         need_unsub
     }
 
-    /// Drop all local state for `uri` (failed open / lost ownership).
-    fn clear_uri(&mut self, uri: &str) {
-        if let Some(sessions) = self.by_uri.remove(uri) {
-            for sid in sessions {
-                if let Some(set) = self.by_session.get_mut(&sid) {
-                    set.remove(uri);
-                    if set.is_empty() {
-                        self.by_session.remove(&sid);
+    /// Drop every holder whose session may no longer receive from the origin's
+    /// server (its scope changed). Returns `(downstream uri, owner)` pairs whose
+    /// last holder went, for a downstream unsubscribe.
+    fn drop_out_of_scope(&mut self, admits: impl Fn(&str, &str) -> bool) -> Vec<(String, String)> {
+        let lapsed: Vec<(String, String)> = self
+            .by_session
+            .iter()
+            .flat_map(|(session, uris)| {
+                uris.iter()
+                    .filter(|(_, origin)| !admits(session, &origin.owner))
+                    .map(|(uri, _)| (session.clone(), uri.clone()))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        let mut need_unsub: Vec<(String, String)> = lapsed
+            .iter()
+            .filter_map(|(session, uri)| self.remove(session, uri))
+            .map(|origin| (origin.downstream, origin.owner))
+            .collect();
+        need_unsub.sort();
+        need_unsub
+    }
+
+    /// Drop every holder of `origin` (failed open / lost ownership / a
+    /// reconnect could not restore it).
+    fn clear_origin(&mut self, origin: &SubscriptionOrigin) {
+        if let Some(holders) = self.holders.remove(origin) {
+            for (session, uri) in holders {
+                if let Some(uris) = self.by_session.get_mut(&session) {
+                    uris.remove(&uri);
+                    if uris.is_empty() {
+                        self.by_session.remove(&session);
                     }
                 }
             }
         }
-        self.uri_owner.remove(uri);
-        self.opening.remove(uri);
-        self.forget_downstream(uri);
+        self.opening.remove(origin);
     }
 
-    /// Drop every client-facing address riding on `owner`'s downstream
-    /// subscription to `downstream` (a reconnect could not restore it).
-    fn clear_downstream(&mut self, owner: &str, downstream: &str) {
-        let uris: Vec<String> = self
-            .uri_owner
-            .iter()
-            .filter(|(uri, uri_owner)| {
-                uri_owner.as_str() == owner && self.downstream_of(uri) == downstream
-            })
-            .map(|(uri, _)| uri.clone())
+    /// Drop every holder of the client-facing `uri`, whatever its origin.
+    #[cfg(test)]
+    fn clear_uri(&mut self, uri: &str) {
+        let origins: Vec<SubscriptionOrigin> = self
+            .by_session
+            .values()
+            .filter_map(|uris| uris.get(uri).cloned())
             .collect();
-        for uri in uris {
-            self.clear_uri(&uri);
+        for origin in origins {
+            self.clear_origin(&origin);
         }
     }
 
-    fn sessions_for_uri(&self, uri: &str) -> Vec<String> {
-        self.by_uri
-            .get(uri)
-            .map(|s| s.iter().cloned().collect())
-            .unwrap_or_default()
+    /// The `(client-facing address, sessions)` that subscribed to `producer`'s
+    /// `downstream` address, for fanning out its `notifications/resources/updated`.
+    fn targets_for_update(&self, producer: &str, downstream: &str) -> Vec<(String, Vec<String>)> {
+        let origin = SubscriptionOrigin::new(producer, downstream);
+        let Some(holders) = self.holders.get(&origin) else {
+            return Vec::new();
+        };
+        let mut by_uri: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for (session, uri) in holders {
+            by_uri.entry(uri.clone()).or_default().push(session.clone());
+        }
+        by_uri
+            .into_iter()
+            .map(|(uri, mut sessions)| {
+                sessions.sort();
+                (uri, sessions)
+            })
+            .collect()
     }
 
-    fn tracked_uri_owners(&self) -> Vec<(String, String)> {
-        self.uri_owner
+    /// Servers other than `producer` that hold subscriptions to `downstream`.
+    fn other_owners_of(&self, producer: &str, downstream: &str) -> Vec<String> {
+        let mut owners: Vec<String> = self
+            .holders
+            .keys()
+            .filter(|origin| origin.downstream == downstream && origin.owner != producer)
+            .map(|origin| origin.owner.clone())
+            .collect();
+        owners.sort();
+        owners
+    }
+
+    /// Sessions holding the client-facing `uri`, from any origin.
+    #[cfg(test)]
+    fn sessions_for_uri(&self, uri: &str) -> Vec<String> {
+        let mut sessions: Vec<String> = self
+            .by_session
             .iter()
-            .map(|(u, o)| (u.clone(), o.clone()))
-            .collect()
+            .filter(|(_, uris)| uris.contains_key(uri))
+            .map(|(session, _)| session.clone())
+            .collect();
+        sessions.sort();
+        sessions
+    }
+
+    fn tracked_origins(&self) -> Vec<SubscriptionOrigin> {
+        let mut origins: Vec<SubscriptionOrigin> = self.holders.keys().cloned().collect();
+        origins.sort();
+        origins
     }
 
     /// Downstream addresses currently subscribed on a given owner server id
     /// (reconnect path), each once.
     fn uris_for_owner(&self, owner: &str) -> Vec<String> {
         let mut uris: Vec<String> = self
-            .uri_owner
-            .iter()
-            .filter(|(_, o)| o.as_str() == owner)
-            .map(|(u, _)| self.downstream_of(u))
+            .holders
+            .keys()
+            .filter(|origin| origin.owner == owner)
+            .map(|origin| origin.downstream.clone())
             .collect();
         uris.sort();
-        uris.dedup();
         uris
-    }
-
-    /// First-writer owner recorded at subscribe time, if any (SOU-398).
-    fn owner_for(&self, uri: &str) -> Option<&str> {
-        self.uri_owner.get(uri).map(String::as_str)
-    }
-
-    #[cfg(test)]
-    fn set_owner(&mut self, uri: &str, owner: &str) {
-        if self.uri_owner.contains_key(uri) {
-            self.uri_owner.insert(uri.to_string(), owner.to_string());
-        }
     }
 }
 
@@ -10316,44 +10343,85 @@ fn fanout_mcp_notification(mcp_sessions: &McpSessions, msg: &Value) {
 /// Deliver `notifications/resources/updated` only to sessions that subscribed
 /// to `uri` (stdio + HTTP SSE). Distinct from list_changed fanout (SOU-394).
 ///
-/// `producer` is the downstream server id that emitted the notification. Fanout
-/// only proceeds when that id matches the URI's first-writer owner (SOU-398);
-/// spoofed or colliding updates are dropped and logged.
+/// `producer` is the downstream server id that emitted the notification, and
+/// `uri` is that server's own address. Only sessions subscribed to that origin
+/// receive it (SOU-398), under the address each one subscribed with, and only
+/// while their scope still includes `producer`: spoofed or colliding updates
+/// are dropped and logged.
 fn deliver_resource_updated(
     stdio: &SessionState,
     mcp_sessions: &McpSessions,
     subs: &Arc<Mutex<ResourceSubscriptionTable>>,
+    registry: &Mutex<Registry>,
     producer: &str,
     uri: &str,
 ) {
-    // A producer's update names its own address; each client-facing address
-    // riding on it (the original, or a skills gateway address) gets it under
-    // the address that client subscribed to.
-    let addressed: Vec<(String, Vec<String>)> = {
+    let addressed = {
         let table = subs
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let uris = table.uris_for_update(producer, uri);
-        if uris.is_empty() {
-            if let Some(owner) = table.owner_for(uri) {
+        let addressed = table.targets_for_update(producer, uri);
+        if addressed.is_empty() {
+            let owners = table.other_owners_of(producer, uri);
+            if !owners.is_empty() {
                 eprintln!(
                     "toolport: resources/updated for '{uri}' from '{producer}' dropped \
-                     (owned by '{owner}')"
+                     (subscribed from {owners:?})"
                 );
             }
-            // No active subscription for this URI from this producer.
+            // No active subscription to this origin.
             return;
         }
-        uris.into_iter()
-            .map(|client_uri| {
-                let sessions = table.sessions_for_uri(&client_uri);
-                (client_uri, sessions)
-            })
-            .collect()
+        addressed
     };
     for (client_uri, targets) in addressed {
-        deliver_resource_update_to(stdio, mcp_sessions, &client_uri, targets);
+        deliver_resource_update_to(
+            stdio,
+            mcp_sessions,
+            &client_uri,
+            targets,
+            (registry, producer),
+        );
     }
+}
+
+/// Whether `server` is inside the scope a session was minted with.
+fn minted_scope_admits(owner: Option<&McpSessionOwner>, server: &str) -> bool {
+    owner
+        .and_then(|owner| owner.scope.as_ref())
+        .is_none_or(|scope| scope.iter().any(|id| id == server))
+}
+
+/// Whether a session minted for `owner` may still receive traffic from
+/// `server`: the server is inside the scope the session was minted with, and
+/// inside its identity's scope under the current registry. A client whose
+/// profile was narrowed, or that was removed, stops receiving at once rather
+/// than when its session next makes a request.
+fn session_admits(reg: &Registry, owner: Option<&McpSessionOwner>, server: &str) -> bool {
+    if !minted_scope_admits(owner, server) {
+        return false;
+    }
+    let Some(owner) = owner else {
+        return true;
+    };
+    let enabled = |profile: &str| {
+        reg.enabled_servers_for(profile)
+            .iter()
+            .any(|entry| entry.id == server)
+    };
+    if let Some(client) = owner.identity.strip_prefix("client:") {
+        return reg
+            .http_clients
+            .iter()
+            .find(|entry| entry.id == client)
+            .is_some_and(|client| client.profile.trim().is_empty() || enabled(&client.profile));
+    }
+    if owner.identity.starts_with("adapter:") {
+        if let Some(profile) = owner.profile.as_deref() {
+            return enabled(profile);
+        }
+    }
+    true
 }
 
 /// Write one `notifications/resources/updated` for `uri` to the sessions in
@@ -10363,6 +10431,7 @@ fn deliver_resource_update_to(
     mcp_sessions: &McpSessions,
     uri: &str,
     targets: Vec<String>,
+    (registry, producer): (&Mutex<Registry>, &str),
 ) {
     if targets.is_empty() {
         return;
@@ -10400,6 +10469,27 @@ fn deliver_resource_update_to(
                 .iter()
                 .filter_map(|sid| sessions.get(sid).cloned())
                 .collect()
+        };
+        // This runs on the producer's reader thread, so it never waits on the
+        // registry lock: a holder that is itself waiting on this server would
+        // deadlock. When the lock is busy the scope each session was minted
+        // with still applies, and the registry watcher drops lapsed holders.
+        let targets: Vec<Arc<SessionState>> = match registry.try_lock() {
+            Ok(reg) => targets
+                .into_iter()
+                .filter(|session| session_admits(&reg, session.owner.as_ref(), producer))
+                .collect(),
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => {
+                let reg = poisoned.into_inner();
+                targets
+                    .into_iter()
+                    .filter(|session| session_admits(&reg, session.owner.as_ref(), producer))
+                    .collect()
+            }
+            Err(std::sync::TryLockError::WouldBlock) => targets
+                .into_iter()
+                .filter(|session| minted_scope_admits(session.owner.as_ref(), producer))
+                .collect(),
         };
         for session in targets {
             if !session.takes_notifications() {
@@ -10666,9 +10756,10 @@ fn make_resource_updated_sink(
     stdio: Arc<SessionState>,
     mcp_sessions: McpSessions,
     subs: Arc<Mutex<ResourceSubscriptionTable>>,
+    registry: Arc<Mutex<Registry>>,
 ) -> ResourceUpdatedDispatch {
     Arc::new(move |producer: String, uri: String| {
-        deliver_resource_updated(&stdio, &mcp_sessions, &subs, &producer, &uri);
+        deliver_resource_updated(&stdio, &mcp_sessions, &subs, &registry, &producer, &uri);
     })
 }
 
@@ -10737,8 +10828,8 @@ fn handle_resource_subscription(
             .resource_subs
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .owner_for(uri)
-            .map(|owner| (owner.to_string(), String::new())),
+            .origin_of(&active_resource_session_id(), uri)
+            .map(|origin| (origin.owner.clone(), origin.downstream.clone())),
         Err(response) => return Some(response),
     };
     // Same ownership + scope rules as resources/read (fail closed / not-found).
@@ -10781,6 +10872,7 @@ fn handle_resource_subscription(
         }
     };
     let session = active_resource_session_id();
+    let origin = SubscriptionOrigin::new(&owner, &downstream);
     match method {
         "resources/subscribe" => {
             if let Err(message) = prepare_dispatch(
@@ -10810,9 +10902,7 @@ fn handle_resource_subscription(
                 let already_local = subscriptions
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .by_session
-                    .get(&session)
-                    .is_some_and(|uris| uris.contains(uri));
+                    .holds(&session, uri);
                 if !already_local && state.total_resource_subscriptions() >= MAX_RESOURCE_SUBS_TOTAL
                 {
                     return Some(error(
@@ -10826,13 +10916,8 @@ fn handle_resource_subscription(
                 let mut table = subscriptions
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                match table.begin_subscribe(&session, uri, &owner) {
-                    Ok(b) => {
-                        if matches!(b, BeginSubscribe::Lead(_)) {
-                            table.set_downstream(uri, &downstream);
-                        }
-                        b
-                    }
+                match table.begin_subscribe(&session, uri, &origin) {
+                    Ok(b) => b,
                     Err(e) => {
                         return Some(error(id, -32602, &format!("Toolport: {e}")));
                     }
@@ -10858,21 +10943,11 @@ fn handle_resource_subscription(
                     // fails waiters instead of parking them forever (WS1-4).
                     let mut lead_guard = LeadOpenGuard {
                         subscriptions: Arc::clone(&subscriptions),
-                        uri: uri.to_string(),
+                        origin: origin.clone(),
                         gate: Arc::clone(&gate),
                         armed: true,
                     };
-                    // Another client-facing address for the same origin may
-                    // already hold this downstream subscription open.
-                    let shared = subscriptions
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .shares_downstream(uri, &owner, &downstream);
-                    let opened = if shared {
-                        Ok(json!({}))
-                    } else {
-                        router.subscribe_resource_on_server(&owner, &downstream)
-                    };
+                    let opened = router.subscribe_resource_on_server(&owner, &downstream);
                     match opened {
                         Ok(_)
                             if rooted_active
@@ -10883,7 +10958,7 @@ fn handle_resource_subscription(
                                 .lock()
                                 .unwrap_or_else(std::sync::PoisonError::into_inner);
                             table.finish_open_err(
-                                uri,
+                                &origin,
                                 &gate,
                                 "resource route changed during subscribe".to_string(),
                             );
@@ -10894,7 +10969,7 @@ fn handle_resource_subscription(
                             let mut table = subscriptions
                                 .lock()
                                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-                            table.finish_open_ok(uri, &gate);
+                            table.finish_open_ok(&origin, &gate);
                             lead_guard.disarm();
                             Some(success(id, json!({})))
                         }
@@ -10906,7 +10981,7 @@ fn handle_resource_subscription(
                             let mut table = subscriptions
                                 .lock()
                                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-                            table.finish_open_err(uri, &gate, msg.clone());
+                            table.finish_open_err(&origin, &gate, msg.clone());
                             lead_guard.disarm();
                             Some(error(id, -32602, &format!("Toolport: {msg}")))
                         }
@@ -10928,9 +11003,7 @@ fn handle_resource_subscription(
                         let already_local = subscriptions
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .by_session
-                            .get(&session)
-                            .is_some_and(|uris| uris.contains(uri));
+                            .holds(&session, uri);
                         if !already_local
                             && state.total_resource_subscriptions() >= MAX_RESOURCE_SUBS_TOTAL
                         {
@@ -10945,7 +11018,7 @@ fn handle_resource_subscription(
                         let mut table = subscriptions
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        match table.join_open(&session, uri, &owner) {
+                        match table.join_open(&session, uri, &origin) {
                             Ok(()) => Some(success(id, json!({}))),
                             Err(e) => Some(error(id, -32602, &format!("Toolport: {e}"))),
                         }
@@ -10955,14 +11028,13 @@ fn handle_resource_subscription(
             }
         }
         "resources/unsubscribe" => {
-            let last_owner = {
-                let mut table = subscriptions
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let downstream = table.downstream_of(uri);
-                table.remove(&session, uri).map(|owner| (owner, downstream))
-            };
-            if let Some((owner, downstream)) = last_owner {
+            // The origin recorded at subscribe time, not this resolution: the
+            // session holds what it subscribed to.
+            let last_holder = subscriptions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&session, uri);
+            if let Some(SubscriptionOrigin { owner, downstream }) = last_holder {
                 // Best-effort: local bookkeeping already dropped; a downstream
                 // unsubscribe failure must not leave the client stuck subscribed.
                 // Use the owner recorded at subscribe time so rebuild ownership
@@ -11011,12 +11083,13 @@ fn drop_orphaned_resource_subscriptions(
     let mut table = subs
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    for (uri, owner) in table.tracked_uri_owners() {
-        if router.server_slot(&owner).is_none() {
+    for origin in table.tracked_origins() {
+        if router.server_slot(&origin.owner).is_none() {
             eprintln!(
-                "toolport: resource '{uri}' owner '{owner}' was removed by a rebuild; dropping subscriptions"
+                "toolport: resource '{}' owner '{}' was removed by a rebuild; dropping subscriptions",
+                origin.downstream, origin.owner
             );
-            table.clear_uri(&uri);
+            table.clear_origin(&origin);
         }
     }
 }
@@ -11044,7 +11117,7 @@ fn resubscribe_server_resources(
             let mut table = subs
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            table.clear_downstream(server_id, &uri);
+            table.clear_origin(&SubscriptionOrigin::new(server_id, &uri));
         }
     }
 }
@@ -11110,6 +11183,82 @@ fn cleanup_root_resource_subs_for_session(state: &GatewayState, session: &str) {
             if let Err(error) = router.unsubscribe_resource_on_server(&owner, &uri) {
                 eprintln!(
                     "toolport: cleanup rooted resources/unsubscribe failed for '{uri}' on '{owner}': {error}"
+                );
+            }
+        }
+    }
+}
+
+/// After a registry change, drop every resource subscription whose session may
+/// no longer see its server, and close the downstream subscriptions nobody in
+/// scope still holds. A session minted before the change keeps its SSE stream
+/// until it next makes a request, so without this a narrowed client would keep
+/// receiving updates from a server it can no longer reach.
+fn drop_out_of_scope_resource_subscriptions(host: &HostState, reg: &Registry) {
+    let owners: HashMap<String, Option<McpSessionOwner>> = host
+        .mcp_sessions
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .map(|(id, session)| (id.clone(), session.owner.clone()))
+        .collect();
+    // The stdio client's scope is its router, which drops removed servers on
+    // its own; an HTTP session that is gone is reaped separately.
+    let admits = |session: &str, server: &str| {
+        session == RESOURCE_SUB_STDIO
+            || owners
+                .get(session)
+                .is_none_or(|owner| session_admits(reg, owner.as_ref(), server))
+    };
+    let need_unsub = host
+        .resource_subs
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .drop_out_of_scope(admits);
+    if !need_unsub.is_empty() {
+        let router = host
+            .router
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        for (uri, owner) in need_unsub {
+            if let Err(e) = router.unsubscribe_resource_on_server(&owner, &uri) {
+                eprintln!(
+                    "toolport: out-of-scope resources/unsubscribe failed for '{uri}' on '{owner}': {e}"
+                );
+            }
+        }
+    }
+    let rooted: Vec<_> = {
+        let pool = host
+            .root_launch_pool
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        pool.subscriptions
+            .iter()
+            .map(|(key, table)| {
+                let slot = pool
+                    .launches
+                    .values()
+                    .find(|launch| launch.subscription_key == *key)
+                    .map(|launch| launch.slot.clone());
+                (slot, Arc::clone(table))
+            })
+            .collect()
+    };
+    for (slot, table) in rooted {
+        let need_unsub = table
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .drop_out_of_scope(admits);
+        let Some(slot) = slot else {
+            continue;
+        };
+        let router = Router::new().with_shared_server_slot(&slot);
+        for (uri, owner) in need_unsub {
+            if let Err(error) = router.unsubscribe_resource_on_server(&owner, &uri) {
+                eprintln!(
+                    "toolport: out-of-scope rooted resources/unsubscribe failed for '{uri}' on '{owner}': {error}"
                 );
             }
         }
@@ -12590,6 +12739,7 @@ fn watch_tick(
         };
         let policy_changed = republish_registry_policy(router, policy);
         publish_registry(new_reg.clone());
+        drop_out_of_scope_resource_subscriptions(host, &new_reg);
         if policy_changed {
             host.invalidate_root_views();
             host.invalidate_tool_scope_views();
@@ -13900,6 +14050,7 @@ impl HostState {
                 Arc::clone(&self.resource_stdio),
                 Arc::clone(&self.mcp_sessions),
                 Arc::clone(&subscriptions),
+                Arc::clone(&self.registry),
             );
             let sink_active = Arc::clone(&active);
             let sink: Option<ResourceUpdatedDispatch> = Some(Arc::new(move |producer, uri| {
@@ -22566,6 +22717,7 @@ fn main() {
         Arc::clone(&resource_stdio),
         Arc::clone(&mcp_sessions),
         Arc::clone(&resource_subs),
+        Arc::clone(&registry),
     ));
     // Progress routing (SOU-444). Installed before any downstream connects, so
     // every transport binds a sink; `connect_one` reads it from here rather than
@@ -26865,8 +27017,8 @@ mod tests {
         finish_self_heal_build(&state, built, &Router::new(), None);
         let subs = state.resource_subs.lock().unwrap();
         assert_eq!(
-            subs.tracked_uri_owners(),
-            vec![("fixture://kept".to_string(), "cache".to_string())]
+            subs.tracked_origins(),
+            vec![SubscriptionOrigin::new("cache", "fixture://kept")]
         );
         assert!(subs.sessions_for_uri("fixture://gone").is_empty());
         assert_eq!(subs.total_count(), 1);
@@ -30367,14 +30519,16 @@ mod tests {
             true,
         );
         let resource_subs = Arc::new(Mutex::new(ResourceSubscriptionTable::default()));
+        let registry = Arc::new(Mutex::new(Registry::default()));
         let resource_updated_sink = Some(make_resource_updated_sink(
             Arc::clone(&stdio_upstream),
             Arc::clone(&mcp_sessions),
             Arc::clone(&resource_subs),
+            Arc::clone(&registry),
         ));
         GatewayState {
             host: Arc::new(HostState {
-                registry: Arc::new(Mutex::new(Registry::default())),
+                registry,
                 // Tests stand in for a clean boot load; the ones that care flip it.
                 registry_trusted: Arc::new(AtomicBool::new(true)),
                 router: Arc::new(Mutex::new(Arc::new(Router::new()))),
@@ -35841,7 +35995,13 @@ mod tests {
         assert!(!table.add("s2", "file://a", "alpha").unwrap()); // second session
         assert_eq!(table.sessions_for_uri("file://a").len(), 2);
         assert!(table.remove("s1", "file://a").is_none()); // still held by s2
-        assert_eq!(table.remove("s2", "file://a").as_deref(), Some("alpha"));
+        assert_eq!(
+            table
+                .remove("s2", "file://a")
+                .map(|origin| origin.owner)
+                .as_deref(),
+            Some("alpha")
+        );
         assert!(table.sessions_for_uri("file://a").is_empty());
 
         assert!(table.add("http-1", "file://b", "beta").unwrap());
@@ -35855,7 +36015,11 @@ mod tests {
     fn resource_subscription_begin_subscribe_single_flights_first_open() {
         let mut table = ResourceSubscriptionTable::default();
         let lead = match table
-            .begin_subscribe("s1", "file://x", "alpha")
+            .begin_subscribe(
+                "s1",
+                "file://x",
+                &SubscriptionOrigin::new("alpha", "file://x"),
+            )
             .expect("lead")
         {
             BeginSubscribe::Lead(g) => g,
@@ -35864,7 +36028,11 @@ mod tests {
         // A duplicate request from the same session must also wait for the
         // actual downstream result instead of reporting a premature success.
         match table
-            .begin_subscribe("s1", "file://x", "alpha")
+            .begin_subscribe(
+                "s1",
+                "file://x",
+                &SubscriptionOrigin::new("alpha", "file://x"),
+            )
             .expect("same-session wait")
         {
             BeginSubscribe::Wait(g) => assert!(Arc::ptr_eq(&lead, &g)),
@@ -35872,36 +36040,56 @@ mod tests {
         }
         // Concurrent second session must wait, not join as if already open.
         match table
-            .begin_subscribe("s2", "file://x", "alpha")
+            .begin_subscribe(
+                "s2",
+                "file://x",
+                &SubscriptionOrigin::new("alpha", "file://x"),
+            )
             .expect("wait")
         {
             BeginSubscribe::Wait(g) => assert!(Arc::ptr_eq(&lead, &g)),
             _ => panic!("expected Wait while leader opens"),
         }
         // Leader succeeds: waiters may join.
-        table.finish_open_ok("file://x", &lead);
+        table.finish_open_ok(&SubscriptionOrigin::new("alpha", "file://x"), &lead);
         table
-            .join_open("s2", "file://x", "alpha")
+            .join_open(
+                "s2",
+                "file://x",
+                &SubscriptionOrigin::new("alpha", "file://x"),
+            )
             .expect("join after open");
         assert_eq!(table.sessions_for_uri("file://x").len(), 2);
 
         // Failed open clears everyone and surfaces the error to waiters.
         let mut table2 = ResourceSubscriptionTable::default();
         let lead2 = match table2
-            .begin_subscribe("a", "file://y", "beta")
+            .begin_subscribe(
+                "a",
+                "file://y",
+                &SubscriptionOrigin::new("beta", "file://y"),
+            )
             .expect("lead2")
         {
             BeginSubscribe::Lead(g) => g,
             _ => panic!("expected Lead"),
         };
         let wait_gate = match table2
-            .begin_subscribe("b", "file://y", "beta")
+            .begin_subscribe(
+                "b",
+                "file://y",
+                &SubscriptionOrigin::new("beta", "file://y"),
+            )
             .expect("wait2")
         {
             BeginSubscribe::Wait(g) => g,
             _ => panic!("expected Wait"),
         };
-        table2.finish_open_err("file://y", &lead2, "downstream refused".into());
+        table2.finish_open_err(
+            &SubscriptionOrigin::new("beta", "file://y"),
+            &lead2,
+            "downstream refused".into(),
+        );
         assert!(table2.sessions_for_uri("file://y").is_empty());
         assert_eq!(wait_gate.wait(None).unwrap_err(), "downstream refused");
         assert_eq!(
@@ -36168,7 +36356,11 @@ mod tests {
         {
             let mut held = table.lock().unwrap();
             for index in 0..MAX_RESOURCE_SUBS_TOTAL {
-                held.insert_local(&format!("root-session-{index}"), "fixture://held", "rooted");
+                held.insert_local(
+                    &format!("root-session-{index}"),
+                    "fixture://held",
+                    &SubscriptionOrigin::new("rooted", "fixture://held"),
+                );
             }
         }
         state
@@ -36382,7 +36574,11 @@ mod tests {
         let opening = {
             let mut table = state.resource_subs.lock().unwrap();
             match table
-                .begin_subscribe("leader", "fixture://waiting", "cache")
+                .begin_subscribe(
+                    "leader",
+                    "fixture://waiting",
+                    &SubscriptionOrigin::new("cache", "fixture://waiting"),
+                )
                 .unwrap()
             {
                 BeginSubscribe::Lead(gate) => gate,
@@ -36438,7 +36634,7 @@ mod tests {
         );
 
         state.resource_subs.lock().unwrap().finish_open_err(
-            "fixture://waiting",
+            &SubscriptionOrigin::new("cache", "fixture://waiting"),
             &opening,
             "fixture cleanup".into(),
         );
@@ -36509,7 +36705,7 @@ mod tests {
         table.add("s1", "file://a", "alpha").unwrap();
         table.add("s1", "file://b", "alpha").unwrap();
         table.add("s2", "file://a", "alpha").unwrap();
-        let tracked = table.tracked_uri_owners();
+        let tracked = table.tracked_origins();
         assert_eq!(tracked.len(), 2);
         assert_eq!(table.uris_for_owner("alpha").len(), 2);
         table.clear_uri("file://a");
@@ -36523,8 +36719,13 @@ mod tests {
         // so cleanup can target that server even if aggregation ownership drifts.
         let mut table = ResourceSubscriptionTable::default();
         table.add("s1", "file://x", "alpha").unwrap();
-        table.set_owner("file://x", "alpha");
-        assert_eq!(table.remove("s1", "file://x").as_deref(), Some("alpha"));
+        assert_eq!(
+            table
+                .remove("s1", "file://x")
+                .map(|origin| origin.owner)
+                .as_deref(),
+            Some("alpha")
+        );
         // Drop session returns (uri, owner) pairs for owner-aware unsub.
         table.add("http-1", "file://y", "beta").unwrap();
         table.add("http-1", "file://z", "gamma").unwrap();
@@ -36568,6 +36769,7 @@ mod tests {
             &state.stdio_upstream,
             &state.mcp_sessions,
             &state.resource_subs,
+            &state.registry,
             "srv",
             "fixture://only-s1",
         );
@@ -38621,6 +38823,7 @@ mod tests {
             &state.stdio_upstream,
             &state.mcp_sessions,
             &state.resource_subs,
+            &state.registry,
             "beta",
             "fixture://owned-by-alpha",
         );
@@ -38639,6 +38842,7 @@ mod tests {
             &state.stdio_upstream,
             &state.mcp_sessions,
             &state.resource_subs,
+            &state.registry,
             "alpha",
             "fixture://owned-by-alpha",
         );
@@ -38667,6 +38871,7 @@ mod tests {
             &state.stdio_upstream,
             &state.mcp_sessions,
             &state.resource_subs,
+            &state.registry,
             "alpha",
             "fixture://nobody-subbed",
         );
@@ -38686,14 +38891,23 @@ mod tests {
     }
 
     #[test]
-    fn resource_subscription_owner_for_matches_first_writer() {
+    fn resource_subscription_origins_stay_with_the_server_each_session_chose() {
         let mut table = ResourceSubscriptionTable::default();
         table.add("s1", "file://a", "alpha").unwrap();
-        assert_eq!(table.owner_for("file://a"), Some("alpha"));
-        // Second session cannot change owner via insert path.
-        table.add("s2", "file://a", "beta").unwrap();
-        assert_eq!(table.owner_for("file://a"), Some("alpha"));
-        assert_eq!(table.owner_for("file://missing"), None);
+        // A second session subscribing to the same address from another
+        // server opens its own origin; it never inherits alpha's.
+        assert!(table.add("s2", "file://a", "beta").unwrap());
+        assert_eq!(table.origin_of("s1", "file://a").unwrap().owner, "alpha");
+        assert_eq!(table.origin_of("s2", "file://a").unwrap().owner, "beta");
+        assert_eq!(
+            table.targets_for_update("alpha", "file://a"),
+            vec![("file://a".to_string(), vec!["s1".to_string()])]
+        );
+        assert_eq!(
+            table.targets_for_update("beta", "file://a"),
+            vec![("file://a".to_string(), vec!["s2".to_string()])]
+        );
+        assert!(table.origin_of("s1", "file://missing").is_none());
     }
 
     #[test]

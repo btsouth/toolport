@@ -235,6 +235,8 @@ struct ScriptFake {
     log: Arc<Mutex<Vec<String>>>,
     directory_read: bool,
     script: Script,
+    /// The resource addresses its modern subscription listener carries.
+    listening: Vec<String>,
 }
 
 impl Transport for ScriptFake {
@@ -280,6 +282,27 @@ impl Transport for ScriptFake {
     fn notify(&mut self, _method: &str, _params: Value) -> Result<(), downstream::TransportError> {
         Ok(())
     }
+
+    /// A modern server learns its resource subscriptions from the listener
+    /// filter; logged as the legacy subscribe/unsubscribe they stand for.
+    fn set_subscription_listener(
+        &mut self,
+        filter: downstream::SubscriptionFilter,
+    ) -> Result<(), downstream::TransportError> {
+        let mut log = self.log.lock().unwrap();
+        for uri in &filter.resource_subscriptions {
+            if !self.listening.contains(uri) {
+                log.push(format!("resources/subscribe {uri}"));
+            }
+        }
+        for uri in &self.listening {
+            if !filter.resource_subscriptions.contains(uri) {
+                log.push(format!("resources/unsubscribe {uri}"));
+            }
+        }
+        self.listening = filter.resource_subscriptions;
+        Ok(())
+    }
 }
 
 fn unknown_method() -> downstream::TransportError {
@@ -321,6 +344,7 @@ impl Fleet {
                 log: Arc::clone(&log),
                 directory_read,
                 script,
+                listening: Vec::new(),
             };
             let mut server = DownstreamServer::connect(name.into(), Box::new(fake)).unwrap();
             server.load_resources_prompts();
@@ -844,6 +868,7 @@ fn a_server_without_the_extension_named_in_an_ambiguity_error_is_reachable() {
             }
             _ => Err(invalid("unknown")),
         }),
+        listening: Vec::new(),
     };
     let mut fleet = Fleet::new(vec![("alpha", false, alpha)]);
     // gamma speaks the handshake protocol and does not declare MCP Skills.
@@ -1017,26 +1042,284 @@ fn two_addresses_for_one_origin_share_one_downstream_subscription() {
     let mut table = ResourceSubscriptionTable::default();
     let gateway = "skill://alpha/x/SKILL.md";
     let original = "skill://x/SKILL.md";
-    // A gateway address and the original address alpha itself uses.
-    for (session, uri) in [("s1", gateway), ("s2", original)] {
-        match table.begin_subscribe(session, uri, "alpha").unwrap() {
-            BeginSubscribe::Lead(gate) => {
-                table.set_downstream(uri, original);
-                table.finish_open_ok(uri, &gate);
-            }
-            _ => panic!("{uri} should lead its own subscription"),
-        }
+    let origin = SubscriptionOrigin::new("alpha", original);
+    // A gateway address and the original address alpha itself uses ride on
+    // one origin: the first opens it, the second joins.
+    match table.begin_subscribe("s1", gateway, &origin).unwrap() {
+        BeginSubscribe::Lead(gate) => table.finish_open_ok(&origin, &gate),
+        _ => panic!("the first holder leads"),
     }
-    assert!(table.shares_downstream(original, "alpha", original));
-    assert_eq!(table.uris_for_update("alpha", original), vec![gateway, original]);
-    assert!(table.uris_for_update("beta", original).is_empty());
+    assert!(matches!(
+        table.begin_subscribe("s2", original, &origin).unwrap(),
+        BeginSubscribe::Joined
+    ));
+    assert_eq!(
+        table.targets_for_update("alpha", original),
+        vec![
+            (gateway.to_string(), vec!["s1".to_string()]),
+            (original.to_string(), vec!["s2".to_string()]),
+        ]
+    );
+    assert!(table.targets_for_update("beta", original).is_empty());
     assert_eq!(table.uris_for_owner("alpha"), vec![original]);
     // The first to leave keeps the shared downstream subscription open; the
     // last one closes it, with the address alpha uses.
-    assert_eq!(table.downstream_of(gateway), original);
     assert_eq!(table.remove("s1", gateway), None);
-    assert_eq!(table.remove("s2", original).as_deref(), Some("alpha"));
-    assert!(table.uris_for_update("alpha", original).is_empty());
+    assert_eq!(table.remove("s2", original), Some(origin));
+    assert!(table.targets_for_update("alpha", original).is_empty());
+}
+
+const SHARED_SKILL: &str = "skill://shared/SKILL.md";
+
+/// alpha and beta both serve `skill://shared/SKILL.md` and accept
+/// subscriptions to it.
+fn shared_skill_fleet() -> Fleet {
+    let serve = || -> Script {
+        Arc::new(|method, params| {
+            let uri = params["uri"].as_str().unwrap_or("");
+            match method {
+                "skills/list" => Ok(json!({ "skills": [skill_entry(SHARED_SKILL, "shared", &[SHARED_SKILL])] })),
+                "skills/get" if uri == SHARED_SKILL => {
+                    Ok(json!({ "skill": skill_entry(SHARED_SKILL, "shared", &[SHARED_SKILL]) }))
+                }
+                "resources/subscribe" | "resources/unsubscribe" if uri == SHARED_SKILL => Ok(json!({})),
+                _ => Err(invalid("unknown")),
+            }
+        })
+    };
+    Fleet::new(vec![("alpha", true, serve()), ("beta", true, serve())])
+}
+
+/// An HTTP gateway over `fleet` with one registered client per entry of
+/// `clients`: `(client id, servers its profile enables)`.
+struct ScopedGateway {
+    state: GatewayState,
+    router: Router,
+}
+
+impl ScopedGateway {
+    fn new(fleet: &Fleet, clients: &[(&str, &[&str])]) -> Self {
+        let state = http_state(false);
+        *state.router.lock().unwrap() = Arc::new(fleet.router.clone());
+        let mut reg = Registry::default();
+        for server in ["alpha", "beta"] {
+            reg.servers.push(ServerEntry {
+                enabled: true,
+                ..stub_server(server, server)
+            });
+        }
+        for (client, servers) in clients {
+            let profile = reg.add_profile(&format!("{client} profile"));
+            for server in *servers {
+                reg.set_access_server(&profile, server, true).unwrap();
+            }
+            reg.http_clients.push(registry::HttpClient {
+                id: client.to_string(),
+                label: client.to_string(),
+                token_sha256: registry::sha256_hex(&format!("token-{client}")),
+                profile,
+                unknown_fields: Default::default(),
+            });
+        }
+        *state.registry.lock().unwrap() = reg;
+        Self {
+            state,
+            router: fleet.router.clone(),
+        }
+    }
+
+    /// Mint a session for `client`, returning its id and its server scope.
+    fn session(&self, client: &str) -> (String, Option<HashSet<String>>) {
+        let reg = self.state.registry.lock().unwrap().clone();
+        let (allowed, caller) =
+            resolve_http_caller(&reg, None, Some(&format!("token-{client}")), false, true).unwrap();
+        let Ok(sid) = mint_mcp_session(&self.state, Some(&caller.session_owner)) else {
+            panic!("mint a session for {client}");
+        };
+        (sid, allowed)
+    }
+
+    fn subscription(
+        &self,
+        method: &str,
+        (sid, allowed): &(String, Option<HashSet<String>>),
+        uri: &str,
+    ) -> Value {
+        let _session = McpSessionGuard::enter(Some(sid.clone()));
+        let request = json!({
+            "jsonrpc": "2.0", "id": 1, "method": method, "params": { "uri": uri }
+        });
+        handle_resource_subscription(&self.state, &self.router, &request, allowed.as_ref(), None, method)
+            .unwrap()
+    }
+
+    /// `server` reports a change to its own address `uri`.
+    fn update(&self, server: &str, uri: &str) {
+        deliver_resource_updated(
+            &self.state.stdio_upstream,
+            &self.state.mcp_sessions,
+            &self.state.resource_subs,
+            &self.state.registry,
+            server,
+            uri,
+        );
+    }
+
+    /// The `resources/updated` addresses queued for a session since last asked.
+    fn updates(&self, (sid, _): &(String, Option<HashSet<String>>)) -> Vec<String> {
+        drain_session(&self.state, sid)
+            .iter()
+            .filter_map(|line| {
+                let line = line.trim().trim_start_matches("data:").trim();
+                let message: Value = serde_json::from_str(line).ok()?;
+                (message["method"] == "notifications/resources/updated")
+                    .then(|| message["params"]["uri"].as_str().unwrap().to_string())
+            })
+            .collect()
+    }
+
+    /// Narrow `client`'s profile to `servers`, as a registry edit would.
+    fn rescope(&self, client: &str, servers: &[&str]) {
+        let mut reg = self.state.registry.lock().unwrap();
+        let profile = reg
+            .http_clients
+            .iter()
+            .find(|entry| entry.id == client)
+            .unwrap()
+            .profile
+            .clone();
+        for server in ["alpha", "beta"] {
+            reg.set_access_server(&profile, server, servers.contains(&server))
+                .unwrap();
+        }
+    }
+
+    fn watcher_reloads(&self) {
+        let reg = self.state.registry.lock().unwrap().clone();
+        drop_out_of_scope_resource_subscriptions(&self.state, &reg);
+    }
+}
+
+#[test]
+fn clients_subscribed_to_one_address_from_different_servers_get_only_their_own_updates() {
+    let fleet = shared_skill_fleet();
+    let gateway = ScopedGateway::new(&fleet, &[("a", &["alpha"]), ("b", &["beta"])]);
+    let a = gateway.session("a");
+    let b = gateway.session("b");
+    // alpha's client subscribes first; beta's client then resolves to beta.
+    for session in [&a, &b] {
+        let reply = gateway.subscription("resources/subscribe", session, SHARED_SKILL);
+        assert!(reply.get("error").is_none(), "{reply}");
+    }
+    let subscribe = format!("resources/subscribe {SHARED_SKILL}");
+    assert_eq!(count(&fleet.log("alpha"), &subscribe), 1);
+    assert_eq!(count(&fleet.log("beta"), &subscribe), 1, "beta's origin is its own subscription");
+
+    gateway.update("alpha", SHARED_SKILL);
+    assert_eq!(gateway.updates(&a), vec![SHARED_SKILL]);
+    assert!(gateway.updates(&b).is_empty(), "alpha's update reached beta's client");
+
+    gateway.update("beta", SHARED_SKILL);
+    assert_eq!(gateway.updates(&b), vec![SHARED_SKILL]);
+    assert!(gateway.updates(&a).is_empty(), "beta's update reached alpha's client");
+}
+
+#[test]
+fn unsubscribing_one_client_keeps_the_other_clients_subscription() {
+    let fleet = shared_skill_fleet();
+    let gateway = ScopedGateway::new(
+        &fleet,
+        &[("a", &["alpha"]), ("a2", &["alpha"]), ("b", &["beta"])],
+    );
+    let a = gateway.session("a");
+    let a2 = gateway.session("a2");
+    let b = gateway.session("b");
+    for session in [&a, &a2, &b] {
+        let reply = gateway.subscription("resources/subscribe", session, SHARED_SKILL);
+        assert!(reply.get("error").is_none(), "{reply}");
+    }
+    let unsubscribe = format!("resources/unsubscribe {SHARED_SKILL}");
+
+    // a leaves: a2 still holds alpha's origin, and beta's is untouched.
+    let reply = gateway.subscription("resources/unsubscribe", &a, SHARED_SKILL);
+    assert!(reply.get("error").is_none(), "{reply}");
+    assert_eq!(count(&fleet.log("alpha"), &unsubscribe), 0);
+    assert_eq!(count(&fleet.log("beta"), &unsubscribe), 0);
+    gateway.update("alpha", SHARED_SKILL);
+    gateway.update("beta", SHARED_SKILL);
+    assert!(gateway.updates(&a).is_empty());
+    assert_eq!(gateway.updates(&a2), vec![SHARED_SKILL]);
+    assert_eq!(gateway.updates(&b), vec![SHARED_SKILL]);
+
+    // b leaves: beta's origin closes; alpha's stays open for a2.
+    gateway.subscription("resources/unsubscribe", &b, SHARED_SKILL);
+    assert_eq!(count(&fleet.log("beta"), &unsubscribe), 1);
+    assert_eq!(count(&fleet.log("alpha"), &unsubscribe), 0);
+    gateway.update("alpha", SHARED_SKILL);
+    assert_eq!(gateway.updates(&a2), vec![SHARED_SKILL]);
+
+    // The last of alpha's holders closes alpha's.
+    gateway.subscription("resources/unsubscribe", &a2, SHARED_SKILL);
+    assert_eq!(count(&fleet.log("alpha"), &unsubscribe), 1);
+}
+
+#[test]
+fn a_scope_change_stops_delivery_and_closes_the_last_out_of_scope_subscription() {
+    let fleet = shared_skill_fleet();
+    let gateway = ScopedGateway::new(&fleet, &[("a", &["alpha"]), ("a2", &["alpha"])]);
+    let a = gateway.session("a");
+    let a2 = gateway.session("a2");
+    for session in [&a, &a2] {
+        let reply = gateway.subscription("resources/subscribe", session, SHARED_SKILL);
+        assert!(reply.get("error").is_none(), "{reply}");
+    }
+    let unsubscribe = format!("resources/unsubscribe {SHARED_SKILL}");
+
+    // a loses alpha. Delivery stops at once, before the watcher reloads.
+    gateway.rescope("a", &["beta"]);
+    gateway.update("alpha", SHARED_SKILL);
+    assert!(gateway.updates(&a).is_empty(), "a narrowed client still received alpha's update");
+    assert_eq!(gateway.updates(&a2), vec![SHARED_SKILL]);
+    // The reload drops a's holder; a2 still keeps alpha's subscription open.
+    gateway.watcher_reloads();
+    assert_eq!(count(&fleet.log("alpha"), &unsubscribe), 0);
+    assert!(gateway.state.resource_subs.lock().unwrap().origin_of(&a.0, SHARED_SKILL).is_none());
+
+    // a2 loses alpha too: nobody in scope holds it, so it closes downstream.
+    gateway.rescope("a2", &[]);
+    gateway.watcher_reloads();
+    assert_eq!(count(&fleet.log("alpha"), &unsubscribe), 1);
+    assert_eq!(gateway.state.resource_subs.lock().unwrap().total_count(), 0);
+    gateway.update("alpha", SHARED_SKILL);
+    assert!(gateway.updates(&a2).is_empty());
+}
+
+#[test]
+fn a_client_never_receives_an_update_from_an_origin_outside_its_scope() {
+    let fleet = shared_skill_fleet();
+    let gateway = ScopedGateway::new(&fleet, &[("a", &["alpha"]), ("all", &["alpha", "beta"])]);
+    let a = gateway.session("a");
+    let all = gateway.session("all");
+    assert!(gateway
+        .subscription("resources/subscribe", &a, SHARED_SKILL)
+        .get("error")
+        .is_none());
+    // The unscoped client names alpha's copy by its gateway address.
+    let alpha_address = "skill://alpha/shared/SKILL.md";
+    let reply = gateway.subscription("resources/subscribe", &all, alpha_address);
+    assert!(reply.get("error").is_none(), "{reply}");
+
+    // beta reports the same address. Nobody subscribed to beta's copy.
+    gateway.update("beta", SHARED_SKILL);
+    assert!(gateway.updates(&a).is_empty());
+    assert!(gateway.updates(&all).is_empty());
+    // A server that serves nothing under that address cannot reach anyone.
+    gateway.update("gamma", SHARED_SKILL);
+    assert!(gateway.updates(&a).is_empty());
+    // alpha's own update reaches both, each under the address it used.
+    gateway.update("alpha", SHARED_SKILL);
+    assert_eq!(gateway.updates(&a), vec![SHARED_SKILL]);
+    assert_eq!(gateway.updates(&all), vec![alpha_address]);
 }
 
 #[test]
