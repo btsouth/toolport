@@ -4898,6 +4898,20 @@ impl Router {
         )
     }
 
+    /// Subscribe on a specific downstream server id with the address it uses,
+    /// for an address the caller already resolved to one origin.
+    pub fn subscribe_resource_on_server(&self, server_id: &str, uri: &str) -> Result<Value, String> {
+        let slot = self.authorized_slot(server_id)?;
+        self.call_with_retry(
+            &slot,
+            None,
+            false,
+            ReplayPolicy::NoAmbiguousReplay,
+            SlotAccess::Locked,
+            |server| locked_server(server)?.subscribe_resource(uri),
+        )
+    }
+
     /// Unsubscribe from resource-updated notifications on the owning downstream
     /// (resolved from current aggregation). Prefer
     /// [`unsubscribe_resource_on_server`] when the original owner was recorded
@@ -5007,7 +5021,17 @@ impl Router {
         cancel: Option<CancelContext>,
     ) -> Result<Value, String> {
         let (server_id, forwarded) = self.resolve_completion(&params)?;
-        let slot = self.authorized_slot(&server_id)?;
+        self.complete_on_server(&server_id, forwarded, cancel)
+    }
+
+    /// Send already-resolved completion params to `server_id`.
+    pub fn complete_on_server(
+        &self,
+        server_id: &str,
+        forwarded: Value,
+        cancel: Option<CancelContext>,
+    ) -> Result<Value, String> {
+        let slot = self.authorized_slot(server_id)?;
         self.call_with_retry(
             &slot,
             cancel.as_ref(),

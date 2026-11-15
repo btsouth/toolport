@@ -58,7 +58,9 @@
 //!   `skills/list`, `skills/get`, skill file `resources/read`, and with `dir`
 //!   `resources/directory/read`. `MOCK_MCP_SKILLS_TAG=<text>` is written into
 //!   every file so a test can tell two servers' same-URI files apart, and
-//!   `MOCK_MCP_SKILLS_PAGED=1` returns one skill per `skills/list` page.
+//!   `MOCK_MCP_SKILLS_PAGED=1` returns one skill per `skills/list` page. It also
+//!   answers `completion/complete` and, on a `grow` call, announces
+//!   `notifications/resources/updated` for every subscribed `skill://` URI.
 //!
 //! The default configuration (no env set) is byte-identical to the pre-SOU-443
 //! fixture apart from the added `echo_meta` tool, so `list_changed`,
@@ -162,6 +164,7 @@ impl Config {
                 .map(std::time::Duration::from_millis),
             start_delay: std::env::var("MOCK_MCP_START_DELAY_MS")
                 .ok()
+
                 .or_else(|| {
                     std::env::args()
                         .find_map(|arg| arg.strip_prefix("--start-delay-ms=").map(str::to_string))
@@ -394,6 +397,7 @@ fn capabilities() -> Value {
             json!({})
         };
         caps["extensions"] = json!({ skills::EXTENSION: settings });
+        caps["completions"] = json!({});
     }
     caps
 }
@@ -524,6 +528,10 @@ mod skills {
                     json!({ "contents": [{ "uri": file, "mimeType": "text/markdown", "text": content }] })
                 })
                 .ok_or((INVALID_PARAMS, format!("No resource at {uri}"))),
+            "completion/complete" => Ok(json!({ "completion": {
+                "values": ["GUIDE.md", "skill://x/references/GUIDE.md"],
+                "hasMore": false
+            } })),
             "resources/directory/read" if directory_read => {
                 let prefix = format!("{uri}/");
                 let mut children: Vec<(String, bool)> = Vec::new();
@@ -1366,11 +1374,20 @@ fn serve_stdio() {
         // A `grow` call just changed all three lists: announce each (after the call
         // response) so a watching gateway re-fetches and surfaces the new entries.
         if state.grown && !was_grown {
-            if state.subscribed_resources.contains("mock://base") {
+            let mut updated: Vec<&String> = state
+                .subscribed_resources
+                .iter()
+                .filter(|uri| {
+                    uri.as_str() == "mock://base"
+                        || skills::mode().is_some() && uri.starts_with("skill://")
+                })
+                .collect();
+            updated.sort();
+            for uri in updated {
                 let update = json!({
                     "jsonrpc": "2.0",
                     "method": "notifications/resources/updated",
-                    "params": { "uri": "mock://base" }
+                    "params": { "uri": uri }
                 });
                 if writeln!(out, "{update}").is_err() {
                     return;

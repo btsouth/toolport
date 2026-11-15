@@ -1011,3 +1011,30 @@ fn a_cycling_upstream_cursor_ends_that_servers_walk_with_a_partial_marker() {
     });
     assert!(partial, "{pages:?}");
 }
+
+#[test]
+fn two_addresses_for_one_origin_share_one_downstream_subscription() {
+    let mut table = ResourceSubscriptionTable::default();
+    let gateway = "skill://alpha/x/SKILL.md";
+    let original = "skill://x/SKILL.md";
+    // A gateway address and the original address alpha itself uses.
+    for (session, uri) in [("s1", gateway), ("s2", original)] {
+        match table.begin_subscribe(session, uri, "alpha").unwrap() {
+            BeginSubscribe::Lead(gate) => {
+                table.set_downstream(uri, original);
+                table.finish_open_ok(uri, &gate);
+            }
+            _ => panic!("{uri} should lead its own subscription"),
+        }
+    }
+    assert!(table.shares_downstream(original, "alpha", original));
+    assert_eq!(table.uris_for_update("alpha", original), vec![gateway, original]);
+    assert!(table.uris_for_update("beta", original).is_empty());
+    assert_eq!(table.uris_for_owner("alpha"), vec![original]);
+    // The first to leave keeps the shared downstream subscription open; the
+    // last one closes it, with the address alpha uses.
+    assert_eq!(table.downstream_of(gateway), original);
+    assert_eq!(table.remove("s1", gateway), None);
+    assert_eq!(table.remove("s2", original).as_deref(), Some("alpha"));
+    assert!(table.uris_for_update("alpha", original).is_empty());
+}

@@ -1054,6 +1054,10 @@ struct ResourceSubscriptionTable {
     uri_owner: HashMap<String, String>,
     /// uri -> gate while the first downstream subscribe is in flight
     opening: HashMap<String, Arc<OpenGate>>,
+    /// uri -> the address its owner uses, when the client-facing address is
+    /// a skills gateway address (`skill://alpha/x` is `skill://x` on alpha).
+    /// Absent when they are the same.
+    downstream: HashMap<String, String>,
 }
 
 impl ResourceSubscriptionTable {
@@ -1168,6 +1172,52 @@ impl ResourceSubscriptionTable {
         Ok(())
     }
 
+    /// The address `uri`'s owner uses for it.
+    fn downstream_of(&self, uri: &str) -> String {
+        self.downstream
+            .get(uri)
+            .cloned()
+            .unwrap_or_else(|| uri.to_string())
+    }
+
+    /// Record the address the owner uses for a client-facing `uri`.
+    fn set_downstream(&mut self, uri: &str, downstream: &str) {
+        if uri == downstream {
+            self.downstream.remove(uri);
+        } else {
+            self.downstream
+                .insert(uri.to_string(), downstream.to_string());
+        }
+    }
+
+    /// Whether another open client-facing address shares `owner`'s
+    /// downstream subscription to `downstream`, so it must stay open.
+    fn shares_downstream(&self, except: &str, owner: &str, downstream: &str) -> bool {
+        self.uri_owner.iter().any(|(uri, uri_owner)| {
+            uri != except
+                && uri_owner == owner
+                && !self.opening.contains_key(uri)
+                && self.downstream_of(uri) == downstream
+        })
+    }
+
+    /// The client-facing addresses `producer` owns whose downstream address is
+    /// `downstream`, for fanning out its `notifications/resources/updated`.
+    fn uris_for_update(&self, producer: &str, downstream: &str) -> Vec<String> {
+        let mut uris: Vec<String> = self
+            .uri_owner
+            .iter()
+            .filter(|(uri, owner)| owner.as_str() == producer && self.downstream_of(uri) == downstream)
+            .map(|(uri, _)| uri.clone())
+            .collect();
+        uris.sort();
+        uris
+    }
+
+    fn forget_downstream(&mut self, uri: &str) {
+        self.downstream.remove(uri);
+    }
+
     /// Remove one subscription. Returns the owner when this was the last session
     /// for the URI (caller should drop the downstream subscription).
     fn remove(&mut self, session: &str, uri: &str) -> Option<String> {
@@ -1188,14 +1238,18 @@ impl ResourceSubscriptionTable {
             if sessions.is_empty() {
                 self.by_uri.remove(uri);
                 self.opening.remove(uri);
-                return self.uri_owner.remove(uri);
+                let downstream = self.downstream_of(uri);
+                let owner = self.uri_owner.remove(uri);
+                self.forget_downstream(uri);
+                return owner
+                    .filter(|owner| !self.shares_downstream(uri, owner, &downstream));
             }
         }
         None
     }
 
-    /// Drop every subscription for a disconnected session. Returns `(uri, owner)`
-    /// pairs that need a downstream unsubscribe.
+    /// Drop every subscription for a disconnected session. Returns
+    /// `(downstream uri, owner)` pairs that need a downstream unsubscribe.
     fn drop_session(&mut self, session: &str) -> Vec<(String, String)> {
         let Some(uris) = self.by_session.remove(session) else {
             return Vec::new();
@@ -1207,8 +1261,12 @@ impl ResourceSubscriptionTable {
                 if sessions.is_empty() {
                     self.by_uri.remove(&uri);
                     self.opening.remove(&uri);
+                    let downstream = self.downstream_of(&uri);
+                    self.forget_downstream(&uri);
                     if let Some(owner) = self.uri_owner.remove(&uri) {
-                        need_unsub.push((uri, owner));
+                        if !self.shares_downstream(&uri, &owner, &downstream) {
+                            need_unsub.push((downstream, owner));
+                        }
                     }
                 }
             }
@@ -1230,6 +1288,21 @@ impl ResourceSubscriptionTable {
         }
         self.uri_owner.remove(uri);
         self.opening.remove(uri);
+        self.forget_downstream(uri);
+    }
+
+    /// Drop every client-facing address riding on `owner`'s downstream
+    /// subscription to `downstream` (a reconnect could not restore it).
+    fn clear_downstream(&mut self, owner: &str, downstream: &str) {
+        let uris: Vec<String> = self
+            .uri_owner
+            .iter()
+            .filter(|(uri, uri_owner)| uri_owner.as_str() == owner && self.downstream_of(uri) == downstream)
+            .map(|(uri, _)| uri.clone())
+            .collect();
+        for uri in uris {
+            self.clear_uri(&uri);
+        }
     }
 
     fn sessions_for_uri(&self, uri: &str) -> Vec<String> {
@@ -1246,13 +1319,18 @@ impl ResourceSubscriptionTable {
             .collect()
     }
 
-    /// URIs currently tracked for a given owner server id (reconnect path).
+    /// Downstream addresses currently subscribed on a given owner server id
+    /// (reconnect path), each once.
     fn uris_for_owner(&self, owner: &str) -> Vec<String> {
-        self.uri_owner
+        let mut uris: Vec<String> = self
+            .uri_owner
             .iter()
             .filter(|(_, o)| o.as_str() == owner)
-            .map(|(u, _)| u.clone())
-            .collect()
+            .map(|(u, _)| self.downstream_of(u))
+            .collect();
+        uris.sort();
+        uris.dedup();
+        uris
     }
 
     /// First-writer owner recorded at subscribe time, if any (SOU-398).
@@ -8754,10 +8832,22 @@ fn handle_request_with_cancel(
         }
         "completion/complete" => {
             let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
+            // A skills gateway template or address completes on its own origin,
+            // with the address that origin uses; values come back in the form
+            // the client used.
+            let skills_target = mcp_skills_gateway::completion_target(router, allowed, &params);
+            let skills_prefixed = matches!(skills_target, Some(Ok((_, _, true))));
+            let resolved = match skills_target {
+                Some(Ok((server_id, forwarded, _))) => Ok((server_id, Some(forwarded))),
+                Some(Err(message)) => Err(message),
+                None => router
+                    .resolve_completion(&params)
+                    .map(|(server_id, _)| (server_id, None)),
+            };
             // Scope: resolve the owning server first, then check allowed (no leak of
             // out-of-scope prompt/template names beyond a generic invalid-params error).
-            match router.resolve_completion(&params) {
-                Ok((server_id, _)) => {
+            match resolved {
+                Ok((server_id, forwarded)) => {
                     if let Some(set) = allowed {
                         if !server_in_allowed_scope(&server_id, set) {
                             return Some(error(
@@ -8785,9 +8875,18 @@ fn handle_request_with_cancel(
                         Some(name) => recheck_live_prompt_visibility(live_router, &server_id, name),
                         None => Ok(()),
                     })
-                    .and_then(|()| router.complete_with_cancel(params, cancel.clone()))
-                    {
-                        Ok(result) => Some(success(id, result)),
+                    .and_then(|()| match forwarded {
+                        Some(forwarded) => {
+                            router.complete_on_server(&server_id, forwarded, cancel.clone())
+                        }
+                        None => router.complete_with_cancel(params, cancel.clone()),
+                    }) {
+                        Ok(mut result) => {
+                            if skills_prefixed {
+                                mcp_skills_gateway::expose_completion(&server_id, &mut result);
+                            }
+                            Some(success(id, result))
+                        }
                         Err(e) => Some(error(
                             id,
                             -32602,
@@ -10202,23 +10301,44 @@ fn deliver_resource_updated(
     producer: &str,
     uri: &str,
 ) {
-    let targets = {
+    // A producer's update names its own address; each client-facing address
+    // riding on it (the original, or a skills gateway address) gets it under
+    // the address that client subscribed to.
+    let addressed: Vec<(String, Vec<String>)> = {
         let table = subs
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match table.owner_for(uri) {
-            Some(owner) if owner == producer => table.sessions_for_uri(uri),
-            Some(owner) => {
+        let uris = table.uris_for_update(producer, uri);
+        if uris.is_empty() {
+            if let Some(owner) = table.owner_for(uri) {
                 eprintln!(
                     "toolport: resources/updated for '{uri}' from '{producer}' dropped \
                      (owned by '{owner}')"
                 );
-                return;
             }
-            // No active subscription for this URI — same as empty targets.
-            None => return,
+            // No active subscription for this URI from this producer.
+            return;
         }
+        uris.into_iter()
+            .map(|client_uri| {
+                let sessions = table.sessions_for_uri(&client_uri);
+                (client_uri, sessions)
+            })
+            .collect()
     };
+    for (client_uri, targets) in addressed {
+        deliver_resource_update_to(stdio, mcp_sessions, &client_uri, targets);
+    }
+}
+
+/// Write one `notifications/resources/updated` for `uri` to the sessions in
+/// `targets` (stdio and HTTP SSE).
+fn deliver_resource_update_to(
+    stdio: &SessionState,
+    mcp_sessions: &McpSessions,
+    uri: &str,
+    targets: Vec<String>,
+) {
     if targets.is_empty() {
         return;
     }
@@ -10561,16 +10681,53 @@ fn handle_resource_subscription(
             "Toolport: resources subscription requires params.uri",
         ));
     }
+    // A skills address resolves exactly as a skills read does: one origin in
+    // scope, its own address downstream, ambiguity refused.
+    let skills_origin = {
+        let reg = state
+            .registry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        mcp_skills_gateway::subscription_origin(mcp_skills_gateway::SkillsRequest {
+            id: id.clone(),
+            req,
+            reg: &reg,
+            router,
+            allowed,
+            cancel: cancel.cloned(),
+            live_router: Some(&state.router),
+            cache_scoped: false,
+            client: None,
+        })
+    };
+    let skills_origin = match skills_origin {
+        Ok(origin) => origin,
+        // An unsubscribe still finds what it subscribed to.
+        Err(_) if method == "resources/unsubscribe" => state
+            .resource_subs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .owner_for(uri)
+            .map(|owner| (owner.to_string(), String::new())),
+        Err(response) => return Some(response),
+    };
     // Same ownership + scope rules as resources/read (fail closed / not-found).
-    let Some(owner) = router.resource_server(uri).map(str::to_string) else {
-        return Some(error(
-            id,
-            -32602,
-            &format!(
-                "Toolport: no server owns resource '{}'",
-                integrity::sanitize_wrapper_label(uri)
-            ),
-        ));
+    let (owner, downstream) = match skills_origin {
+        Some((owner, downstream)) => (owner, downstream),
+        None => match router.resource_server(uri) {
+            Some(owner) => (owner.to_string(), uri.to_string()),
+            None => {
+                return Some(error(
+                    id,
+                    -32602,
+                    &format!(
+                        "Toolport: no server owns resource '{}'",
+                        integrity::sanitize_wrapper_label(uri)
+                    ),
+                ))
+            }
+        },
     };
     if let Some(set) = allowed {
         if !server_in_allowed_scope(&owner, set) {
@@ -10641,7 +10798,12 @@ fn handle_resource_subscription(
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 match table.begin_subscribe(&session, uri, &owner) {
-                    Ok(b) => b,
+                    Ok(b) => {
+                        if matches!(b, BeginSubscribe::Lead(_)) {
+                            table.set_downstream(uri, &downstream);
+                        }
+                        b
+                    }
                     Err(e) => {
                         return Some(error(id, -32602, &format!("Toolport: {e}")));
                     }
@@ -10671,7 +10833,18 @@ fn handle_resource_subscription(
                         gate: Arc::clone(&gate),
                         armed: true,
                     };
-                    match router.subscribe_resource(uri) {
+                    // Another client-facing address for the same origin may
+                    // already hold this downstream subscription open.
+                    let shared = subscriptions
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .shares_downstream(uri, &owner, &downstream);
+                    let opened = if shared {
+                        Ok(json!({}))
+                    } else {
+                        router.subscribe_resource_on_server(&owner, &downstream)
+                    };
+                    match opened {
                         Ok(_)
                             if rooted_active
                                 .as_ref()
@@ -10757,14 +10930,15 @@ fn handle_resource_subscription(
                 let mut table = subscriptions
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                table.remove(&session, uri)
+                let downstream = table.downstream_of(uri);
+                table.remove(&session, uri).map(|owner| (owner, downstream))
             };
-            if let Some(owner) = last_owner {
+            if let Some((owner, downstream)) = last_owner {
                 // Best-effort: local bookkeeping already dropped; a downstream
                 // unsubscribe failure must not leave the client stuck subscribed.
                 // Use the owner recorded at subscribe time so rebuild ownership
                 // drift cannot redirect the unsub to a different server.
-                if let Err(e) = router.unsubscribe_resource_on_server(&owner, uri) {
+                if let Err(e) = router.unsubscribe_resource_on_server(&owner, &downstream) {
                     eprintln!(
                         "toolport: downstream resources/unsubscribe failed for '{uri}' on '{owner}': {e}"
                     );
@@ -10841,7 +11015,7 @@ fn resubscribe_server_resources(
             let mut table = subs
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            table.clear_uri(&uri);
+            table.clear_downstream(server_id, &uri);
         }
     }
 }

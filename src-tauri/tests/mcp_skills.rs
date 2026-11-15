@@ -44,14 +44,29 @@ struct Gateway {
     replies: mpsc::Receiver<Value>,
     dir: PathBuf,
     next_id: u64,
+    /// Messages without an id (notifications) seen while waiting for replies.
+    notifications: Vec<Value>,
+    keep_dir: bool,
 }
 
 impl Drop for Gateway {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
-        let _ = std::fs::remove_dir_all(&self.dir);
+        if !self.keep_dir {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
     }
+}
+
+fn scratch_dir() -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "toolport-mcp-skills-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
 }
 
 impl Gateway {
@@ -60,12 +75,16 @@ impl Gateway {
         configure: impl FnOnce(&mut Registry),
         profile: Option<&str>,
     ) -> Self {
-        let dir = std::env::temp_dir().join(format!(
-            "toolport-mcp-skills-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
+        Self::start_in(scratch_dir(), servers, configure, profile)
+    }
+
+    /// Start a gateway on `dir`, which may hold an earlier run's caches.
+    fn start_in(
+        dir: PathBuf,
+        servers: Vec<Server>,
+        configure: impl FnOnce(&mut Registry),
+        profile: Option<&str>,
+    ) -> Self {
         let mock = env!("CARGO_BIN_EXE_mock-mcp-server");
         let mut reg = Registry::default();
         for server in &servers {
@@ -126,16 +145,21 @@ impl Gateway {
             replies,
             dir,
             next_id: 0,
+            notifications: Vec::new(),
+            keep_dir: false,
         }
+    }
+
+    fn send(&mut self, message: &Value) {
+        serde_json::to_writer(&mut self.stdin, message).unwrap();
+        writeln!(&mut self.stdin).unwrap();
+        self.stdin.flush().unwrap();
     }
 
     fn request(&mut self, method: &str, params: Value) -> Value {
         self.next_id += 1;
         let id = self.next_id;
-        let request = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
-        serde_json::to_writer(&mut self.stdin, &request).unwrap();
-        writeln!(&mut self.stdin).unwrap();
-        self.stdin.flush().unwrap();
+        self.send(&json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }));
         let deadline = Instant::now() + Duration::from_secs(60);
         loop {
             let reply = self
@@ -145,7 +169,52 @@ impl Gateway {
             if reply["id"] == id {
                 return reply;
             }
+            if reply.get("id").is_none() {
+                self.notifications.push(reply);
+            }
         }
+    }
+
+    /// Wait for a notification matching `wanted`, keeping the others.
+    fn notification(&mut self, wanted: impl Fn(&Value) -> bool, within: Duration) -> Option<Value> {
+        if let Some(index) = self.notifications.iter().position(&wanted) {
+            return Some(self.notifications.remove(index));
+        }
+        let deadline = Instant::now() + within;
+        while let Ok(message) = self
+            .replies
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        {
+            if wanted(&message) {
+                return Some(message);
+            }
+            if message.get("id").is_none() {
+                self.notifications.push(message);
+            }
+        }
+        None
+    }
+
+    /// The legacy handshake, with `capabilities.extensions` negotiated.
+    fn handshake(&mut self) -> Value {
+        let init = self.request(
+            "initialize",
+            json!({
+                "protocolVersion": "2025-11-25",
+                "capabilities": { "extensions": {} },
+                "clientInfo": { "name": "handshake", "version": "1" }
+            }),
+        );
+        self.send(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }));
+        init
+    }
+
+    fn transcript(&self, server: &str) -> Vec<Value> {
+        std::fs::read_to_string(self.dir.join(format!("{server}.jsonl")))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .collect()
     }
 
     /// Wait for the first downstream connects. Capabilities come from connected
@@ -621,4 +690,101 @@ fn block_mode_refuses_an_injected_skill_file_instead_of_altering_it() {
         "skill://alpha/x/SKILL.md",
         "skill://alpha/x/references/GUIDE.md",
     );
+}
+
+/// A server on the handshake protocol (`resources/subscribe`) declaring skills.
+fn legacy_skills_server(id: &'static str) -> Server {
+    Server {
+        id,
+        env: vec![
+            ("MOCK_MCP_SKILLS", "1".to_string()),
+            ("MOCK_MCP_SKILLS_TAG", id.to_string()),
+        ],
+    }
+}
+
+fn requests_for<'a>(transcript: &'a [Value], method: &str) -> Vec<&'a Value> {
+    transcript
+        .iter()
+        .filter(|request| request["method"] == method)
+        .collect()
+}
+
+#[test]
+fn subscriptions_and_updates_use_gateway_addresses() {
+    let mut gateway = Gateway::start(
+        vec![legacy_skills_server("alpha"), legacy_skills_server("beta")],
+        |_| {},
+        None,
+    );
+    gateway.handshake();
+    let listed = gateway.request("resources/list", json!({}));
+    assert!(listed.get("result").is_some(), "{listed}");
+    let subscribed = gateway.request(
+        "resources/subscribe",
+        json!({ "uri": "skill://alpha/x/SKILL.md" }),
+    );
+    assert!(subscribed.get("result").is_some(), "{subscribed}");
+    let alpha = gateway.transcript("alpha");
+    let subscribes = requests_for(&alpha, "resources/subscribe");
+    assert_eq!(subscribes.len(), 1, "{alpha:?}");
+    assert_eq!(subscribes[0]["params"]["uri"], "skill://x/SKILL.md");
+    assert!(requests_for(&gateway.transcript("beta"), "resources/subscribe").is_empty());
+
+    // alpha announces an update for its original address; the client hears
+    // the gateway address it subscribed to.
+    let grown = gateway.request("tools/call", json!({ "name": "alpha__grow", "arguments": {} }));
+    assert!(grown.get("result").is_some(), "{grown}");
+    let update = gateway
+        .notification(
+            |message| message["method"] == "notifications/resources/updated",
+            Duration::from_secs(10),
+        )
+        .expect("resources/updated");
+    assert_eq!(update["params"]["uri"], "skill://alpha/x/SKILL.md", "{update}");
+
+    let unsubscribed = gateway.request(
+        "resources/unsubscribe",
+        json!({ "uri": "skill://alpha/x/SKILL.md" }),
+    );
+    assert!(unsubscribed.get("result").is_some(), "{unsubscribed}");
+    let alpha = gateway.transcript("alpha");
+    let unsubscribes = requests_for(&alpha, "resources/unsubscribe");
+    assert_eq!(unsubscribes.len(), 1, "{alpha:?}");
+    assert_eq!(unsubscribes[0]["params"]["uri"], "skill://x/SKILL.md");
+
+    // The shared original address is ambiguous here, and a hidden or unknown
+    // server is not found.
+    for uri in ["skill://x/SKILL.md", "skill://nosuch/x/SKILL.md"] {
+        let response = gateway.request("resources/subscribe", json!({ "uri": uri }));
+        assert_eq!(response["error"]["code"], -32602, "{uri}: {response}");
+    }
+}
+
+#[test]
+fn completions_decode_and_rewrite_skill_addresses() {
+    let mut gateway = Gateway::start(
+        vec![legacy_skills_server("alpha"), legacy_skills_server("beta")],
+        |_| {},
+        None,
+    );
+    gateway.handshake();
+    gateway.request("resources/templates/list", json!({}));
+    let completed = gateway.request(
+        "completion/complete",
+        json!({
+            "ref": { "type": "ref/resource", "uri": "skill://beta/x/references/{file}" },
+            "argument": { "name": "file", "value": "G" }
+        }),
+    );
+    assert_eq!(
+        completed["result"]["completion"]["values"],
+        json!(["GUIDE.md", "skill://beta/x/references/GUIDE.md"]),
+        "{completed}"
+    );
+    let beta = gateway.transcript("beta");
+    let asked = requests_for(&beta, "completion/complete");
+    assert_eq!(asked.len(), 1, "{beta:?}");
+    assert_eq!(asked[0]["params"]["ref"]["uri"], "skill://x/references/{file}");
+    assert!(requests_for(&gateway.transcript("alpha"), "completion/complete").is_empty());
 }

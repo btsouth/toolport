@@ -946,3 +946,106 @@ fn skill_file_refusal(reg: &Registry, server: &str, result: &Value) -> Option<&'
     }
     None
 }
+
+/// `resources/subscribe` and `resources/unsubscribe` (and each address of a
+/// 2026-07-28 `subscriptions/listen`): the origin a skills address names, as
+/// (server, the address that server uses). `Ok(None)` when no skills origin
+/// is known, so the ordinary resource rules apply; `Err` is the ambiguity
+/// response.
+pub(super) fn subscription_origin(
+    request: SkillsRequest<'_>,
+) -> Result<Option<(String, String)>, Value> {
+    let Some(uri) = request.uri() else {
+        return Ok(None);
+    };
+    match request.resolve_address(uri, Kind::File) {
+        Resolution::One(origin) => Ok(Some((origin.server, origin.original))),
+        Resolution::Nothing => Ok(None),
+        Resolution::Ambiguous(response) => Err(response),
+    }
+}
+
+/// Whether `server` publishes `uri` as a resource template or a resource.
+fn publishes(router: &Router, server: &str, uri: &str) -> bool {
+    router
+        .server_resource_templates(server)
+        .iter()
+        .any(|row| row.get("uriTemplate").and_then(Value::as_str) == Some(uri))
+        || router
+            .server_resources(server)
+            .iter()
+            .any(|row| row.get("uri").and_then(Value::as_str) == Some(uri))
+}
+
+/// `completion/complete` on a `ref/resource` in the skills namespace: the
+/// owning server, the params with the address it uses, and whether the
+/// client used a gateway address. `None` when the reference is not a skills
+/// address, so the ordinary completion routing applies. A gateway address
+/// that another in-scope server also publishes literally, or an original
+/// address several servers publish, is ambiguous.
+pub(super) fn completion_target(
+    router: &Router,
+    allowed: Option<&HashSet<String>>,
+    params: &Value,
+) -> Option<Result<(String, Value, bool), String>> {
+    let reference = params.get("ref")?;
+    if reference.get("type").and_then(Value::as_str) != Some("ref/resource") {
+        return None;
+    }
+    let uri = reference.get("uri").and_then(Value::as_str)?;
+    if !is_skill_scheme(uri) {
+        return None;
+    }
+    let literal: Vec<String> = router
+        .server_ids()
+        .into_iter()
+        .filter(|server| in_scope(server, allowed) && publishes(router, server, uri))
+        .collect();
+    let prefixed = mcp_skills::parse_exposed_uri(uri).filter(|(server, original)| {
+        router.has_server(server)
+            && in_scope(server, allowed)
+            && publishes(router, server, original)
+    });
+    let forward = |original: &str| {
+        let mut forwarded = params.clone();
+        forwarded["ref"]["uri"] = json!(original);
+        forwarded
+    };
+    let several = || {
+        let mut candidates: Vec<String> = Vec::new();
+        if let Some((server, original)) = &prefixed {
+            candidates.push(mcp_skills::raw_uri(server, original));
+        }
+        candidates.extend(literal.iter().map(|server| mcp_skills::expose_uri(server, uri)));
+        Err(format!(
+            "several servers publish this address; use one of: {}",
+            candidates
+                .iter()
+                .map(|candidate| integrity::sanitize_wrapper_label(candidate))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ))
+    };
+    match (&prefixed, literal.as_slice()) {
+        (Some((server, original)), []) => Some(Ok((server.clone(), forward(original), true))),
+        (Some(_), _) => Some(several()),
+        (None, [server]) => Some(Ok((server.clone(), forward(uri), false))),
+        (None, []) => None,
+        (None, _) => Some(several()),
+    }
+}
+
+/// Completion values that are skill addresses of `server`, in gateway form,
+/// for a client that completed a gateway address.
+pub(super) fn expose_completion(server: &str, result: &mut Value) {
+    if let Some(values) = result
+        .pointer_mut("/completion/values")
+        .and_then(Value::as_array_mut)
+    {
+        for value in values {
+            if let Some(text) = value.as_str().filter(|text| is_skill_scheme(text)) {
+                *value = json!(mcp_skills::expose_uri(server, text));
+            }
+        }
+    }
+}
