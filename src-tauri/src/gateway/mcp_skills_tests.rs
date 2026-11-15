@@ -1741,3 +1741,42 @@ fn an_other_scheme_skill_file_subscribes_by_its_original_address() {
     let reply = gateway.subscription("resources/subscribe", &all, OTHER_LISTED_FILE);
     assert_eq!(candidates(&reply).len(), 2, "{reply}");
 }
+
+impl ScopedGateway {
+    /// Wait up to `within` for `session` to have been sent an update.
+    fn updates_within(&self, session: &(String, Option<HashSet<String>>), within: Duration) -> Vec<String> {
+        let deadline = Instant::now() + within;
+        loop {
+            let updates = self.updates(session);
+            if !updates.is_empty() || Instant::now() >= deadline {
+                return updates;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+#[test]
+fn a_busy_registry_delays_updates_but_never_lets_a_revoked_client_have_one() {
+    let fleet = shared_skill_fleet();
+    let gateway = ScopedGateway::new(&fleet, &[("a", &["alpha"]), ("a2", &["alpha"])]);
+    let a = gateway.session("a");
+    let a2 = gateway.session("a2");
+    for session in [&a, &a2] {
+        let reply = gateway.subscription("resources/subscribe", session, SHARED_SKILL);
+        assert!(reply.get("error").is_none(), "{reply}");
+    }
+    // a loses alpha; the watcher has not reloaded yet.
+    gateway.rescope("a", &["beta"]);
+    {
+        // Something holds the registry while alpha reports a change.
+        let _busy = gateway.state.registry.lock().unwrap();
+        gateway.update("alpha", SHARED_SKILL);
+        assert!(gateway.updates(&a).is_empty());
+    }
+    // Once the registry is free the update is checked against it: a2 still
+    // may have it, a may not.
+    assert_eq!(gateway.updates_within(&a2, Duration::from_secs(5)), vec![SHARED_SKILL]);
+    assert!(gateway.updates_within(&a, Duration::from_millis(300)).is_empty());
+}
+

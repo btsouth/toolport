@@ -10354,7 +10354,7 @@ fn deliver_resource_updated(
     stdio: &SessionState,
     mcp_sessions: &McpSessions,
     subs: &Arc<Mutex<ResourceSubscriptionTable>>,
-    registry: &Mutex<Registry>,
+    registry: &Arc<Mutex<Registry>>,
     producer: &str,
     uri: &str,
 ) {
@@ -10399,7 +10399,8 @@ fn minted_scope_admits(owner: Option<&McpSessionOwner>, server: &str) -> bool {
 /// inside its identity's scope under the current registry. A client whose
 /// profile was narrowed, or that was removed, stops receiving at once rather
 /// than when its session next makes a request.
-fn session_admits(reg: &Registry, owner: Option<&McpSessionOwner>, server: &str) -> bool {
+fn session_admits(reg: &Registry, session: &SessionState, server: &str) -> bool {
+    let owner = session.owner.as_ref();
     if !minted_scope_admits(owner, server) {
         return false;
     }
@@ -10433,7 +10434,7 @@ fn deliver_resource_update_to(
     mcp_sessions: &McpSessions,
     uri: &str,
     targets: Vec<String>,
-    (registry, producer): (&Mutex<Registry>, &str),
+    (registry, producer): (&Arc<Mutex<Registry>>, &str),
 ) {
     if targets.is_empty() {
         return;
@@ -10474,34 +10475,166 @@ fn deliver_resource_update_to(
         };
         // This runs on the producer's reader thread, so it never waits on the
         // registry lock: a holder that is itself waiting on this server would
-        // deadlock. When the lock is busy the scope each session was minted
-        // with still applies, and the registry watcher drops lapsed holders.
-        let targets: Vec<Arc<SessionState>> = match registry.try_lock() {
-            Ok(reg) => targets
-                .into_iter()
-                .filter(|session| session_admits(&reg, session.owner.as_ref(), producer))
-                .collect(),
-            Err(std::sync::TryLockError::Poisoned(poisoned)) => {
-                let reg = poisoned.into_inner();
-                targets
-                    .into_iter()
-                    .filter(|session| session_admits(&reg, session.owner.as_ref(), producer))
-                    .collect()
+        // deadlock. When the lock is busy, or earlier updates are still waiting
+        // for it, the update waits too and is checked against the registry
+        // once it is free. Authorization the registry no longer grants is
+        // never used, and nothing is lost to contention.
+        let deferred = DeferredUpdates::global();
+        let reg = if deferred.is_idle() {
+            match registry.try_lock() {
+                Ok(reg) => Some(reg),
+                Err(std::sync::TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
+                Err(std::sync::TryLockError::WouldBlock) => None,
             }
-            Err(std::sync::TryLockError::WouldBlock) => targets
-                .into_iter()
-                .filter(|session| minted_scope_admits(session.owner.as_ref(), producer))
-                .collect(),
+        } else {
+            None
         };
-        for session in targets {
-            if !session.takes_notifications() {
+        let Some(reg) = reg else {
+            deferred.defer(registry, targets, producer, uri, &msg);
+            return;
+        };
+        let admitted: Vec<Arc<SessionState>> = targets
+            .into_iter()
+            .filter(|session| session_admits(&reg, session, producer))
+            .collect();
+        drop(reg);
+        for session in admitted {
+            push_resource_update(&session, &msg);
+        }
+    }
+}
+
+/// Write one `notifications/resources/updated` to a session that may have it.
+fn push_resource_update(session: &SessionState, msg: &Value) {
+    if !session.takes_notifications() {
+        return;
+    }
+    let Some(json) = session.notification_json(msg) else {
+        return;
+    };
+    if !session.push_message(json, None) {
+        eprintln!("toolport: MCP session could not take resources/updated; dropped");
+    }
+}
+
+/// One `resources/updated` waiting for the registry before it is checked.
+struct DeferredUpdate {
+    registry: Arc<Mutex<Registry>>,
+    session: Arc<SessionState>,
+    producer: String,
+    uri: String,
+    msg: Value,
+}
+
+/// Updates that arrived while the registry was busy. They are delivered in
+/// arrival order, each checked against the registry as it is when the lock
+/// comes free, by one drainer thread that runs only while the queue is
+/// non-empty. A repeat of an update already waiting for the same session
+/// is folded into it, which keeps the queue bounded by live subscriptions.
+#[derive(Default)]
+struct DeferredUpdates {
+    queue: Mutex<DeferredQueue>,
+}
+
+#[derive(Default)]
+struct DeferredQueue {
+    items: std::collections::VecDeque<DeferredUpdate>,
+    draining: bool,
+}
+
+/// Hard ceiling on waiting updates, beyond the per-session folding.
+const MAX_DEFERRED_UPDATES: usize = 4096;
+
+impl DeferredUpdates {
+    fn global() -> &'static DeferredUpdates {
+        static DEFERRED: OnceLock<DeferredUpdates> = OnceLock::new();
+        DEFERRED.get_or_init(DeferredUpdates::default)
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, DeferredQueue> {
+        self.queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Whether nothing is waiting, so a new update may go straight out
+    /// without overtaking an earlier one.
+    fn is_idle(&self) -> bool {
+        let queue = self.lock();
+        queue.items.is_empty() && !queue.draining
+    }
+
+    fn defer(
+        &'static self,
+        registry: &Arc<Mutex<Registry>>,
+        sessions: Vec<Arc<SessionState>>,
+        producer: &str,
+        uri: &str,
+        msg: &Value,
+    ) {
+        let mut queue = self.lock();
+        for session in sessions {
+            let waiting = queue.items.iter().any(|item| {
+                Arc::ptr_eq(&item.session, &session)
+                    && item.producer == producer
+                    && item.msg == *msg
+            });
+            if waiting {
                 continue;
             }
-            let Some(json) = session.notification_json(&msg) else {
-                continue;
+            if queue.items.len() >= MAX_DEFERRED_UPDATES {
+                eprintln!("toolport: too many resources/updated waiting for the registry; dropped");
+                break;
+            }
+            queue.items.push_back(DeferredUpdate {
+                registry: Arc::clone(registry),
+                session,
+                producer: producer.to_string(),
+                uri: uri.to_string(),
+                msg: msg.clone(),
+            });
+        }
+        if queue.draining || queue.items.is_empty() {
+            return;
+        }
+        queue.draining = true;
+        drop(queue);
+        let spawned = std::thread::Builder::new()
+            .name("toolport-deferred-updates".to_string())
+            .spawn(move || self.drain());
+        if spawned.is_err() {
+            eprintln!("toolport: could not start the resources/updated drainer; retrying on the next update");
+            self.lock().draining = false;
+        }
+    }
+
+    /// Deliver every waiting update, then stop.
+    fn drain(&self) {
+        loop {
+            let item = {
+                let mut queue = self.lock();
+                match queue.items.pop_front() {
+                    Some(item) => item,
+                    None => {
+                        queue.draining = false;
+                        return;
+                    }
+                }
             };
-            if !session.push_message(json, None) {
-                eprintln!("toolport: MCP session could not take resources/updated; dropped");
+            let admitted = {
+                let reg = item
+                    .registry
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                session_admits(&reg, &item.session, &item.producer)
+            };
+            if admitted {
+                push_resource_update(&item.session, &item.msg);
+            } else {
+                eprintln!(
+                    "toolport: resources/updated for '{}' from '{}' withheld; the session no longer has that server",
+                    item.uri, item.producer
+                );
             }
         }
     }
@@ -11194,20 +11327,20 @@ fn cleanup_root_resource_subs_for_session(state: &GatewayState, session: &str) {
 /// until it next makes a request, so without this a narrowed client would keep
 /// receiving updates from a server it can no longer reach.
 fn drop_out_of_scope_resource_subscriptions(host: &HostState, reg: &Registry) {
-    let owners: HashMap<String, Option<McpSessionOwner>> = host
+    let sessions: HashMap<String, Arc<SessionState>> = host
         .mcp_sessions
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .iter()
-        .map(|(id, session)| (id.clone(), session.owner.clone()))
+        .map(|(id, session)| (id.clone(), Arc::clone(session)))
         .collect();
     // The stdio client's scope is its router, which drops removed servers on
     // its own; an HTTP session that is gone is reaped separately.
     let admits = |session: &str, server: &str| {
         session == RESOURCE_SUB_STDIO
-            || owners
+            || sessions
                 .get(session)
-                .is_none_or(|owner| session_admits(reg, owner.as_ref(), server))
+                .is_none_or(|state| session_admits(reg, state, server))
     };
     let need_unsub = host
         .resource_subs
