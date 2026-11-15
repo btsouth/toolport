@@ -237,6 +237,8 @@ struct ScriptFake {
     script: Script,
     /// The resource addresses its modern subscription listener carries.
     listening: Vec<String>,
+    /// Whether it declares the MCP Skills extension.
+    declares: bool,
 }
 
 impl Transport for ScriptFake {
@@ -255,12 +257,16 @@ impl Transport for ScriptFake {
                 "capabilities": {
                     "resources": { "subscribe": true },
                     "completions": {},
-                    "extensions": {
-                        conduit_lib::mcp_skills::EXTENSION: if self.directory_read {
-                            json!({ "directoryRead": true })
-                        } else {
-                            json!({})
-                        }
+                    "extensions": if !self.declares {
+                        json!({})
+                    } else {
+                        json!({
+                            conduit_lib::mcp_skills::EXTENSION: if self.directory_read {
+                                json!({ "directoryRead": true })
+                            } else {
+                                json!({})
+                            }
+                        })
                     }
                 }
             })),
@@ -336,6 +342,13 @@ struct Fleet {
 
 impl Fleet {
     fn new(servers: Vec<(&'static str, bool, Script)>) -> Self {
+        let names: Vec<&str> = servers.iter().map(|(name, _, _)| *name).collect();
+        Self::declaring(servers, &names)
+    }
+
+    /// A fleet in which only the servers named in `declaring` declare the
+    /// extension.
+    fn declaring(servers: Vec<(&'static str, bool, Script)>, declaring: &[&str]) -> Self {
         let mut router = Router::new();
         let mut logs = HashMap::new();
         for (name, directory_read, script) in servers {
@@ -345,6 +358,7 @@ impl Fleet {
                 directory_read,
                 script,
                 listening: Vec::new(),
+                declares: declaring.contains(&name),
             };
             let mut server = DownstreamServer::connect(name.into(), Box::new(fake)).unwrap();
             server.load_resources_prompts();
@@ -878,6 +892,7 @@ fn a_server_without_the_extension_named_in_an_ambiguity_error_is_reachable() {
             _ => Err(invalid("unknown")),
         }),
         listening: Vec::new(),
+        declares: true,
     };
     let mut fleet = Fleet::new(vec![("alpha", false, alpha)]);
     // gamma speaks the handshake protocol and does not declare MCP Skills.
@@ -1146,7 +1161,8 @@ impl ScopedGateway {
         let state = http_state(false);
         *state.router.lock().unwrap() = Arc::new(fleet.router.clone());
         let mut reg = Registry::default();
-        for server in ["alpha", "beta"] {
+        for server in fleet.router.server_ids() {
+            let server = server.as_str();
             reg.servers.push(ServerEntry {
                 enabled: true,
                 ..stub_server(server, server)
@@ -1853,5 +1869,157 @@ fn moving_an_adapter_to_another_profile_revokes_its_subscriptions() {
     assert!(!gateway.holds(&windsurf, SHARED_SKILL), "the remapped folder still holds alpha");
     let unsubscribe = format!("resources/unsubscribe {SHARED_SKILL}");
     assert_eq!(count(&fleet.log("alpha"), &unsubscribe), 1, "nobody left holds alpha's origin");
+}
+
+const ORDINARY_DOC: &str = "github://o/docs/readme.md";
+const ORDINARY_TEMPLATED: &str = "github://o/tpl/one.md";
+const ORDINARY_BROKEN: &str = "github://o/docs/broken.md";
+const ORDINARY_OWN: &str = "github://a/notes/todo.md";
+
+/// An ordinary resource server: lists two documents (one fails to read) and
+/// a template, and accepts subscriptions to them.
+fn ordinary_owner(name: &'static str, listed: &'static [&'static str]) -> Script {
+    Arc::new(move |method, params| {
+        let uri = params["uri"].as_str().unwrap_or("");
+        match method {
+            "resources/list" => Ok(json!({
+                "resources": listed.iter().map(|uri| json!({ "uri": uri, "name": uri })).collect::<Vec<_>>()
+            })),
+            "resources/templates/list" if name == "gamma" => Ok(json!({
+                "resourceTemplates": [{ "uriTemplate": "github://o/tpl/{name}", "name": "tpl" }]
+            })),
+            "resources/read" if uri == ORDINARY_BROKEN => Err(invalid("that document is gone")),
+            "resources/read" if listed.contains(&uri) || uri.starts_with("github://o/tpl/") => {
+                Ok(file_text(name, uri))
+            }
+            "resources/subscribe" | "resources/unsubscribe" => Ok(json!({})),
+            _ => Err(invalid("unknown")),
+        }
+    })
+}
+
+/// A server that never answers: every skills question fails in transport.
+fn offline_server() -> Script {
+    Arc::new(|method, _| match method {
+        "resources/list" | "resources/templates/list" => Err(unknown_method()),
+        _ => Err(downstream::TransportError::Fatal("connection closed".into())),
+    })
+}
+
+/// A declaring server that has no skills at all.
+fn skill_less_server() -> Script {
+    Arc::new(|method, _| match method {
+        "skills/list" => Ok(json!({ "skills": [], "ttlMs": 60000, "cacheScope": "public" })),
+        _ => Err(invalid("unknown")),
+    })
+}
+
+/// gamma (ordinary, may declare), alpha (ordinary owner of its own notes,
+/// may declare), plus the `others`.
+fn ordinary_fleet(others: &[(&'static str, fn() -> Script)], declaring: &[&str]) -> Fleet {
+    let mut servers: Vec<(&'static str, bool, Script)> = vec![
+        ("gamma", false, ordinary_owner("gamma", &[ORDINARY_DOC, ORDINARY_BROKEN])),
+        ("alpha", false, ordinary_owner("alpha", &[ORDINARY_OWN])),
+    ];
+    for (name, script) in others {
+        servers.push((name, false, script()));
+    }
+    Fleet::declaring(servers, declaring)
+}
+
+#[test]
+fn an_offline_skills_server_never_blocks_a_listed_resource() {
+    let fleet = ordinary_fleet(&[("offline", offline_server)], &["offline"]);
+    let read = fleet.send(None, "resources/read", json!({ "uri": ORDINARY_DOC }));
+    assert_eq!(read["result"]["contents"][0]["text"], format!("{ORDINARY_DOC} from gamma"), "{read}");
+    let gateway = ScopedGateway::new(&fleet, &[("all", &["gamma", "alpha", "offline"])]);
+    let all = gateway.session("all");
+    let reply = gateway.subscription("resources/subscribe", &all, ORDINARY_DOC);
+    assert!(reply.get("error").is_none(), "{reply}");
+    assert_eq!(count(&fleet.log("gamma"), &format!("resources/subscribe {ORDINARY_DOC}")), 1);
+}
+
+#[test]
+fn listed_resources_read_and_subscribe_exactly_as_without_the_extension() {
+    let others: [(&'static str, fn() -> Script); 2] =
+        [("offline", offline_server), ("plain", skill_less_server)];
+    let addresses = [ORDINARY_DOC, ORDINARY_TEMPLATED, ORDINARY_BROKEN, ORDINARY_OWN];
+    // What each address does with nobody declaring the extension: the
+    // ordinary routing the gateway had before it.
+    let baseline_fleet = ordinary_fleet(&others, &[]);
+    let baseline: Vec<(Value, Value)> = addresses
+        .iter()
+        .map(|uri| exchange(&baseline_fleet, uri))
+        .collect();
+    // Every mix of declaring servers, including the ordinary owners
+    // themselves, changes nothing.
+    let names = ["gamma", "alpha", "offline", "plain"];
+    for mask in 1..(1u32 << names.len()) {
+        let declaring: Vec<&str> = names
+            .iter()
+            .enumerate()
+            .filter(|(bit, _)| mask & (1 << bit) != 0)
+            .map(|(_, name)| *name)
+            .collect();
+        let fleet = ordinary_fleet(&others, &declaring);
+        for (uri, expected) in addresses.iter().zip(&baseline) {
+            assert_eq!(&exchange(&fleet, uri), expected, "{uri} with {declaring:?} declaring");
+        }
+    }
+
+    /// The read response and the subscribe reply for `uri`, and who saw them.
+    fn exchange(fleet: &Fleet, uri: &str) -> (Value, Value) {
+        let read = fleet.send(None, "resources/read", json!({ "uri": uri }));
+        let gateway = ScopedGateway::new(fleet, &[("all", &["gamma", "alpha", "offline", "plain"])]);
+        let all = gateway.session("all");
+        let subscribed = gateway.subscription("resources/subscribe", &all, uri);
+        let reached: Vec<&str> = ["gamma", "alpha", "offline", "plain"]
+            .into_iter()
+            .filter(|server| {
+                let log = fleet.log(server);
+                count(&log, &format!("resources/read {uri}")) + count(&log, &format!("resources/subscribe {uri}")) > 0
+            })
+            .collect();
+        (without_nonces(&read), json!({ "reply": without_nonces(&subscribed), "reached": reached }))
+    }
+
+    /// `value` with each external-data marker's random nonce blanked.
+    fn without_nonces(value: &Value) -> Value {
+        let text = value.to_string();
+        let mut out = String::with_capacity(text.len());
+        let mut rest = text.as_str();
+        while let Some(at) = rest.find("Toolport-") {
+            let (head, tail) = rest.split_at(at + "Toolport-".len());
+            out.push_str(head);
+            let hex = tail.bytes().take_while(u8::is_ascii_hexdigit).count();
+            out.push_str(if hex == 8 { "<nonce>" } else { &tail[..hex] });
+            rest = &tail[hex..];
+        }
+        out.push_str(rest);
+        serde_json::from_str(&out).unwrap()
+    }
+}
+
+#[test]
+fn a_listed_resource_another_server_serves_as_a_skill_file_names_both() {
+    let claimant: fn() -> Script = || {
+        Arc::new(|method, params| {
+            let uri = params["uri"].as_str().unwrap_or("");
+            let skill = "github://o/docs/SKILL.md";
+            match method {
+                "skills/list" => Ok(json!({ "skills": [skill_entry(skill, "docs", &[skill, ORDINARY_DOC])] })),
+                "skills/get" if uri == skill => Ok(json!({ "skill": skill_entry(skill, "docs", &[skill, ORDINARY_DOC]) })),
+                _ => Err(invalid("unknown")),
+            }
+        })
+    };
+    let fleet = ordinary_fleet(&[("offline", offline_server), ("beta", claimant)], &["offline", "beta"]);
+    let read = fleet.send(None, "resources/read", json!({ "uri": ORDINARY_DOC }));
+    assert_eq!(
+        candidates(&read),
+        vec![format!("skill://beta.raw/{ORDINARY_DOC}"), format!("skill://gamma.raw/{ORDINARY_DOC}")],
+        "{read}"
+    );
+    assert!(read["error"]["data"].get("unverified").is_none_or(|unverified| unverified == &json!([])), "{read}");
 }
 

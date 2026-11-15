@@ -570,6 +570,18 @@ impl SkillsRequest<'_> {
                 Answer::Absent => {}
             }
         }
+        // An address ordinary routing owns stays with its ordinary owner,
+        // chosen exactly as without the extension. Only a server that answers
+        // it serves the address as a skill file can contest it; a server that
+        // does not answer never takes an address another server lists.
+        if prefixed.is_none() && kind != Kind::Skill {
+            if let Some(ordinary) = router
+                .resource_server(uri)
+                .filter(|server| in_scope(server, self.allowed))
+            {
+                return self.contest_ordinary(uri, ordinary, owners);
+            }
+        }
         // No skills origin serves or might serve the original address: it is
         // an ordinary resource, and the ordinary rules decide who owns it.
         if prefixed.is_none() && owners.is_empty() && silent.is_empty() {
@@ -611,6 +623,30 @@ impl SkillsRequest<'_> {
                 Resolution::Ambiguous(ambiguous(self.id.clone(), &candidates, &unverified))
             }
         }
+    }
+
+    /// Resolve an address ordinary routing gives to `ordinary`. It stays an
+    /// ordinary read unless a declaring server answered that it serves it as
+    /// a skill file: the ordinary owner itself makes it that skill file, and
+    /// any other server makes it ambiguous, naming both.
+    fn contest_ordinary(
+        &self,
+        uri: &str,
+        ordinary: &str,
+        mut claimants: Vec<Origin>,
+    ) -> Resolution {
+        let address = |origin: &Origin| mcp_skills::expose_uri(&origin.server, &origin.original);
+        if claimants.iter().all(|claimant| claimant.server == ordinary) {
+            return match claimants.pop() {
+                Some(own) => Resolution::One(own),
+                None => Resolution::Nothing,
+            };
+        }
+        let mut candidates: Vec<String> = claimants.iter().map(address).collect();
+        if !claimants.iter().any(|claimant| claimant.server == ordinary) {
+            candidates.push(mcp_skills::expose_uri(ordinary, uri));
+        }
+        Resolution::Ambiguous(ambiguous(self.id.clone(), &candidates, &[]))
     }
 
     /// Resolve the request's `uri` for a skills method, or the error to send.
