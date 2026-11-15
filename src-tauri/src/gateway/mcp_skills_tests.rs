@@ -883,3 +883,131 @@ fn a_server_without_the_extension_named_in_an_ambiguity_error_is_reachable() {
     }
 }
 
+/// Collect every page of the client-facing listing.
+fn walk_listing(fleet: &Fleet, allowed: Option<&HashSet<String>>) -> (Vec<String>, Vec<Value>) {
+    let mut uris = Vec::new();
+    let mut pages = Vec::new();
+    let mut params = json!({});
+    loop {
+        let page = fleet.send(allowed, "skills/list", params);
+        assert!(page.get("result").is_some(), "{page}");
+        for skill in page["result"]["skills"].as_array().unwrap() {
+            uris.push(skill["uri"].as_str().unwrap().to_string());
+        }
+        let next = page["result"]["nextCursor"].clone();
+        pages.push(page);
+        if next.is_null() {
+            break;
+        }
+        assert!(pages.len() < 50, "listing does not end");
+        params = json!({ "cursor": next });
+    }
+    (uris, pages)
+}
+
+fn paged_server(name: &'static str, pages: usize, per_page: usize) -> (&'static str, bool, Script) {
+    (
+        name,
+        false,
+        Arc::new(move |method, params| match method {
+            "skills/list" => {
+                let page: usize = params["cursor"]
+                    .as_str()
+                    .and_then(|cursor| cursor.strip_prefix("p"))
+                    .and_then(|n| n.parse().ok())
+                    .unwrap_or(0);
+                let skills: Vec<Value> = (0..per_page)
+                    .map(|i| {
+                        let uri = format!("skill://s{page}-{i}/SKILL.md");
+                        skill_entry(&uri, &format!("s{page}-{i}"), &[&uri])
+                    })
+                    .collect();
+                let mut result = json!({ "skills": skills, "ttlMs": 60000, "cacheScope": "public" });
+                if page + 1 < pages {
+                    result["nextCursor"] = json!(format!("p{}", page + 1));
+                }
+                Ok(result)
+            }
+            _ => Err(invalid("unknown")),
+        }),
+    )
+}
+
+#[test]
+fn the_merged_listing_is_paginated_and_nothing_is_cut_off() {
+    let fleet = Fleet::new(vec![paged_server("alpha", 3, 2), paged_server("beta", 1, 3)]);
+    let (uris, pages) = walk_listing(&fleet, None);
+    assert_eq!(uris.len(), 9, "{uris:?}");
+    assert!(pages.len() >= 4, "one upstream page per client page: {}", pages.len());
+    assert!(pages[0]["result"]["skills"].as_array().unwrap().len() <= 3);
+    // Each upstream page was fetched exactly once for the whole walk.
+    let alpha = fleet.log("alpha");
+    assert_eq!(count(&alpha, "skills/list"), 3, "{alpha:?}");
+    assert_eq!(count(&fleet.log("beta"), "skills/list"), 1);
+    // A cursor the gateway never issued is invalid params.
+    let bad = fleet.send(None, "skills/list", json!({ "cursor": "not-a-toolport-cursor" }));
+    assert_eq!(bad["error"]["code"], -32602, "{bad}");
+}
+
+#[test]
+fn a_cursor_never_reaches_a_server_outside_the_scope() {
+    let fleet = Fleet::new(vec![paged_server("alpha", 2, 1), paged_server("beta", 2, 1)]);
+    // Unscoped, the walk visits beta after alpha; keep a cursor that points at beta.
+    let (_, pages) = walk_listing(&fleet, None);
+    let index = pages
+        .iter()
+        .position(|page| {
+            page["result"]["skills"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|skill| skill["uri"].as_str().unwrap().starts_with("skill://beta/"))
+        })
+        .unwrap();
+    let before = count(&fleet.log("beta"), "skills/list");
+    let scoped = HashSet::from(["alpha".to_string()]);
+    // One cursor continues after alpha (beta is next), one points into beta.
+    for page in [&pages[index - 1], &pages[index]] {
+        let cursor = page["result"]["nextCursor"].clone();
+        assert!(cursor.is_string(), "{page}");
+        let scoped_page = fleet.send(Some(&scoped), "skills/list", json!({ "cursor": cursor }));
+        assert_eq!(scoped_page["result"]["skills"], json!([]), "{scoped_page}");
+        assert!(scoped_page["result"].get("nextCursor").is_none(), "{scoped_page}");
+    }
+    assert_eq!(count(&fleet.log("beta"), "skills/list"), before, "beta was contacted");
+}
+
+#[test]
+fn a_cycling_upstream_cursor_ends_that_servers_walk_with_a_partial_marker() {
+    let cycling: Script = Arc::new(|method, params| match method {
+        "skills/list" => {
+            let cursor = params["cursor"].as_str().unwrap_or("start");
+            let uri = format!("skill://c-{cursor}/SKILL.md");
+            Ok(json!({
+                "skills": [skill_entry(&uri, &format!("c-{cursor}"), &[&uri])],
+                // start -> a -> b -> a -> b ...
+                "nextCursor": if cursor == "a" { "b" } else { "a" },
+                "ttlMs": 60000,
+                "cacheScope": "public"
+            }))
+        }
+        _ => Err(invalid("unknown")),
+    });
+    let fleet = Fleet::new(vec![("loop", false, cycling), paged_server("zeta", 1, 1)]);
+    let (uris, pages) = walk_listing(&fleet, None);
+    assert_eq!(
+        uris,
+        vec![
+            "skill://loop/c-start/SKILL.md",
+            "skill://loop/c-a/SKILL.md",
+            "skill://loop/c-b/SKILL.md",
+            "skill://zeta/s0-0/SKILL.md",
+        ]
+    );
+    let partial = pages.iter().any(|page| {
+        page["result"]["ttlMs"]
+            .as_u64()
+            .is_some_and(|ttl| ttl <= conduit_lib::mcp_skills::PARTIAL_LISTING_TTL_MS)
+    });
+    assert!(partial, "{pages:?}");
+}

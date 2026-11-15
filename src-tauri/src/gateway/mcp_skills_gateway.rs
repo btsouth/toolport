@@ -584,60 +584,152 @@ pub(super) fn handle(method: &str, request: SkillsRequest<'_>) -> Value {
     }
 }
 
+/// `_meta` key naming the servers a partial page is missing skills from.
+const PARTIAL_KEY: &str = "app.toolport/partialListing";
+
+/// `skills/list`, paginated across servers. Each client page is at most one
+/// upstream page, so a large fleet is never fetched (or cut off) in one go:
+/// the cursor Toolport issues carries the server and that server's own
+/// cursor. Servers are visited in id order. A server that fails is skipped
+/// and the page is marked partial; a server whose cursors repeat or cycle ends
+/// its walk with a warning and a partial marker. There is no page, count or
+/// time ceiling: each upstream page is one request under the server's own
+/// timeout and the client's cancellation, and the client decides how far to
+/// page.
 fn list_skills(request: SkillsRequest<'_>) -> Value {
     let id = request.id.clone();
-    if request
-        .params()
-        .and_then(|params| params.get("cursor"))
-        .is_some_and(|cursor| !cursor.is_null())
-    {
-        // The merged listing is never paginated, so Toolport issued no cursor.
-        return error(id, -32602, "Toolport: invalid skills/list cursor");
-    }
-    let servers = request
+    let cursor = match request.params().and_then(|params| params.get("cursor")) {
+        None | Some(Value::Null) => mcp_skills::ListCursor {
+            walk: mcp_skills::new_walk(),
+            position: mcp_skills::ListPosition::Start,
+        },
+        Some(Value::String(cursor)) => match mcp_skills::ListCursor::decode(cursor) {
+            Some(cursor) => cursor,
+            None => return error(id, -32602, "Toolport: invalid skills/list cursor"),
+        },
+        Some(_) => return error(id, -32602, "Toolport: invalid skills/list cursor"),
+    };
+    let walk = cursor.walk;
+    let mut servers = request
         .router
         .mcp_skills_servers(|server| in_scope(server, request.allowed));
+    servers.sort_by(|left, right| left.0.cmp(&right.0));
     let knowledge = request.router.mcp_skills_knowledge();
+    let mut position = cursor.position;
     let mut skills = Vec::new();
-    let mut hints = Vec::new();
-    let mut partial = false;
-    for (server, _) in &servers {
-        let walked = mcp_skills::walk_skill_pages(|cursor| {
-            let params = cursor.map_or_else(|| json!({}), |cursor| json!({ "cursor": cursor }));
-            request.forward(server, "skills/list", params)
-        });
-        let walked = match walked {
-            Ok(walked) => walked,
+    let mut hint: Option<CacheHint> = None;
+    let mut missing: Vec<String> = Vec::new();
+    loop {
+        // The server to ask and its own cursor. A cursor naming a server that
+        // is out of scope or gone continues after it, never at it.
+        let (server, upstream_cursor) = match &position {
+            mcp_skills::ListPosition::At { server, cursor }
+                if servers.iter().any(|(candidate, _)| candidate == server) =>
+            {
+                (server.clone(), Some(cursor.clone()))
+            }
+            mcp_skills::ListPosition::Start => match servers.first() {
+                Some((server, _)) => (server.clone(), None),
+                None => break,
+            },
+            mcp_skills::ListPosition::At { server: after, .. }
+            | mcp_skills::ListPosition::After(after) => {
+                match servers.iter().find(|(candidate, _)| candidate > after) {
+                    Some((server, _)) => (server.clone(), None),
+                    None => {
+                        position = mcp_skills::ListPosition::After(after.clone());
+                        break;
+                    }
+                }
+            }
+        };
+        let params = upstream_cursor
+            .as_ref()
+            .map_or_else(|| json!({}), |cursor| json!({ "cursor": cursor }));
+        let page = match request.forward(&server, "skills/list", params) {
+            Ok(page) => page,
             Err(e) => {
                 gtrace(&format!("skills/list: skipping '{server}': {e}"));
-                partial = true;
+                missing.push(server.clone());
+                position = mcp_skills::ListPosition::After(server);
                 continue;
             }
         };
-        partial |= !walked.complete;
-        knowledge.record_listing(server, &walked.skills, &walked.hint);
-        hints.push(walked.hint);
-        for mut entry in walked.skills {
-            // Every scheme is namespaced under its server, so the same address
-            // from two servers stays two skills.
-            mcp_skills::expose_skill_entry(server, &mut entry);
+        let page_hint = CacheHint::from_result(&page);
+        hint = Some(hint.map_or(page_hint, |current| current.merge(page_hint)));
+        let entries = page
+            .get("skills")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        if page.get("skills").and_then(Value::as_array).is_none() {
+            gtrace(&format!("skills/list: '{server}' returned no skills array"));
+            missing.push(server.clone());
+        }
+        knowledge.record_listing(&server, &entries, &page_hint);
+        for mut entry in entries {
+            let Some(uri) = entry.get("uri").and_then(Value::as_str) else {
+                continue;
+            };
+            if !mcp_skills::first_listing(walk, &server, uri) {
+                continue;
+            }
+            mcp_skills::expose_skill_entry(&server, &mut entry);
             skills.push(entry);
         }
+        position = match page.get("nextCursor").and_then(Value::as_str) {
+            Some(next) if mcp_skills::follow_cursor(walk, &server, next) => {
+                mcp_skills::ListPosition::At {
+                    server: server.clone(),
+                    cursor: next.to_string(),
+                }
+            }
+            Some(_) => {
+                eprintln!(
+                    "toolport: MCP Skills server '{}' repeated a skills/list cursor; ending its listing here",
+                    integrity::sanitize_wrapper_label(&server)
+                );
+                missing.push(server.clone());
+                mcp_skills::ListPosition::After(server.clone())
+            }
+            None => mcp_skills::ListPosition::After(server.clone()),
+        };
+        // An empty final page moves straight on to the next server, so a
+        // client page is empty only when a server itself paged emptily.
+        let moved_on = matches!(position, mcp_skills::ListPosition::After(_));
+        if !(skills.is_empty() && moved_on) {
+            break;
+        }
     }
+    let more = match &position {
+        mcp_skills::ListPosition::At { .. } => true,
+        mcp_skills::ListPosition::After(after) => {
+            servers.iter().any(|(candidate, _)| candidate > after)
+        }
+        mcp_skills::ListPosition::Start => false,
+    };
     gtrace(&format!(
-        "skills/list -> {} skills from {} servers{}",
+        "skills/list page -> {} skills{}{}",
         skills.len(),
-        servers.len(),
-        if partial { " (partial)" } else { "" }
+        if more { ", more" } else { "" },
+        if missing.is_empty() { "" } else { " (partial)" }
     ));
-    success(
-        id,
-        cacheable_for_upstream(
-            json!({ "skills": skills }),
-            mcp_skills::merged_listing_hint(hints, partial),
-            request.cache_scoped,
-        ),
-    )
+    let hint = mcp_skills::merged_listing_hint(hint, !missing.is_empty());
+    let mut result = json!({ "skills": skills });
+    if more {
+        result["nextCursor"] = json!(mcp_skills::ListCursor { walk, position }.encode());
+    }
+    if !missing.is_empty() {
+        result["_meta"] = json!({
+            PARTIAL_KEY: {
+                "servers": missing
+                    .iter()
+                    .map(|server| integrity::sanitize_wrapper_label(server))
+                    .collect::<Vec<_>>()
+            }
+        });
+    }
+    success(id, cacheable_for_upstream(result, hint, request.cache_scoped))
 }
 
 fn get_skill(request: SkillsRequest<'_>) -> Value {

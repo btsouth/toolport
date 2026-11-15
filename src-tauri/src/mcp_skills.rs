@@ -37,10 +37,6 @@ pub const PARTIAL_LISTING_TTL_MS: u64 = 5_000;
 /// Provenance key, under Toolport's own `_meta` prefix as the extension asks.
 pub const PROVENANCE_KEY: &str = "app.toolport/provenance";
 
-const MAX_PAGES: usize = 1_000;
-const MAX_SKILLS: usize = 100_000;
-const MAX_WALK: Duration = Duration::from_secs(30);
-
 /// The skills declaration a legacy `initialize` carried, as the only entry of
 /// an extensions map. Other extension ids are deliberately not recorded: their
 /// legacy negotiation is initialize-scoped and cannot be bridged.
@@ -604,83 +600,131 @@ pub fn skill_serves(entry: &Value, skill_md: &str, uri: &str, kind: Kind) -> boo
     }
 }
 
-/// One server's walked `skills/list`.
-#[derive(Debug)]
-pub struct SkillPages {
-    pub skills: Vec<Value>,
-    pub hint: CacheHint,
-    /// False when a later page failed or a safety bound stopped the walk. The
-    /// collected prefix is still served: the extension allows partial listings.
-    pub complete: bool,
+/// Where a client is in the merged `skills/list`, carried in the opaque
+/// cursor Toolport issues. Servers are visited in server-id order, so a
+/// cursor names a place rather than an index and survives servers being added
+/// or removed between pages.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ListPosition {
+    /// The first page of the first server.
+    Start,
+    /// Server `server`'s page at its own `cursor`.
+    At { server: String, cursor: String },
+    /// The first page of the first server after `server`.
+    After(String),
 }
 
-/// Walk one server's `skills/list` cursors into a single list. The first page
-/// must succeed; a later failure, a repeated cursor or a safety bound returns
-/// what was collected as an incomplete listing. Entries repeating an earlier
-/// `uri` are dropped (a skill's identity on one server is its uri).
-pub fn walk_skill_pages(
-    mut fetch: impl FnMut(Option<&str>) -> Result<Value, String>,
-) -> Result<SkillPages, String> {
-    let started = Instant::now();
-    let mut skills = Vec::new();
-    let mut seen_uris = HashSet::new();
-    let mut seen_cursors = HashSet::new();
-    let mut cursor: Option<String> = None;
-    let mut hint: Option<CacheHint> = None;
-    for page_index in 0..MAX_PAGES {
-        if page_index > 0 && started.elapsed() >= MAX_WALK {
-            return Ok(incomplete(skills, hint));
-        }
-        let page = match fetch(cursor.as_deref()) {
-            Ok(page) => page,
-            Err(error) if page_index == 0 => return Err(error),
-            Err(_) => return Ok(incomplete(skills, hint)),
-        };
-        let page_hint = CacheHint::from_result(&page);
-        hint = Some(hint.map_or(page_hint, |current| current.merge(page_hint)));
-        let Some(entries) = page.get("skills").and_then(Value::as_array) else {
-            if page_index == 0 {
-                return Err("skills/list result has no skills array".to_string());
-            }
-            return Ok(incomplete(skills, hint));
-        };
-        for entry in entries {
-            let Some(uri) = entry.get("uri").and_then(Value::as_str) else {
-                continue;
-            };
-            if !seen_uris.insert(uri.to_string()) {
-                continue;
-            }
-            if skills.len() >= MAX_SKILLS {
-                return Ok(incomplete(skills, hint));
-            }
-            skills.push(entry.clone());
-        }
-        match page.get("nextCursor").and_then(Value::as_str) {
-            None => {
-                return Ok(SkillPages {
-                    skills,
-                    hint: hint.unwrap_or_default(),
-                    complete: true,
-                })
-            }
-            Some(next) => {
-                if !seen_cursors.insert(next.to_string()) {
-                    return Ok(incomplete(skills, hint));
-                }
-                cursor = Some(next.to_string());
-            }
-        }
-    }
-    Ok(incomplete(skills, hint))
+/// An issued cursor: the walk it belongs to and the next position.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ListCursor {
+    pub walk: u64,
+    pub position: ListPosition,
 }
 
-fn incomplete(skills: Vec<Value>, hint: Option<CacheHint>) -> SkillPages {
-    SkillPages {
-        skills,
-        hint: hint.unwrap_or_default(),
-        complete: false,
+impl ListCursor {
+    pub fn encode(&self) -> String {
+        use base64::Engine as _;
+        let value = match &self.position {
+            ListPosition::Start => json!({ "v": 1, "w": self.walk }),
+            ListPosition::At { server, cursor } => {
+                json!({ "v": 1, "w": self.walk, "s": server, "c": cursor })
+            }
+            ListPosition::After(server) => json!({ "v": 1, "w": self.walk, "a": server }),
+        };
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(value.to_string())
     }
+
+    /// `None` for anything Toolport did not issue.
+    pub fn decode(cursor: &str) -> Option<Self> {
+        use base64::Engine as _;
+        let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(cursor)
+            .ok()?;
+        let value: Value = serde_json::from_slice(&bytes).ok()?;
+        if value.get("v")?.as_u64()? != 1 {
+            return None;
+        }
+        let walk = value.get("w")?.as_u64()?;
+        let text = |key: &str| value.get(key).and_then(Value::as_str).map(str::to_string);
+        let position = match (text("s"), text("c"), text("a")) {
+            (Some(server), Some(cursor), None) => ListPosition::At { server, cursor },
+            (None, None, Some(server)) => ListPosition::After(server),
+            (None, None, None) => ListPosition::Start,
+            _ => return None,
+        };
+        Some(Self { walk, position })
+    }
+}
+
+/// Per-walk memory for the merged listing: every upstream cursor already
+/// followed (so a server whose cursors repeat or cycle ends its walk instead
+/// of paging forever) and every skill already returned (so a server that
+/// repeats an entry on a later page is not listed twice). A lost walk (idle
+/// for [`WALK_IDLE`], or evicted past [`MAX_WALKS`] concurrent walks) only
+/// loses that memory; the listing itself continues and drops nothing.
+pub const WALK_IDLE: Duration = Duration::from_secs(15 * 60);
+pub const MAX_WALKS: usize = 4_096;
+
+#[derive(Default)]
+struct Walk {
+    cursors: HashSet<(String, String)>,
+    skills: HashSet<(String, String)>,
+    touched: Option<Instant>,
+}
+
+static WALKS: std::sync::OnceLock<Mutex<HashMap<u64, Walk>>> = std::sync::OnceLock::new();
+
+fn walks() -> std::sync::MutexGuard<'static, HashMap<u64, Walk>> {
+    WALKS
+        .get_or_init(Mutex::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// A fresh, unguessable walk id.
+pub fn new_walk() -> u64 {
+    let mut bytes = [0u8; 8];
+    if getrandom::getrandom(&mut bytes).is_err() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_nanos() as u64)
+            .unwrap_or_default();
+        bytes = nanos.to_le_bytes();
+    }
+    u64::from_le_bytes(bytes)
+}
+
+fn touch(walk: u64) -> std::sync::MutexGuard<'static, HashMap<u64, Walk>> {
+    let mut all = walks();
+    let now = Instant::now();
+    all.retain(|_, state| state.touched.is_some_and(|at| now.duration_since(at) < WALK_IDLE));
+    if !all.contains_key(&walk) && all.len() >= MAX_WALKS {
+        if let Some(oldest) = all
+            .iter()
+            .min_by_key(|(_, state)| state.touched)
+            .map(|(id, _)| *id)
+        {
+            all.remove(&oldest);
+        }
+    }
+    all.entry(walk).or_default().touched = Some(now);
+    all
+}
+
+/// Record that the walk is about to follow `server`'s `cursor`. False when
+/// it already followed it: the server's cursors repeat or cycle.
+pub fn follow_cursor(walk: u64, server: &str, cursor: &str) -> bool {
+    touch(walk)
+        .get_mut(&walk)
+        .is_some_and(|state| state.cursors.insert((server.to_string(), cursor.to_string())))
+}
+
+/// Record that the walk returned `server`'s skill `uri`. False when it
+/// already did.
+pub fn first_listing(walk: u64, server: &str, uri: &str) -> bool {
+    touch(walk)
+        .get_mut(&walk)
+        .is_some_and(|state| state.skills.insert((server.to_string(), uri.to_string())))
 }
 
 /// Merge per-server cache hints into the hint for a merged listing: the
@@ -829,40 +873,36 @@ mod tests {
     }
 
     #[test]
-    fn page_walk_follows_cursors_dedupes_and_reports_partial() {
-        let pages = [
-            json!({"skills":[{"uri":"skill://a/SKILL.md"}],"nextCursor":"2","ttlMs":60000,"cacheScope":"public"}),
-            json!({"skills":[{"uri":"skill://a/SKILL.md"},{"uri":"skill://b/SKILL.md"}],"ttlMs":30000,"cacheScope":"public"}),
-        ];
-        let mut cursors = Vec::new();
-        let walked = walk_skill_pages(|cursor| {
-            cursors.push(cursor.map(str::to_string));
-            Ok(pages[cursors.len() - 1].clone())
-        })
-        .unwrap();
-        assert!(walked.complete);
-        assert_eq!(cursors, vec![None, Some("2".to_string())]);
-        assert_eq!(walked.skills.len(), 2);
-        assert!(walked.hint.remaining_ttl_ms() <= 30_000);
-        assert!(walked.hint.is_public());
+    fn list_cursors_round_trip_and_reject_anything_else() {
+        for position in [
+            ListPosition::Start,
+            ListPosition::At {
+                server: "a b/é".to_string(),
+                cursor: "page-2".to_string(),
+            },
+            ListPosition::After("zeta".to_string()),
+        ] {
+            let cursor = ListCursor {
+                walk: 42,
+                position,
+            };
+            assert_eq!(ListCursor::decode(&cursor.encode()), Some(cursor));
+        }
+        for bad in ["", "not-a-cursor", "eyJ2IjoyLCJ3IjoxfQ", "eyJ2IjoxfQ"] {
+            assert_eq!(ListCursor::decode(bad), None, "{bad}");
+        }
+    }
 
-        let mut calls = 0;
-        let partial = walk_skill_pages(|_| {
-            calls += 1;
-            if calls == 1 {
-                Ok(json!({"skills":[{"uri":"skill://a/SKILL.md"}],"nextCursor":"2"}))
-            } else {
-                Err("boom".to_string())
-            }
-        })
-        .unwrap();
-        assert!(!partial.complete);
-        assert_eq!(partial.skills.len(), 1);
-
-        let looping = walk_skill_pages(|_| Ok(json!({"skills":[],"nextCursor":"same"}))).unwrap();
-        assert!(!looping.complete);
-
-        assert!(walk_skill_pages(|_| Err("down".to_string())).is_err());
+    #[test]
+    fn a_walk_notices_repeated_cursors_and_skills() {
+        let walk = new_walk();
+        assert!(follow_cursor(walk, "s", "a"));
+        assert!(follow_cursor(walk, "s", "b"));
+        assert!(follow_cursor(walk, "t", "a"));
+        assert!(!follow_cursor(walk, "s", "a"));
+        assert!(first_listing(walk, "s", "skill://x/SKILL.md"));
+        assert!(first_listing(walk, "t", "skill://x/SKILL.md"));
+        assert!(!first_listing(walk, "s", "skill://x/SKILL.md"));
     }
 
     #[test]

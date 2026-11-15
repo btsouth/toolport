@@ -177,6 +177,23 @@ impl Gateway {
     }
 }
 
+/// Every page of the merged `skills/list`, as one listing.
+fn list_all(gateway: &mut Gateway) -> Value {
+    let mut skills = Vec::new();
+    let mut params = json!({});
+    loop {
+        let page = gateway.modern("skills/list", params);
+        assert_eq!(page["result"]["resultType"], "complete", "{page}");
+        assert!(page["result"]["ttlMs"].is_u64(), "{page}");
+        skills.extend(page["result"]["skills"].as_array().unwrap().iter().cloned());
+        match page["result"]["nextCursor"].as_str() {
+            Some(cursor) => params = json!({ "cursor": cursor }),
+            None => break,
+        }
+    }
+    json!({ "result": { "skills": skills } })
+}
+
 fn digest(text: &str) -> String {
     format!("sha256:{:x}", Sha256::digest(text.as_bytes()))
 }
@@ -229,10 +246,7 @@ fn two_servers_serving_the_same_skill_uri_stay_distinct_end_to_end() {
         "mixed directoryRead keeps the id: {discovered}"
     );
 
-    let listing = gateway.modern("skills/list", json!({}));
-    assert_eq!(listing["result"]["resultType"], "complete");
-    assert!(listing["result"].get("nextCursor").is_none());
-    assert!(listing["result"]["ttlMs"].is_u64());
+    let listing = list_all(&mut gateway);
     let mut uris: Vec<&str> = listing["result"]["skills"]
         .as_array()
         .unwrap()
@@ -240,7 +254,7 @@ fn two_servers_serving_the_same_skill_uri_stay_distinct_end_to_end() {
         .map(|skill| skill["uri"].as_str().unwrap())
         .collect();
     uris.sort();
-    // alpha pages one skill at a time; both pages were walked.
+    // alpha pages one skill at a time; every page was walked.
     assert_eq!(
         uris,
         vec![
