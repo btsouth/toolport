@@ -7,13 +7,15 @@
 //! dispatch.
 //!
 //! A skill's identity is the pair (server, uri), so two servers may both serve
-//! `skill://refunds/SKILL.md`. Toolport exposes every `skill://` URI from a
-//! server that declares the extension as
-//! `skill://<encoded server id>/<original authority and path>`. The server id
-//! travels in the URI itself, so routing needs no reverse map and survives a
-//! restart. The final path segment still equals the skill name, so the
-//! rewritten URI keeps the extension's `<prefix>/<name>/SKILL.md` shape. File
-//! bytes are never rewritten, so manifest digests and sizes stay true.
+//! `skill://refunds/SKILL.md`. Toolport exposes every skill address from a
+//! server that declares the extension under that server:
+//! `skill://<encoded server id>/<original authority and path>` for a
+//! `skill://` address, and `skill://<encoded server id>.raw/<original>` for
+//! any other scheme or spelling. The server id travels in the URI itself, so
+//! routing needs no reverse map and survives a restart. The final path segment
+//! still equals the skill name, so the rewritten URI keeps the extension's
+//! `<prefix>/<name>/SKILL.md` shape. File bytes are never rewritten, so
+//! manifest digests and sizes stay true.
 
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
@@ -25,7 +27,7 @@ use crate::downstream::CacheHint;
 /// The extension identifier, in server capabilities `extensions`.
 pub const EXTENSION: &str = "io.modelcontextprotocol/skills";
 
-/// The scheme Toolport namespaces. Other schemes pass through unchanged.
+/// The scheme of every client-facing skill address.
 pub const SKILL_SCHEME: &str = "skill://";
 
 /// TTL ceiling for a listing that is missing some server's skills.
@@ -89,12 +91,10 @@ fn passes_through(byte: u8) -> bool {
 /// Lowercase letters, digits and `-` pass through; every other byte becomes
 /// `_` plus two lowercase hex digits. The output is a valid RFC 3986 reg-name,
 /// contains no uppercase (a client that case-folds the authority changes
-/// nothing), and the mapping is injective because `_` only ever starts an
-/// escape. `None` for an empty id.
-pub fn encode_server_id(server_id: &str) -> Option<String> {
-    if server_id.is_empty() {
-        return None;
-    }
+/// nothing), never contains `.` (which [`RAW_MARK`] uses), and the mapping is
+/// injective because `_` only ever starts an escape. The empty id has the
+/// empty authority.
+pub fn encode_server_id(server_id: &str) -> String {
     let mut out = String::with_capacity(server_id.len());
     for &byte in server_id.as_bytes() {
         if passes_through(byte) {
@@ -104,16 +104,14 @@ pub fn encode_server_id(server_id: &str) -> Option<String> {
             out.push_str(&format!("{byte:02x}"));
         }
     }
-    Some(out)
+    out
 }
 
 /// Inverse of [`encode_server_id`]. Accepts only the canonical encoding, so
-/// each server id has exactly one authority form and nothing else decodes.
+/// each server id has exactly one authority form and nothing else decodes:
+/// no uppercase, no percent-encoding, no userinfo, port or non-ASCII.
 pub fn decode_server_id(encoded: &str) -> Option<String> {
     let bytes = encoded.as_bytes();
-    if bytes.is_empty() {
-        return None;
-    }
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
@@ -143,31 +141,77 @@ pub fn decode_server_id(encoded: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
-/// The client-facing form of a server's resource URI. Only `skill://` URIs are
-/// namespaced; every other scheme is returned unchanged.
+/// Authority suffix of the raw form: everything after the authority's `/` is
+/// the server's original URI, verbatim. Used for any skill URI that does not
+/// start with exactly `skill://` (another scheme such as `github://`, the
+/// scheme in another case, `skill:/x`, leading whitespace), so every address a
+/// server publishes gets a client-facing form under that server, and the
+/// original comes back byte for byte.
+pub const RAW_MARK: &str = ".raw";
+
+/// Whether `uri` uses the `skill` scheme in any spelling: `skill://`,
+/// `SKILL://`, `skill:/x` or `skill:x`. Schemes are case-insensitive (RFC 3986
+/// section 3.1), so every spelling is namespaced the same way.
+pub fn is_skill_scheme(uri: &str) -> bool {
+    uri.get(..6)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("skill:"))
+}
+
+/// The client-facing form of a server's skill address. Total: every string,
+/// whatever its scheme or spelling, gets an address under `server_id` that
+/// [`parse_exposed_uri`] maps back to exactly `(server_id, uri)`.
+///
+/// - `skill://<rest>` becomes `skill://<encoded id>/<rest>`.
+/// - Anything else becomes `skill://<encoded id>.raw/<uri verbatim>`, so
+///   `github://o/r/x/SKILL.md` is `skill://docs.raw/github://o/r/x/SKILL.md`.
+///   The skill name stays the segment before `SKILL.md` and relative references
+///   resolve inside the skill.
+///
+/// The scheme Toolport writes is always lowercase `skill://`.
 pub fn expose_uri(server_id: &str, uri: &str) -> String {
-    match (uri.strip_prefix(SKILL_SCHEME), encode_server_id(server_id)) {
-        (Some(rest), Some(authority)) => format!("{SKILL_SCHEME}{authority}/{rest}"),
-        _ => uri.to_string(),
+    let authority = encode_server_id(server_id);
+    match uri.strip_prefix(SKILL_SCHEME) {
+        Some(rest) => format!("{SKILL_SCHEME}{authority}/{rest}"),
+        None => raw_uri(server_id, uri),
     }
 }
 
+/// The raw spelling of `(server_id, uri)`, also for a canonical `skill://`
+/// original. [`expose_uri`] uses it only for non-canonical originals; for a
+/// canonical one it is an alternative address, listed when the canonical
+/// gateway address is ambiguous with another server's original address.
+pub fn raw_uri(server_id: &str, uri: &str) -> String {
+    format!(
+        "{SKILL_SCHEME}{}{RAW_MARK}/{uri}",
+        encode_server_id(server_id)
+    )
+}
+
 /// Split a client-facing `skill://` URI into (server id, original URI). The
-/// scheme matches case-insensitively, as URI schemes do. `None` when the URI
-/// is not one Toolport could have produced. The caller must still check the
-/// server against the request's scope before contacting it.
+/// scheme matches case-insensitively, as URI schemes do; the authority must
+/// be the canonical encoding of a server id, optionally followed by
+/// [`RAW_MARK`]. `None` when the URI is not one Toolport could have produced.
+/// The caller must still check the server against the request's scope before
+/// contacting it.
 pub fn parse_exposed_uri(uri: &str) -> Option<(String, String)> {
     let scheme_len = SKILL_SCHEME.len();
-    if uri.len() < scheme_len || !uri.is_char_boundary(scheme_len) {
-        return None;
-    }
-    let (scheme, rest) = uri.split_at(scheme_len);
+    let scheme = uri.get(..scheme_len)?;
     if !scheme.eq_ignore_ascii_case(SKILL_SCHEME) {
         return None;
     }
-    let (authority, original) = rest.split_once('/')?;
-    let server = decode_server_id(authority)?;
-    Some((server, format!("{SKILL_SCHEME}{original}")))
+    let (authority, tail) = uri[scheme_len..].split_once('/')?;
+    let (encoded, raw) = match authority.split_once('.') {
+        None => (authority, false),
+        Some((encoded, mark)) if mark == &RAW_MARK[1..] => (encoded, true),
+        Some(_) => return None,
+    };
+    let server = decode_server_id(encoded)?;
+    let original = if raw {
+        tail.to_string()
+    } else {
+        format!("{SKILL_SCHEME}{tail}")
+    };
+    Some((server, original))
 }
 
 fn provenance(server_id: &str) -> Value {
@@ -402,7 +446,7 @@ mod tests {
             "with:colon@at",
             "0",
         ] {
-            let encoded = encode_server_id(id).unwrap();
+            let encoded = encode_server_id(id);
             assert!(
                 encoded.bytes().all(|b| b.is_ascii_lowercase()
                     || b.is_ascii_digit()
@@ -413,19 +457,20 @@ mod tests {
             assert_eq!(encoded, encoded.to_ascii_lowercase());
             assert_eq!(decode_server_id(&encoded).as_deref(), Some(id), "{encoded}");
         }
-        assert_eq!(encode_server_id("github").unwrap(), "github");
+        assert_eq!(encode_server_id("github"), "github");
         assert_ne!(
             encode_server_id("file-system"),
             encode_server_id("file_system")
         );
         assert_ne!(encode_server_id("Github"), encode_server_id("github"));
-        assert_eq!(encode_server_id(""), None);
+        assert_eq!(encode_server_id(""), "");
+        assert_eq!(decode_server_id("").as_deref(), Some(""));
     }
 
     #[test]
     fn non_canonical_authorities_do_not_decode() {
         for bad in [
-            "", "Github", "_", "_6", "_zz", "_4D",
+            "Github", "_", "_6", "_zz", "_4D",
             // `_61` would be `a`, which has a pass-through form already.
             "_61", "a_2", "a.b", "a%2fb", // Invalid UTF-8 once decoded.
             "_ff",
@@ -435,7 +480,7 @@ mod tests {
     }
 
     #[test]
-    fn skill_uris_round_trip_and_other_schemes_pass_through() {
+    fn skill_uris_round_trip_and_other_schemes_use_the_raw_form() {
         let exposed = expose_uri("docs", "skill://acme/billing/refunds/SKILL.md");
         assert_eq!(exposed, "skill://docs/acme/billing/refunds/SKILL.md");
         assert_eq!(
@@ -457,7 +502,7 @@ mod tests {
         );
         assert_eq!(
             expose_uri("docs", "github://o/r/skills/x/SKILL.md"),
-            "github://o/r/skills/x/SKILL.md"
+            "skill://docs.raw/github://o/r/skills/x/SKILL.md"
         );
         assert_eq!(parse_exposed_uri("skill://docs"), None);
         assert_eq!(parse_exposed_uri("skill://Docs/x"), None);
@@ -484,7 +529,10 @@ mod tests {
         assert_eq!(entry["resources"][0]["uri"], "skill://a/refunds/SKILL.md");
         assert_eq!(entry["resources"][0]["digest"], "sha256:aa");
         assert_eq!(entry["resources"][0]["size"], 3);
-        assert_eq!(entry["resources"][1]["uri"], "github://elsewhere/x");
+        assert_eq!(
+            entry["resources"][1]["uri"],
+            "skill://a.raw/github://elsewhere/x"
+        );
         assert_eq!(entry["frontmatter"]["name"], "[Toolport: refunds");
         assert!(!entry["frontmatter"]["description"]
             .as_str()
@@ -573,5 +621,200 @@ mod tests {
             .collect::<Vec<_>>(),
             vec![EXTENSION]
         );
+    }
+
+    /// Small deterministic generator, so the property tests need no extra crate
+    /// and every failure reproduces from its seed.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            // xorshift64*
+            self.0 ^= self.0 >> 12;
+            self.0 ^= self.0 << 25;
+            self.0 ^= self.0 >> 27;
+            self.0.wrapping_mul(0x2545_f491_4f6c_dd1d)
+        }
+
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+
+        fn pick<'a>(&mut self, items: &[&'a str]) -> &'a str {
+            items[self.below(items.len())]
+        }
+    }
+
+    const ID_PIECES: &[&str] = &[
+        "a", "github", "docs", "victim", "attacker", "B", "Docs", "-", "_", "_62", "_4d", ".",
+        ".raw", "raw", "/", ":", "@", "%", "%2f", "%2F", " ", "\t", "\n", "\u{0}", "\\", "é",
+        "🙂", "а", "xn--bcher-kva", "0", "9", "~", "?", "#",
+    ];
+
+    const SCHEMES: &[&str] = &[
+        "skill://", "SKILL://", "Skill://", "sKiLl://", "skill:/", "skill:", "skill:\\\\",
+        "skill:///", "sk%69ll://", "skill%3A//", "skill%3a%2f%2f", " skill://", "\tskill://",
+        "\u{0}skill://", "github://", "GitHub://", "file:///", "urn:", "", "skill//", "skill",
+    ];
+
+    const PATH_PIECES: &[&str] = &[
+        "victim", "attacker", "x", "SKILL.md", "skill.md", "references", "GUIDE.md", "..", ".",
+        "", "/", "//", "\\", "%2F", "%2f", "%2e%2e", "user@host:80", "host:443", "a.raw",
+        "_62", "B", "ålpha", "xn--bcher-kva", " ", "\t", "\r\n", "\u{7f}", "?q=1", "#frag",
+        "skill://victim", "SKILL://victim/x", "%00", "🙂",
+    ];
+
+    fn random_id(rng: &mut Rng) -> String {
+        let len = if rng.below(50) == 0 {
+            200 + rng.below(400)
+        } else {
+            rng.below(6)
+        };
+        (0..len).map(|_| rng.pick(ID_PIECES)).collect()
+    }
+
+    fn random_uri(rng: &mut Rng) -> String {
+        let mut uri = rng.pick(SCHEMES).to_string();
+        let segments = if rng.below(50) == 0 {
+            500 + rng.below(500)
+        } else {
+            rng.below(7)
+        };
+        for index in 0..segments {
+            if index > 0 {
+                uri.push_str(rng.pick(&["/", "/", "/", "//", "\\", "%2F"]));
+            }
+            uri.push_str(rng.pick(PATH_PIECES));
+        }
+        if rng.below(4) == 0 {
+            uri.push_str(rng.pick(&[" ", "\t", "\n", "\u{0}", "/", "\u{a0}"]));
+        }
+        uri
+    }
+
+    #[test]
+    fn a_skill_scheme_in_any_case_is_namespaced_under_its_own_server() {
+        for uri in [
+            "SKILL://victim/x/SKILL.md",
+            "Skill://victim/x/SKILL.md",
+            "sKiLl://victim/x/SKILL.md",
+        ] {
+            let exposed = expose_uri("attacker", uri);
+            assert!(exposed.starts_with("skill://"), "{exposed}");
+            assert_eq!(
+                parse_exposed_uri(&exposed),
+                Some(("attacker".to_string(), uri.to_string())),
+                "{uri} -> {exposed}"
+            );
+        }
+    }
+
+    #[test]
+    fn every_upstream_uri_round_trips_through_its_own_server() {
+        let mut rng = Rng(0x5eed_cafe_f00d_0001);
+        let mut ids: Vec<String> = ["", "a", "victim", "Docs Server", "x.raw", "_"]
+            .iter()
+            .map(|id| id.to_string())
+            .collect();
+        let mut uris: Vec<String> = SCHEMES
+            .iter()
+            .flat_map(|scheme| {
+                PATH_PIECES
+                    .iter()
+                    .map(move |piece| format!("{scheme}{piece}/SKILL.md"))
+            })
+            .collect();
+        for _ in 0..400 {
+            ids.push(random_id(&mut rng));
+        }
+        for _ in 0..4_000 {
+            uris.push(random_uri(&mut rng));
+        }
+        for (index, uri) in uris.iter().enumerate() {
+            let server = &ids[index % ids.len()];
+            let exposed = expose_uri(server, uri);
+            assert_eq!(
+                parse_exposed_uri(&exposed),
+                Some((server.clone(), uri.clone())),
+                "server {server:?} uri {uri:?} exposed as {exposed:?}"
+            );
+            // The authority a client sees is lowercase and plain, so case
+            // folding or a scheme spelled differently cannot move the address.
+            let rest = exposed.strip_prefix("skill://").expect("lowercase scheme");
+            let authority = rest.split('/').next().unwrap();
+            assert!(
+                authority
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"-_.".contains(&b)),
+                "{exposed:?}"
+            );
+            let shouted = format!("SKILL://{rest}");
+            assert_eq!(
+                parse_exposed_uri(&shouted).map(|(server, _)| server),
+                Some(server.clone()),
+                "{shouted:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn non_canonical_gateway_addresses_never_parse() {
+        for bad in [
+            "skill://%61/x",
+            "skill://a%2fb/x",
+            "skill://user@a/x",
+            "skill://a:80/x",
+            "skill://A/x",
+            "skill://ålpha/x",
+            "skill://a.raw.raw/x",
+            "skill://a.RAW/x",
+            "skill://a.other/x",
+            "skill://.raw/x/",
+            " skill://a/x",
+            "skill://a\\x",
+            "skill:/a/x",
+            "skill:a/x",
+            "skill//a/x",
+            "skill://a",
+        ] {
+            let parsed = parse_exposed_uri(bad);
+            assert!(
+                parsed.is_none() || bad == "skill://.raw/x/",
+                "{bad:?} parsed as {parsed:?}"
+            );
+        }
+        // The empty server id has the empty authority; no router has it.
+        assert_eq!(
+            parse_exposed_uri("skill:///x"),
+            Some((String::new(), "skill://x".to_string()))
+        );
+    }
+
+    #[test]
+    fn skills_under_other_schemes_keep_their_origin_and_address() {
+        let original = "github://o/r/skills/refunds/SKILL.md";
+        let exposed = expose_uri("docs", original);
+        assert_eq!(
+            exposed,
+            "skill://docs.raw/github://o/r/skills/refunds/SKILL.md"
+        );
+        assert_eq!(
+            parse_exposed_uri(&exposed),
+            Some(("docs".to_string(), original.to_string()))
+        );
+        // Two servers with the same other-scheme address stay distinct.
+        assert_ne!(expose_uri("a", original), expose_uri("b", original));
+        // The skill name is still the segment before SKILL.md, and a relative
+        // reference resolves inside the same skill.
+        let segments: Vec<&str> = exposed.rsplit('/').take(2).collect();
+        assert_eq!(segments, vec!["SKILL.md", "refunds"]);
+        let mut entry = json!({
+            "uri": original,
+            "frontmatter": { "name": "refunds", "description": "d" },
+            "resources": [{ "uri": original, "digest": "sha256:aa", "size": 1 }]
+        });
+        expose_skill_entry("docs", &mut entry);
+        assert_eq!(entry["uri"], exposed);
+        assert_eq!(entry["resources"][0]["uri"], exposed);
     }
 }

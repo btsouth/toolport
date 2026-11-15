@@ -22,10 +22,7 @@ fn in_scope(server: &str, allowed: Option<&HashSet<String>>) -> bool {
     allowed.is_none_or(|scope| server_in_allowed_scope(server, scope))
 }
 
-fn is_skill_scheme(uri: &str) -> bool {
-    uri.get(..mcp_skills::SKILL_SCHEME.len())
-        .is_some_and(|scheme| scheme.eq_ignore_ascii_case(mcp_skills::SKILL_SCHEME))
-}
+use mcp_skills::is_skill_scheme;
 
 fn declaration(router: &Router, allowed: Option<&HashSet<String>>) -> Option<Value> {
     let declarations = router.mcp_skills_servers(|server| in_scope(server, allowed));
@@ -294,7 +291,7 @@ fn namespace_rows(
         let Some(uri) = row.get(key).and_then(Value::as_str) else {
             return true;
         };
-        if !uri.starts_with(mcp_skills::SKILL_SCHEME) {
+        if !is_skill_scheme(uri) {
             return true;
         }
         let owned_by_declaring =
@@ -308,7 +305,7 @@ fn namespace_rows(
             let Some(uri) = row.get(key).and_then(Value::as_str) else {
                 continue;
             };
-            if !uri.starts_with(mcp_skills::SKILL_SCHEME) {
+            if !is_skill_scheme(uri) {
                 continue;
             }
             row[key] = json!(mcp_skills::expose_uri(server, uri));
