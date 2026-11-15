@@ -412,7 +412,30 @@ impl SkillsRequest<'_> {
                 .as_ref()
                 .is_some_and(downstream::CancelContext::is_cancelled)
         };
-        for skill_md in mcp_skills::owning_skills(uri, kind) {
+        let owning = mcp_skills::owning_skills(uri, kind);
+        // A fresh entry already known for a skill that owns the address
+        // decides it with no questions: a complete manifest lists every file
+        // under its root, nested skills' included, and a dynamic skill may
+        // generate any of them. Only an address no known skill encloses is
+        // asked about.
+        let enclosed = owning
+            .iter()
+            .any(|skill_md| matches!(knowledge.lookup(server, skill_md), Known::Skill(_)));
+        if self.known_to_serve(server, uri, kind) {
+            return Answer::Serves;
+        }
+        let unknown = if enclosed { Vec::new() } else { owning };
+        // A server that just failed to answer on this connection is not
+        // asked again until it reconnects or the short silence expires.
+        let connection = self.router.connection_generation(server);
+        let silent = || knowledge.is_silent(server, connection);
+        let fell_silent = || {
+            if !cancelled() {
+                knowledge.record_silence(server, connection);
+            }
+            Probed::Silent
+        };
+        for skill_md in unknown {
             let known = || match knowledge.lookup(server, &skill_md) {
                 Known::Skill(entry) => Some(Probed::Skill(entry)),
                 Known::NoSkill => Some(Probed::NoSkill),
@@ -423,6 +446,7 @@ impl SkillsRequest<'_> {
                 {
                     Some(Probed::NoSkill)
                 }
+                Known::Unknown if silent() => Some(Probed::Silent),
                 Known::Unknown => None,
             };
             let probed = knowledge.probe_once(server, &skill_md, &cancelled, &known, || {
@@ -446,7 +470,7 @@ impl SkillsRequest<'_> {
                         knowledge.record_get(server, &skill_md, None, &CacheHint::default());
                         Probed::NoSkill
                     }
-                    Err(_) => Probed::Silent,
+                    Err(_) => fell_silent(),
                 }
             });
             match probed {
@@ -462,7 +486,12 @@ impl SkillsRequest<'_> {
             }
         }
         if kind == Kind::Directory && mcp_skills::declares_directory_read(settings) {
-            let known = || knowledge.directory(server, uri).map(Probed::Directory);
+            let known = || {
+                knowledge
+                    .directory(server, uri)
+                    .map(Probed::Directory)
+                    .or_else(|| silent().then_some(Probed::Silent))
+            };
             let key = format!("directory {uri}");
             let probed = knowledge.probe_once(server, &key, &cancelled, &known, || {
                 match self.probe(server, "resources/directory/read", json!({ "uri": uri })) {
@@ -479,7 +508,7 @@ impl SkillsRequest<'_> {
                         knowledge.record_directory(server, uri, false, &CacheHint::default());
                         Probed::Directory(false)
                     }
-                    Err(_) => Probed::Silent,
+                    Err(_) => fell_silent(),
                 }
             });
             match probed {
@@ -489,6 +518,19 @@ impl SkillsRequest<'_> {
             }
         }
         Answer::Absent
+    }
+
+    /// Whether what is known already shows `server` serves `uri` for
+    /// `kind`, without asking it anything.
+    fn known_to_serve(&self, server: &str, uri: &str, kind: Kind) -> bool {
+        let knowledge = self.router.mcp_skills_knowledge();
+        mcp_skills::owning_skills(uri, kind)
+            .iter()
+            .find_map(|skill_md| match knowledge.lookup(server, skill_md) {
+                Known::Skill(entry) => Some(mcp_skills::skill_serves(&entry, skill_md, uri, kind)),
+                _ => None,
+            })
+            .unwrap_or(false)
     }
 
     /// Ask every server in `servers` at once.
@@ -550,7 +592,17 @@ impl SkillsRequest<'_> {
         // declares the extension is asked, from what is known where that is
         // enough and its own answers where it is not. Knowing one server
         // serves an address is evidence it is there, never that it is alone.
-        let ask = router.mcp_skills_servers(|server| in_scope(server, self.allowed));
+        // The server a gateway address names is not asked about the same
+        // address read literally once a fresh entry of its own shows it
+        // serves the address it names: Toolport issued that address for that
+        // file, and would have issued another for a literal one.
+        let decided = prefixed
+            .as_ref()
+            .filter(|origin| self.known_to_serve(&origin.server, &origin.original, kind))
+            .map(|origin| origin.server.clone());
+        let ask = router.mcp_skills_servers(|server| {
+            in_scope(server, self.allowed) && decided.as_deref() != Some(server)
+        });
         if prefixed.is_none() && ask.is_empty() {
             return Resolution::Nothing;
         }

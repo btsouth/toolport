@@ -3674,6 +3674,13 @@ impl Router {
             .collect()
     }
 
+    /// Which connection `server_id` is on: changes whenever a new connection
+    /// replaces the last. `None` when the server has no slot.
+    pub fn connection_generation(&self, server_id: &str) -> Option<u64> {
+        let &index = self.by_id.get(server_id)?;
+        Some(self.servers[index].generation.load(Ordering::Acquire))
+    }
+
     /// Whether `server_id` is one of this router's servers.
     pub fn has_server(&self, server_id: &str) -> bool {
         self.by_id.contains_key(server_id)

@@ -529,7 +529,14 @@ struct ServerKnowledge {
     /// The freshness of the server's latest listing page, used for facts that
     /// carry no TTL of their own.
     listing_ttl: Option<Duration>,
+    /// Until when the server counts as not answering, and on which
+    /// connection it stopped answering.
+    silent: Option<(Option<u64>, Instant)>,
 }
+
+/// How long a server that did not answer an ownership question is taken to
+/// be silent before it is asked again, unless it connects again sooner.
+pub const SILENCE_TTL: Duration = Duration::from_secs(10);
 
 /// What is known about a `SKILL.md` address on one server.
 #[derive(Clone, Debug, PartialEq)]
@@ -653,7 +660,28 @@ impl SkillsKnowledge {
         knowledge.skills.retain(|_, (_, expiry)| *expiry > now);
         knowledge.absent.retain(|_, expiry| *expiry > now);
         knowledge.directories.retain(|_, (_, expiry)| *expiry > now);
+        if knowledge.silent.is_some_and(|(_, until)| until <= now) {
+            knowledge.silent = None;
+        }
         f(knowledge, now)
+    }
+
+    /// Remember that `server`, on its connection `generation`, did not
+    /// answer, so the next questions do not each wait out its timeout.
+    pub fn record_silence(&self, server: &str, generation: Option<u64>) {
+        self.with(server, |knowledge, now| {
+            knowledge.silent = Some((generation, now + SILENCE_TTL));
+        });
+    }
+
+    /// Whether `server` did not answer recently on the same connection. A
+    /// new connection, or any answer since, ends it.
+    pub fn is_silent(&self, server: &str, generation: Option<u64>) -> bool {
+        self.with(server, |knowledge, _| {
+            knowledge
+                .silent
+                .is_some_and(|(silent_on, _)| silent_on == generation)
+        })
     }
 
     /// Record one listing page's entries (original addresses) for `server`.
@@ -661,6 +689,7 @@ impl SkillsKnowledge {
         let ttl = ttl_of(hint);
         self.with(server, |knowledge, now| {
             knowledge.listing_ttl = ttl;
+            knowledge.silent = None;
             // A page without a TTL is stale at once; it still shows, for the
             // short fallback window, which skills the server just named.
             let ttl = ttl.unwrap_or(DEFAULT_KNOWLEDGE_TTL);
@@ -680,6 +709,7 @@ impl SkillsKnowledge {
     pub fn record_get(&self, server: &str, uri: &str, entry: Option<&Value>, hint: &CacheHint) {
         let ttl = ttl_of(hint);
         self.with(server, |knowledge, now| {
+            knowledge.silent = None;
             let ttl = ttl
                 .or(knowledge.listing_ttl)
                 .unwrap_or(DEFAULT_KNOWLEDGE_TTL);
@@ -702,6 +732,7 @@ impl SkillsKnowledge {
     pub fn record_directory(&self, server: &str, uri: &str, served: bool, hint: &CacheHint) {
         let ttl = ttl_of(hint);
         self.with(server, |knowledge, now| {
+            knowledge.silent = None;
             let ttl = ttl
                 .or(knowledge.listing_ttl)
                 .unwrap_or(DEFAULT_KNOWLEDGE_TTL);
@@ -1284,6 +1315,27 @@ mod tests {
         assert_eq!(parse_exposed_uri("skill://Docs/x"), None);
         assert_eq!(parse_exposed_uri("file:///etc/passwd"), None);
         assert_eq!(parse_exposed_uri("skill:/"), None);
+    }
+
+    #[test]
+    fn silence_lasts_until_it_expires_the_server_reconnects_or_answers() {
+        let knowledge = SkillsKnowledge::default();
+        assert!(!knowledge.is_silent("s", Some(1)));
+        knowledge.record_silence("s", Some(1));
+        assert!(knowledge.is_silent("s", Some(1)));
+        assert!(!knowledge.is_silent("other", Some(1)));
+        // A new connection is asked at once.
+        assert!(!knowledge.is_silent("s", Some(2)));
+        // So is a server that answered anything since.
+        knowledge.record_get("s", "skill://x/SKILL.md", None, &CacheHint::default());
+        assert!(!knowledge.is_silent("s", Some(1)));
+        // And silence never outlives its window.
+        knowledge.record_silence("s", Some(1));
+        knowledge.with("s", |server, now| {
+            server.silent = Some((Some(1), now));
+        });
+        assert!(!knowledge.is_silent("s", Some(1)));
+        assert!(SILENCE_TTL <= Duration::from_secs(30));
     }
 
     #[test]

@@ -2181,3 +2181,82 @@ fn a_digest_that_does_not_verify_gets_the_ordinary_defenses_and_is_recorded() {
     }
 }
 
+#[test]
+fn a_server_that_did_not_answer_is_not_asked_again_on_every_read() {
+    let fleet = ordinary_fleet(&[("offline", offline_server)], &["offline"]);
+    let asked = |fleet: &Fleet| fleet.log("offline").iter().filter(|line| line.starts_with("skills/get")).count();
+    let uri = "github://o/unlisted/notes/today.md";
+    let first = fleet.send(None, "resources/read", json!({ "uri": uri }));
+    assert!(first.get("error").is_some(), "{first}");
+    let once = asked(&fleet);
+    assert_eq!(once, 1, "{:?}", fleet.log("offline"));
+    // Another address, another client: the silence is remembered.
+    let other = "github://o/elsewhere/notes/a.md";
+    for uri in [uri, other] {
+        fleet.send(None, "resources/read", json!({ "uri": uri }));
+    }
+    assert_eq!(asked(&fleet), once, "{:?}", fleet.log("offline"));
+}
+
+/// Five servers; s0 lists `skill://x` (a manifest with `refs/a.md`). The
+/// servers in `declaring` declare the extension.
+fn listed_skill_fleet(declaring: &[&str]) -> Fleet {
+    let files = ["skill://x/SKILL.md", "skill://x/refs/a.md"];
+    let owner: Script = Arc::new(move |method, params| {
+        let uri = params["uri"].as_str().unwrap_or("");
+        let entry = skill_entry("skill://x/SKILL.md", "x", &files);
+        match method {
+            "skills/list" => Ok(json!({ "skills": [entry], "ttlMs": 60000, "cacheScope": "public" })),
+            "skills/get" if uri == "skill://x/SKILL.md" => Ok(json!({ "skill": entry })),
+            "resources/read" if files.contains(&uri) => Ok(file_text("s0", uri)),
+            _ => Err(invalid("unknown")),
+        }
+    });
+    let other = || -> Script {
+        Arc::new(|method, _| match method {
+            "skills/list" => Ok(json!({ "skills": [], "ttlMs": 60000, "cacheScope": "public" })),
+            _ => Err(invalid("unknown")),
+        })
+    };
+    let mut servers = vec![("s0", false, owner)];
+    for name in ["s1", "s2", "s3", "s4"] {
+        servers.push((name, false, other()));
+    }
+    Fleet::declaring(servers, declaring)
+}
+
+#[test]
+fn reading_a_listed_skills_file_asks_no_server_that_knowledge_already_answers() {
+    let probes = |fleet: &Fleet| {
+        ["s0", "s1", "s2", "s3", "s4"]
+            .iter()
+            .map(|server| fleet.log(server).iter().filter(|line| line.starts_with("skills/get")).count())
+            .sum::<usize>()
+    };
+    for all_declare in [false, true] {
+        let declaring: &[&str] = if all_declare { &["s0", "s1", "s2", "s3", "s4"] } else { &["s0"] };
+        let fleet = listed_skill_fleet(declaring);
+        walk_listing(&fleet, None);
+        for uri in ["skill://s0/x/refs/a.md", "skill://x/refs/a.md"] {
+            let before = probes(&fleet);
+            let took = read_concurrently(&fleet, uri, 1);
+            let first = probes(&fleet) - before;
+            let again_took = read_concurrently(&fleet, uri, 1);
+            let again = probes(&fleet) - before - first;
+            let read = fleet.send(None, "resources/read", json!({ "uri": uri }));
+            let read_again = read.clone();
+            eprintln!(
+                "listed skill, 5 servers, {} declaring, {uri}: {first} probes in {took:?}, then {again} in {again_took:?}",
+                declaring.len()
+            );
+            for read in [&read, &read_again] {
+                assert_eq!(read["result"]["contents"][0]["text"], "skill://x/refs/a.md from s0", "{uri}: {read}");
+            }
+            assert_eq!(again, 0, "{uri}: a repeat read asked again");
+            assert_eq!(probes(&fleet) - before, first, "{uri}: a third read asked again");
+            if !all_declare {
+                assert_eq!(first, 0, "{uri}: the owner's known manifest decides it");
+            }
+        }
+    }
+}
