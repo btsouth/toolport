@@ -729,14 +729,16 @@ fn list_skills(request: SkillsRequest<'_>) -> Value {
             let Some(uri) = entry.get("uri").and_then(Value::as_str) else {
                 continue;
             };
-            if !mcp_skills::first_listing(walk, &server, uri) {
+            if !mcp_skills::first_listing(walk, &server, upstream_cursor.as_deref(), uri) {
                 continue;
             }
             mcp_skills::expose_skill_entry(&server, &mut entry);
             skills.push(entry);
         }
         position = match page.get("nextCursor").and_then(Value::as_str) {
-            Some(next) if mcp_skills::follow_cursor(walk, &server, next) => {
+            Some(next)
+                if mcp_skills::follow_cursor(walk, &server, upstream_cursor.as_deref(), next) =>
+            {
                 mcp_skills::ListPosition::At {
                     server: server.clone(),
                     cursor: next.to_string(),

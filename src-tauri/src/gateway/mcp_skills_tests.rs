@@ -1038,3 +1038,26 @@ fn two_addresses_for_one_origin_share_one_downstream_subscription() {
     assert_eq!(table.remove("s2", original).as_deref(), Some("alpha"));
     assert!(table.uris_for_update("alpha", original).is_empty());
 }
+
+#[test]
+fn retrying_a_listing_page_returns_the_same_skills() {
+    let fleet = Fleet::new(vec![paged_server("alpha", 3, 2)]);
+    let first = fleet.send(None, "skills/list", json!({}));
+    let cursor = first["result"]["nextCursor"].clone();
+    let second = fleet.send(None, "skills/list", json!({ "cursor": cursor }));
+    let again = fleet.send(None, "skills/list", json!({ "cursor": cursor }));
+    assert_eq!(second["result"]["skills"].as_array().unwrap().len(), 2, "{second}");
+    assert_eq!(second["result"]["skills"], again["result"]["skills"]);
+    assert_eq!(second["result"]["nextCursor"], again["result"]["nextCursor"]);
+    assert!(
+        again["result"]["_meta"].get("app.toolport/partialListing").is_none(),
+        "a retry is not a cycle: {again}"
+    );
+    let third = fleet.send(
+        None,
+        "skills/list",
+        json!({ "cursor": again["result"]["nextCursor"] }),
+    );
+    assert_eq!(third["result"]["skills"].as_array().unwrap().len(), 2, "{third}");
+    assert!(third["result"].get("nextCursor").is_none(), "{third}");
+}

@@ -17,7 +17,7 @@
 //! `<prefix>/<name>/SKILL.md` shape. File bytes are never rewritten, so
 //! manifest digests and sizes stay true.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -668,11 +668,30 @@ impl ListCursor {
 pub const WALK_IDLE: Duration = Duration::from_secs(15 * 60);
 pub const MAX_WALKS: usize = 4_096;
 
+/// What one walk learned, keyed so that asking for the same position again
+/// (a client retrying a page) gives the same answer.
 #[derive(Default)]
 struct Walk {
-    cursors: HashSet<(String, String)>,
-    skills: HashSet<(String, String)>,
+    /// (server, upstream cursor) -> the cursor of the page that returned it.
+    cursors: HashMap<(String, String), Option<String>>,
+    /// (server, skill uri) -> the cursor of the page that first listed it.
+    skills: HashMap<(String, String), Option<String>>,
     touched: Option<Instant>,
+}
+
+/// True when `key` is new, or was recorded from this same `page`.
+fn first_from(
+    seen: &mut HashMap<(String, String), Option<String>>,
+    key: (String, String),
+    page: Option<&str>,
+) -> bool {
+    match seen.entry(key) {
+        std::collections::hash_map::Entry::Vacant(entry) => {
+            entry.insert(page.map(str::to_string));
+            true
+        }
+        std::collections::hash_map::Entry::Occupied(entry) => entry.get().as_deref() == page,
+    }
 }
 
 static WALKS: std::sync::OnceLock<Mutex<HashMap<u64, Walk>>> = std::sync::OnceLock::new();
@@ -718,22 +737,29 @@ fn touch(walk: u64) -> std::sync::MutexGuard<'static, HashMap<u64, Walk>> {
     all
 }
 
-/// Record that the walk is about to follow `server`'s `cursor`. False when
-/// it already followed it: the server's cursors repeat or cycle.
-pub fn follow_cursor(walk: u64, server: &str, cursor: &str) -> bool {
+/// Record that `server`'s page at `page` (its own cursor, `None` for the
+/// first page) returned `next`. False when an earlier page of this walk
+/// already led to `next`: the server's cursors repeat or cycle.
+pub fn follow_cursor(walk: u64, server: &str, page: Option<&str>, next: &str) -> bool {
     touch(walk).get_mut(&walk).is_some_and(|state| {
-        state
-            .cursors
-            .insert((server.to_string(), cursor.to_string()))
+        first_from(
+            &mut state.cursors,
+            (server.to_string(), next.to_string()),
+            page,
+        )
     })
 }
 
-/// Record that the walk returned `server`'s skill `uri`. False when it
-/// already did.
-pub fn first_listing(walk: u64, server: &str, uri: &str) -> bool {
-    touch(walk)
-        .get_mut(&walk)
-        .is_some_and(|state| state.skills.insert((server.to_string(), uri.to_string())))
+/// Record that `server`'s page at `page` lists `uri`. False when an earlier,
+/// different page of this walk already did.
+pub fn first_listing(walk: u64, server: &str, page: Option<&str>, uri: &str) -> bool {
+    touch(walk).get_mut(&walk).is_some_and(|state| {
+        first_from(
+            &mut state.skills,
+            (server.to_string(), uri.to_string()),
+            page,
+        )
+    })
 }
 
 /// Merge per-server cache hints into the hint for a merged listing: the
@@ -900,15 +926,19 @@ mod tests {
     }
 
     #[test]
-    fn a_walk_notices_repeated_cursors_and_skills() {
+    fn a_walk_notices_repeated_cursors_and_skills_but_not_retries() {
         let walk = new_walk();
-        assert!(follow_cursor(walk, "s", "a"));
-        assert!(follow_cursor(walk, "s", "b"));
-        assert!(follow_cursor(walk, "t", "a"));
-        assert!(!follow_cursor(walk, "s", "a"));
-        assert!(first_listing(walk, "s", "skill://x/SKILL.md"));
-        assert!(first_listing(walk, "t", "skill://x/SKILL.md"));
-        assert!(!first_listing(walk, "s", "skill://x/SKILL.md"));
+        // start -> a -> b -> a: the last step repeats a cursor.
+        assert!(follow_cursor(walk, "s", None, "a"));
+        assert!(follow_cursor(walk, "s", Some("a"), "b"));
+        assert!(follow_cursor(walk, "t", None, "a"));
+        assert!(!follow_cursor(walk, "s", Some("b"), "a"));
+        // Fetching the same page again is a retry, not a cycle.
+        assert!(follow_cursor(walk, "s", Some("a"), "b"));
+        assert!(first_listing(walk, "s", None, "skill://x/SKILL.md"));
+        assert!(first_listing(walk, "t", None, "skill://x/SKILL.md"));
+        assert!(first_listing(walk, "s", None, "skill://x/SKILL.md"));
+        assert!(!first_listing(walk, "s", Some("a"), "skill://x/SKILL.md"));
     }
 
     #[test]
