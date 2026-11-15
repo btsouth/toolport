@@ -765,6 +765,126 @@ pub fn lists_with_digest(entry: &Value, uri: &str) -> bool {
         })
 }
 
+/// The digest algorithms the extension defines for manifest files. The
+/// specification has one, `sha256:` followed by 64 lowercase hex digits, and
+/// Toolport verifies it.
+pub const DIGEST_ALGORITHMS: &[&str] = &["sha256"];
+
+/// The manifest row for `uri` in an entry's array manifest.
+fn manifest_row<'a>(entry: &'a Value, uri: &str) -> Option<&'a Value> {
+    entry
+        .get("resources")
+        .and_then(Value::as_array)?
+        .iter()
+        .find(|file| file.get("uri").and_then(Value::as_str) == Some(uri))
+}
+
+/// Why one delivered content block cannot be delivered byte for byte.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PinFailure {
+    /// The manifest lists no digest for the block's address, so nothing pins it.
+    Unpinned,
+    /// The listed digest is not `algorithm:value`, or its value is malformed.
+    MalformedDigest,
+    /// The listed digest uses an algorithm the extension does not define.
+    UnsupportedDigest,
+    /// The listed size is not a non-negative integer.
+    MalformedSize,
+    /// The block carries no text or blob, or its blob is not base64.
+    Undecodable,
+    /// The delivered bytes do not hash to the listed digest.
+    DigestMismatch,
+    /// The delivered bytes are not the listed size.
+    SizeMismatch,
+}
+
+impl PinFailure {
+    /// Whether the manifest claimed to pin the block, so the failure is a
+    /// finding worth recording rather than an ordinary unpinned file.
+    pub fn is_finding(self) -> bool {
+        self != PinFailure::Unpinned
+    }
+
+    pub fn reason(self) -> &'static str {
+        match self {
+            PinFailure::Unpinned => "the manifest pins no digest for it",
+            PinFailure::MalformedDigest => "its listed digest is malformed",
+            PinFailure::UnsupportedDigest => "its listed digest uses an unsupported algorithm",
+            PinFailure::MalformedSize => "its listed size is malformed",
+            PinFailure::Undecodable => "its content could not be decoded",
+            PinFailure::DigestMismatch => "its bytes do not match the listed digest",
+            PinFailure::SizeMismatch => "its size does not match the listed size",
+        }
+    }
+}
+
+/// The bytes a resource content block delivers: its text as UTF-8, or its
+/// base64 blob decoded.
+pub fn block_bytes(block: &Value) -> Option<Vec<u8>> {
+    use base64::Engine as _;
+    match (block.get("text"), block.get("blob")) {
+        (Some(Value::String(text)), None) => Some(text.as_bytes().to_vec()),
+        (None, Some(Value::String(blob))) => {
+            base64::engine::general_purpose::STANDARD.decode(blob).ok()
+        }
+        _ => None,
+    }
+}
+
+/// Whether `entry`'s manifest pins the content `block` delivers for its own
+/// address: the row for that address lists a digest in a defined algorithm,
+/// and the block's bytes hash to it (and are the listed size, when one is
+/// given). The skill's own `SKILL.md`, when the manifest has no row for it,
+/// is pinned by the entry itself, whose frontmatter hosts compare with it.
+pub fn verify_pinned_block(entry: &Value, block: &Value) -> Result<(), PinFailure> {
+    use sha2::{Digest, Sha256};
+    let uri = block
+        .get("uri")
+        .and_then(Value::as_str)
+        .ok_or(PinFailure::Unpinned)?;
+    let Some(row) = manifest_row(entry, uri) else {
+        return if entry.get("uri").and_then(Value::as_str) == Some(uri) {
+            block_bytes(block)
+                .map(|_| ())
+                .ok_or(PinFailure::Undecodable)
+        } else {
+            Err(PinFailure::Unpinned)
+        };
+    };
+    let digest = match row.get("digest") {
+        None | Some(Value::Null) => return Err(PinFailure::Unpinned),
+        Some(Value::String(digest)) => digest,
+        Some(_) => return Err(PinFailure::MalformedDigest),
+    };
+    let (algorithm, value) = digest.split_once(':').ok_or(PinFailure::MalformedDigest)?;
+    if !DIGEST_ALGORITHMS.contains(&algorithm) {
+        return Err(if algorithm.is_empty() {
+            PinFailure::MalformedDigest
+        } else {
+            PinFailure::UnsupportedDigest
+        });
+    }
+    if value.len() != 64
+        || !value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
+        return Err(PinFailure::MalformedDigest);
+    }
+    let size = match row.get("size") {
+        None | Some(Value::Null) => None,
+        Some(size) => Some(size.as_u64().ok_or(PinFailure::MalformedSize)?),
+    };
+    let bytes = block_bytes(block).ok_or(PinFailure::Undecodable)?;
+    if format!("{:x}", Sha256::digest(&bytes)) != value {
+        return Err(PinFailure::DigestMismatch);
+    }
+    if size.is_some_and(|size| size != bytes.len() as u64) {
+        return Err(PinFailure::SizeMismatch);
+    }
+    Ok(())
+}
+
 fn is_dynamic(entry: &Value) -> bool {
     entry.get("resources").and_then(Value::as_str) == Some("dynamic")
 }
@@ -1164,6 +1284,91 @@ mod tests {
         assert_eq!(parse_exposed_uri("skill://Docs/x"), None);
         assert_eq!(parse_exposed_uri("file:///etc/passwd"), None);
         assert_eq!(parse_exposed_uri("skill:/"), None);
+    }
+
+    #[test]
+    fn a_pinned_block_must_hash_to_a_defined_digest_of_its_listed_size() {
+        use sha2::{Digest, Sha256};
+        let body = "pinned bytes";
+        let right = format!("sha256:{:x}", Sha256::digest(body.as_bytes()));
+        let entry = |digest: Value, size: Value| {
+            json!({
+                "uri": "skill://s/SKILL.md",
+                "resources": [{ "uri": "skill://s/a.md", "digest": digest, "size": size }]
+            })
+        };
+        let text = json!({ "uri": "skill://s/a.md", "text": body });
+        let blob = json!({ "uri": "skill://s/a.md", "blob": "cGlubmVkIGJ5dGVz" });
+        let size = json!(body.len());
+        for block in [&text, &blob] {
+            assert_eq!(
+                verify_pinned_block(&entry(json!(right), size.clone()), block),
+                Ok(())
+            );
+            assert_eq!(
+                verify_pinned_block(&entry(json!(right), Value::Null), block),
+                Ok(())
+            );
+        }
+        let cases = [
+            (
+                json!(format!("sha256:{:x}", Sha256::digest(b"x"))),
+                size.clone(),
+                PinFailure::DigestMismatch,
+            ),
+            (
+                json!(right.to_uppercase().replace("SHA256", "sha256")),
+                size.clone(),
+                PinFailure::MalformedDigest,
+            ),
+            (
+                json!("sha256:abc"),
+                size.clone(),
+                PinFailure::MalformedDigest,
+            ),
+            (
+                json!(right.replace("sha256:", "")),
+                size.clone(),
+                PinFailure::MalformedDigest,
+            ),
+            (json!(42), size.clone(), PinFailure::MalformedDigest),
+            (
+                json!(format!("md5:{}", "0".repeat(32))),
+                size.clone(),
+                PinFailure::UnsupportedDigest,
+            ),
+            (
+                json!(right),
+                json!(body.len() + 1),
+                PinFailure::SizeMismatch,
+            ),
+            (json!(right), json!("12"), PinFailure::MalformedSize),
+            (Value::Null, size.clone(), PinFailure::Unpinned),
+        ];
+        for (digest, size, failure) in cases {
+            assert_eq!(
+                verify_pinned_block(&entry(digest.clone(), size), &text),
+                Err(failure),
+                "{digest}"
+            );
+        }
+        let unlisted = json!({ "uri": "skill://s/b.md", "text": body });
+        assert_eq!(
+            verify_pinned_block(&entry(json!(right), size.clone()), &unlisted),
+            Err(PinFailure::Unpinned)
+        );
+        let broken = json!({ "uri": "skill://s/a.md", "blob": "%%%" });
+        assert_eq!(
+            verify_pinned_block(&entry(json!(right), size), &broken),
+            Err(PinFailure::Undecodable)
+        );
+        // The skill's own SKILL.md is pinned by the entry when unlisted.
+        let skill_md = json!({ "uri": "skill://s/SKILL.md", "text": "---\nname: s\n---" });
+        assert_eq!(
+            verify_pinned_block(&entry(json!(right), json!(1)), &skill_md),
+            Ok(())
+        );
+        assert_eq!(DIGEST_ALGORITHMS, &["sha256"]);
     }
 
     #[test]

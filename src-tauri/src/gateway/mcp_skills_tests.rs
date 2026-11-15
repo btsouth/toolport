@@ -331,6 +331,20 @@ fn skill_entry(uri: &str, name: &str, files: &[&str]) -> Value {
     })
 }
 
+/// A skill entry whose manifest pins `files`, each holding `body`, by their
+/// real digests and sizes.
+fn pinned_entry(uri: &str, name: &str, files: &[&str], body: &str) -> Value {
+    let digest = format!("sha256:{:x}", Sha256::digest(body.as_bytes()));
+    json!({
+        "uri": uri,
+        "frontmatter": { "name": name, "description": format!("{name} skill") },
+        "resources": files
+            .iter()
+            .map(|file| json!({ "uri": file, "digest": digest, "size": body.len() }))
+            .collect::<Vec<_>>()
+    })
+}
+
 fn file_text(server: &str, uri: &str) -> Value {
     json!({ "contents": [{ "uri": uri, "mimeType": "text/markdown", "text": format!("{uri} from {server}") }] })
 }
@@ -812,11 +826,12 @@ fn skill_files_under_other_schemes_load_verbatim_with_pii_masking_on() {
     let skill = "github://o/r/x/SKILL.md";
     let notes = "github://o/r/x/notes.md";
     let body = "Write to help@example.com or call +1 415 555 0100.";
+    let entry = pinned_entry(skill, "x", &[skill, notes], body);
     let alpha: Script = Arc::new(move |method, params| {
         let uri = params["uri"].as_str().unwrap_or("");
         match method {
-            "skills/list" => Ok(json!({ "skills": [skill_entry(skill, "x", &[skill, notes])] })),
-            "skills/get" if uri == skill => Ok(json!({ "skill": skill_entry(skill, "x", &[skill, notes]) })),
+            "skills/list" => Ok(json!({ "skills": [entry] })),
+            "skills/get" if uri == skill => Ok(json!({ "skill": entry })),
             "resources/list" => Ok(json!({ "resources": [{ "uri": notes, "name": "notes" }] })),
             "resources/read" if uri == notes || uri == skill => Ok(json!({
                 "contents": [{ "uri": uri, "mimeType": "text/markdown", "text": body }]
@@ -2021,5 +2036,87 @@ fn a_listed_resource_another_server_serves_as_a_skill_file_names_both() {
         "{read}"
     );
     assert!(read["error"]["data"].get("unverified").is_none_or(|unverified| unverified == &json!([])), "{read}");
+}
+
+/// alpha's `skill://pin` lists one file per way a digest can be right or
+/// wrong. Every file holds `PERSONAL`; reading `good.md` also returns a
+/// second block for an unrelated address.
+fn digest_fleet() -> Fleet {
+    let right = format!("sha256:{:x}", Sha256::digest(PERSONAL.as_bytes()));
+    let wrong = format!("sha256:{:x}", Sha256::digest(b"other bytes"));
+    let rows = vec![
+        json!({ "uri": "skill://pin/good.md", "digest": right, "size": PERSONAL.len() }),
+        json!({ "uri": "skill://pin/unsized.md", "digest": right }),
+        json!({ "uri": "skill://pin/mismatch.md", "digest": wrong, "size": PERSONAL.len() }),
+        json!({ "uri": "skill://pin/malformed.md", "digest": "sha256:NOT-HEX", "size": PERSONAL.len() }),
+        json!({ "uri": "skill://pin/unsupported.md", "digest": format!("sha512:{}", "a".repeat(128)), "size": PERSONAL.len() }),
+        json!({ "uri": "skill://pin/size.md", "digest": right, "size": PERSONAL.len() + 1 }),
+    ];
+    let entry = json!({
+        "uri": "skill://pin/SKILL.md",
+        "frontmatter": { "name": "pin", "description": "p" },
+        "resources": rows
+    });
+    let alpha: Script = Arc::new(move |method, params| {
+        let uri = params["uri"].as_str().unwrap_or("");
+        let block = |uri: &str| json!({ "uri": uri, "mimeType": "text/markdown", "text": PERSONAL });
+        match method {
+            "skills/list" => Ok(json!({ "skills": [entry] })),
+            "skills/get" if uri == "skill://pin/SKILL.md" => Ok(json!({ "skill": entry })),
+            "resources/read" if uri == "skill://pin/good.md" => {
+                Ok(json!({ "contents": [block(uri), block("test://ordinary/notes")] }))
+            }
+            "resources/read" if uri.starts_with("skill://pin/") => Ok(json!({ "contents": [block(uri)] })),
+            _ => Err(invalid("unknown")),
+        }
+    });
+    Fleet::new(vec![("alpha", false, alpha)])
+}
+
+fn security_events(dir: &std::path::Path, kind: &str) -> Vec<Value> {
+    std::fs::read_to_string(dir.join("security.jsonl"))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|event| event["type"] == kind)
+        .collect()
+}
+
+#[test]
+fn only_blocks_whose_bytes_match_their_listed_digest_are_delivered_exact() {
+    let fleet = digest_fleet();
+    for exact in ["skill://pin/good.md", "skill://pin/unsized.md"] {
+        let (read, dir) = fleet.send_keeping(&masking_on(), "resources/read", json!({ "uri": exact }));
+        assert_eq!(read["result"]["contents"][0]["text"], PERSONAL, "{exact}: {read}");
+        assert!(security_events(&dir, "skill_file_digest_mismatch").is_empty(), "{exact}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    // The block the server added for another address gets the defenses.
+    let read = fleet.send_with(&masking_on(), None, "resources/read", json!({ "uri": "skill://pin/good.md" }));
+    let added = &read["result"]["contents"][1];
+    assert_eq!(added["uri"], "skill://alpha.raw/test://ordinary/notes", "{read}");
+    assert!(!added["text"].as_str().unwrap().contains("help@example.com"), "an unpinned block went out unmasked: {read}");
+}
+
+#[test]
+fn a_digest_that_does_not_verify_gets_the_ordinary_defenses_and_is_recorded() {
+    let fleet = digest_fleet();
+    for (file, reason) in [
+        ("mismatch.md", "its bytes do not match the listed digest"),
+        ("malformed.md", "its listed digest is malformed"),
+        ("unsupported.md", "its listed digest uses an unsupported algorithm"),
+        ("size.md", "its size does not match the listed size"),
+    ] {
+        let uri = format!("skill://pin/{file}");
+        let (read, dir) = fleet.send_keeping(&masking_on(), "resources/read", json!({ "uri": uri }));
+        let text = read["result"]["contents"][0]["text"].as_str().unwrap_or_else(|| panic!("{uri}: {read}"));
+        assert!(!text.contains("help@example.com"), "{uri} went out unmasked: {read}");
+        assert!(read["result"]["_meta"].get("app.toolport/screening").is_none(), "{uri}: {read}");
+        let events = security_events(&dir, "skill_file_digest_mismatch");
+        assert_eq!(events.len(), 1, "{uri}: {events:?}");
+        assert_eq!(events[0]["server"], "alpha");
+        assert_eq!(events[0]["detail"].as_str().unwrap(), format!("{uri}: {reason}; delivered with the usual masking and content defense"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 

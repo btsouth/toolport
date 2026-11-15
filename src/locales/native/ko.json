@@ -37,6 +37,7 @@
   "A security finding was recorded": "보안 발견 항목이 기록되었습니다.",
   "Toolport refused a skill file": "Toolport가 스킬 파일을 거부했습니다",
   "A skill file was delivered with personal data unmasked": "개인 데이터를 마스킹하지 않은 채 스킬 파일을 전달했습니다",
+  "A skill file did not match its published digest": "스킬 파일이 게시된 다이제스트와 일치하지 않았습니다",
   "A supervised, authenticated local endpoint for clients that cannot launch an MCP process.": "MCP 프로세스를 시작할 수 없는 클라이언트를 위한 감독되고 인증된 로컬 엔드포인트입니다.",
   "A synced change was blocked.": "동기화된 변경사항이 차단되었습니다.",
   "A tool result matched prompt-injection patterns.": "도구 결과는 프롬프트 삽입 패턴과 일치했습니다.",

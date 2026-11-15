@@ -1057,7 +1057,27 @@ fn read_verbatim(request: &SkillsRequest<'_>, uri: &str, origin: Origin) -> Valu
         Ok(result) => result,
         Err(e) => return downstream_error(id, &server, &e),
     };
-    if let Some(reason) = skill_file_refusal(request.reg, &server, &result) {
+    // Each block is judged by its own address: only a block whose bytes
+    // match the digest its skill's manifest lists for that address is
+    // delivered byte for byte. Every other block, including one the server
+    // added for some other address, gets the ordinary defenses.
+    let blocks: Vec<Value> = result
+        .get_mut("contents")
+        .and_then(Value::as_array_mut)
+        .map(std::mem::take)
+        .unwrap_or_default();
+    let pinned: Vec<bool> = blocks
+        .iter()
+        .map(|block| request.block_is_pinned(&server, block))
+        .collect();
+    let (verbatim, others): (Vec<_>, Vec<_>) = blocks
+        .into_iter()
+        .zip(pinned.iter().copied())
+        .partition(|(_, pinned)| *pinned);
+    let verbatim =
+        json!({ "contents": verbatim.into_iter().map(|(block, _)| block).collect::<Vec<_>>() });
+    let others: Vec<Value> = others.into_iter().map(|(block, _)| block).collect();
+    if let Some(reason) = skill_file_refusal(request.reg, &server, &verbatim) {
         integrity::record_skill_file_refusal(&server, &original, reason);
         return error(
             id,
@@ -1069,7 +1089,48 @@ fn read_verbatim(request: &SkillsRequest<'_>, uri: &str, origin: Origin) -> Valu
             ),
         );
     }
-    let personal = personal_data_in(request.reg, &server, &result);
+    let personal = personal_data_in(request.reg, &server, &verbatim);
+    if !others.is_empty() || pinned.is_empty() {
+        result["contents"] = Value::Array(others);
+        if let Err(message) = defend_resource_result(
+            request.router,
+            request.reg,
+            request.client,
+            request.allowed,
+            Some(&server),
+            &original,
+            &mut result,
+        ) {
+            return error(id, -32602, &message);
+        }
+    }
+    // Put the blocks back in the order the server sent them.
+    let mut defended = result
+        .get_mut("contents")
+        .and_then(Value::as_array_mut)
+        .map(std::mem::take)
+        .unwrap_or_default()
+        .into_iter();
+    let mut exact = match verbatim {
+        Value::Object(mut object) => match object.remove("contents") {
+            Some(Value::Array(blocks)) => blocks.into_iter(),
+            _ => Vec::new().into_iter(),
+        },
+        _ => Vec::new().into_iter(),
+    };
+    let merged: Vec<Value> = pinned
+        .iter()
+        .filter_map(|pinned| {
+            if *pinned {
+                exact.next()
+            } else {
+                defended.next()
+            }
+        })
+        .collect();
+    if let Some(object) = result.as_object_mut() {
+        object.insert("contents".to_string(), Value::Array(merged));
+    }
     integrity::label_untrusted_result(&server, &mut result);
     mcp_skills::expose_read_result(&server, &mut result, raw);
     if personal > 0 {
@@ -1095,6 +1156,37 @@ fn read_verbatim(request: &SkillsRequest<'_>, uri: &str, origin: Origin) -> Valu
         id,
         cacheable_for_upstream(result, hint, request.cache_scoped),
     )
+}
+
+impl SkillsRequest<'_> {
+    /// Whether the skill that owns `block`'s own address, as `server` last
+    /// described it, pins exactly the bytes the block delivers. A manifest
+    /// that lists a digest the bytes do not match (or one Toolport cannot
+    /// check) is recorded as a finding.
+    fn block_is_pinned(&self, server: &str, block: &Value) -> bool {
+        let Some(address) = block.get("uri").and_then(Value::as_str) else {
+            return false;
+        };
+        let knowledge = self.router.mcp_skills_knowledge();
+        let entry = mcp_skills::owning_skills(address, Kind::File)
+            .into_iter()
+            .find_map(|skill_md| match knowledge.lookup(server, &skill_md) {
+                Known::Skill(entry) => Some(entry),
+                _ => None,
+            });
+        let Some(entry) = entry else {
+            return false;
+        };
+        match mcp_skills::verify_pinned_block(&entry, block) {
+            Ok(()) => true,
+            Err(failure) => {
+                if failure.is_finding() {
+                    integrity::record_skill_file_digest_mismatch(server, address, failure.reason());
+                }
+                false
+            }
+        }
+    }
 }
 
 /// How many personal data values PII masking would have replaced in a

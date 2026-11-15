@@ -5590,6 +5590,9 @@ fn security_event_kind(event: &serde_json::Value) -> &'static str {
         Some("skill_file_pii_unmasked") => {
             crate::i18n::msg("A skill file was delivered with personal data unmasked")
         }
+        Some("skill_file_digest_mismatch") => {
+            crate::i18n::msg("A skill file did not match its published digest")
+        }
         _ => crate::i18n::msg("A security finding was recorded"),
     }
 }
@@ -5870,6 +5873,9 @@ fn security_notice_card(
         Some("sync_change_refused") => crate::i18n::tr("synced change blocked").to_string(),
         Some("skill_file_refused") => crate::i18n::tr("skill file refused").to_string(),
         Some("skill_file_pii_unmasked") => crate::i18n::tr("unmasked personal data").to_string(),
+        Some("skill_file_digest_mismatch") => {
+            crate::i18n::tr("skill file did not match its digest").to_string()
+        }
         Some("tool_drift") => crate::i18n::tr("Tool changed").to_string(),
         other => other.unwrap_or("security_event").replace('_', " "),
     };

@@ -136,6 +136,12 @@ function eventBadge(e: SecurityEvent): { label: string; cls: string } {
       cls,
     };
   }
+  if (e.type === "skill_file_digest_mismatch") {
+    return {
+      label: tr("skill file did not match its digest"),
+      cls,
+    };
+  }
   if (e.change === "changed") {
     return { label: tr("changed"), cls: "bg-muted text-muted-foreground" };
   }

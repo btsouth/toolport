@@ -882,6 +882,7 @@
   "synced change blocked": "同期された変更がブロックされました",
   "skill file refused": "スキルファイルを拒否",
   "unmasked personal data": "マスクされていない個人データ",
+  "skill file did not match its digest": "スキルファイルがダイジェストと不一致",
   "Team is ${monthly}/month (or ${annual}/year) for your whole team, up to {people} people, then ${seatMonthly}/month per additional person (or ${seatAnnual}/year on annual billing), and adds access control, rate limits, and audit. Same price hosted or self-hosted.": "チーム料金は、チーム全体で {people} 名までは ${monthly}/月 (または ${annual}/年)、その後は 1 人追加につき ${seatMonthly}/月 (または年間請求の場合は ${seatAnnual}/ 年) で、アクセス制御、レート制限、監査が追加されます。ホスト型でもセルフホスト型でも同じ料金。",
   "Team server URL must start with https://.": "チームサーバーのURLは https:// で始まる必要があります。",
   "Team server URL must use https:// unless it is loopback HTTP for local development.": "チームサーバーのURLには https:// を使用してください。ローカル開発用のループバックHTTPのみ例外です。",

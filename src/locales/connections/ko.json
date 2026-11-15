@@ -882,6 +882,7 @@
   "synced change blocked": "동기화된 변경사항이 차단됨",
   "skill file refused": "스킬 파일 거부됨",
   "unmasked personal data": "마스킹되지 않은 개인 데이터",
+  "skill file did not match its digest": "스킬 파일이 다이제스트와 불일치",
   "Team is ${monthly}/month (or ${annual}/year) for your whole team, up to {people} people, then ${seatMonthly}/month per additional person (or ${seatAnnual}/year on annual billing), and adds access control, rate limits, and audit. Same price hosted or self-hosted.": "Team은 팀 전체 {people}명까지 월 ${monthly}(또는 연 ${annual})이며, 추가 인원 1명당 월 ${seatMonthly}(또는 연간 결제 시 연 ${seatAnnual})입니다. 액세스 제어, 요청 빈도 제한 및 감사 기능이 추가됩니다. 호스팅과 자체 호스팅의 가격은 같습니다.",
   "Team server URL must start with https://.": "팀 서버 URL은 https://로 시작해야 합니다.",
   "Team server URL must use https:// unless it is loopback HTTP for local development.": "팀 서버 URL은 로컬 개발용 루프백 HTTP를 제외하고 https://를 사용해야 합니다.",

@@ -4643,6 +4643,20 @@ pub fn record_skill_file_refusal(server: &str, file: &str, reason: &str) {
 /// A skill file carrying personal data was delivered unmasked although PII
 /// masking is on: its skill's manifest digest pins those exact bytes, so
 /// masking would break the skill. Names the file and how many values.
+/// A skill file's manifest listed a digest its delivered bytes do not match,
+/// or one Toolport cannot check. The file got the ordinary defenses.
+pub fn record_skill_file_digest_mismatch(server: &str, file: &str, reason: &str) {
+    record_event(&json!({
+        "ts": epoch_millis(),
+        "type": "skill_file_digest_mismatch",
+        "server": server,
+        "tool": "",
+        "change": "result",
+        "detail": format!("{file}: {reason}; delivered with the usual masking and content defense"),
+        "severity": SEV_WARN,
+    }));
+}
+
 pub fn record_skill_file_pii(server: &str, file: &str, count: usize) {
     record_event(&json!({
         "ts": epoch_millis(),

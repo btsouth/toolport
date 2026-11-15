@@ -882,6 +882,7 @@
   "synced change blocked": "modification synchronisée bloquée",
   "skill file refused": "fichier de compétence refusé",
   "unmasked personal data": "données personnelles non masquées",
+  "skill file did not match its digest": "fichier de compétence non conforme à son empreinte",
   "Team is ${monthly}/month (or ${annual}/year) for your whole team, up to {people} people, then ${seatMonthly}/month per additional person (or ${seatAnnual}/year on annual billing), and adds access control, rate limits, and audit. Same price hosted or self-hosted.": "Team coûte {monthly} $/mois (ou {annual} $/an) pour toute l'équipe, jusqu'à {people} personnes, puis {seatMonthly} $/mois par personne supplémentaire (ou {seatAnnual} $/an avec la facturation annuelle). Il ajoute le contrôle d'accès, les limites de débit et l'audit. Même prix en hébergement géré ou auto-hébergé.",
   "Team server URL must start with https://.": "L’URL du serveur d’équipe doit commencer par https://.",
   "Team server URL must use https:// unless it is loopback HTTP for local development.": "L’URL du serveur d’équipe doit utiliser https://, sauf pour HTTP sur une adresse de bouclage en développement local.",

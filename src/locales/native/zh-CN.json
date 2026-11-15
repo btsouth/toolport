@@ -37,6 +37,7 @@
   "A security finding was recorded": "已记录一项安全发现",
   "Toolport refused a skill file": "Toolport 拒绝了一个技能文件",
   "A skill file was delivered with personal data unmasked": "已在未遮蔽个人数据的情况下传送技能文件",
+  "A skill file did not match its published digest": "技能文件与其发布的摘要不符",
   "A supervised, authenticated local endpoint for clients that cannot launch an MCP process.": "受 Toolport 管理并要求身份验证的本地端点，适用于无法启动 MCP 进程的客户端。",
   "A synced change was blocked.": "一项同步的变更已被拦截。",
   "A tool result matched prompt-injection patterns.": "工具结果匹配了提示注入模式。",

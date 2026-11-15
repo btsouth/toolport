@@ -882,6 +882,7 @@
   "synced change blocked": "同步更改被阻止",
   "skill file refused": "已拒绝技能文件",
   "unmasked personal data": "未遮蔽的个人数据",
+  "skill file did not match its digest": "技能文件与摘要不符",
   "Team is ${monthly}/month (or ${annual}/year) for your whole team, up to {people} people, then ${seatMonthly}/month per additional person (or ${seatAnnual}/year on annual billing), and adds access control, rate limits, and audit. Same price hosted or self-hosted.": "Team 套餐面向整个团队，每月 ${monthly} 或每年 ${annual}，包含最多 {people} 人；额外成员每人每月 ${seatMonthly}，或按年计费每人每年 ${seatAnnual}。包含访问控制、请求频率限制和审计功能。托管和自行托管价格相同。",
   "Team server URL must start with https://.": "团队服务器 URL 必须以 https:// 开头。",
   "Team server URL must use https:// unless it is loopback HTTP for local development.": "团队服务器 URL 必须使用 https://，用于本地开发的回环 HTTP 除外。",

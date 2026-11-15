@@ -37,6 +37,7 @@
   "A security finding was recorded": "A security finding was recorded",
   "Toolport refused a skill file": "Toolport refused a skill file",
   "A skill file was delivered with personal data unmasked": "A skill file was delivered with personal data unmasked",
+  "A skill file did not match its published digest": "A skill file did not match its published digest",
   "A supervised, authenticated local endpoint for clients that cannot launch an MCP process.": "A supervised, authenticated local endpoint for clients that cannot launch an MCP process.",
   "A synced change was blocked.": "A synced change was blocked.",
   "A tool result matched prompt-injection patterns.": "A tool result matched prompt-injection patterns.",

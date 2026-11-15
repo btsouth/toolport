@@ -373,6 +373,16 @@ describe("ActivityView trust-state loading", () => {
         detail: "skill://docs/evil.md: content defense blocked it",
         severity: "high" as const,
       },
+      {
+        ts: 1700000000002,
+        type: "skill_file_digest_mismatch",
+        server: "docs",
+        tool: "",
+        change: "result",
+        detail:
+          "skill://docs/a.md: its bytes do not match the listed digest; delivered with the usual masking and content defense",
+        severity: "warn" as const,
+      },
     ]);
 
     render(<ActivityView refreshKey={0} registry={null} />);
@@ -380,6 +390,7 @@ describe("ActivityView trust-state loading", () => {
 
     expect(screen.getByText("unmasked personal data")).toBeInTheDocument();
     expect(screen.getByText("skill file refused")).toBeInTheDocument();
+    expect(screen.getByText("skill file did not match its digest")).toBeInTheDocument();
     expect(screen.queryByText("new tool")).not.toBeInTheDocument();
   });
 

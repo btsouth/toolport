@@ -37,6 +37,7 @@
   "A security finding was recorded": "Un résultat de sécurité a été enregistré",
   "Toolport refused a skill file": "Toolport a refusé un fichier de compétence",
   "A skill file was delivered with personal data unmasked": "Un fichier de compétence a été transmis sans masquer les données personnelles",
+  "A skill file did not match its published digest": "Un fichier de compétence ne correspondait pas à son empreinte publiée",
   "A supervised, authenticated local endpoint for clients that cannot launch an MCP process.": "Un point de terminaison local supervisé et authentifié pour les clients qui ne peuvent pas lancer un processus MCP.",
   "A synced change was blocked.": "Une modification synchronisée a été bloquée.",
   "A tool result matched prompt-injection patterns.": "Un résultat d'outil correspondait à des motifs d'injection de prompt.",
