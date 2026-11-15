@@ -3,16 +3,26 @@
 //! The URI codec and entry rewriting live in `conduit_lib::mcp_skills`. This
 //! module applies the request's scope, routes to the owning server and builds
 //! the client-facing results. A namespaced URI is decoded and its server is
-//! checked against the scoped server set before any upstream request. An
-//! unprefixed `skill://` URI (an absolute link inside verbatim file content)
-//! resolves only when exactly one in-scope server serves it.
+//! checked against the scoped server set before any upstream request.
+//!
+//! An address resolves only when exactly one origin (server, original
+//! address) in scope serves it. A gateway address such as
+//! `skill://alpha/x/SKILL.md` is also a plausible original address (server
+//! beta may serve exactly that and link to it from its verbatim file
+//! content), so it is checked against every in-scope declaring server too.
+//! Whether a server serves an address comes from the server itself: its
+//! listing entries (which show presence, and absence inside a complete
+//! manifest, but never absence of a whole skill, since listings may be
+//! partial) and its answer to `skills/get` for each `SKILL.md` that could own
+//! the address. Servers are asked concurrently, under the usual per-server
+//! timeouts, and each answer is remembered for the server's TTL.
 //!
 //! Served on every client protocol version. Modern clients learn of it from
 //! `server/discover`; a handshake client from `initialize`, when it declared
 //! `capabilities.extensions` itself (the pre-2026-07-28 negotiation form).
 
 use super::*;
-use conduit_lib::mcp_skills;
+use conduit_lib::mcp_skills::{self, Kind, Known};
 
 /// Bound on waiting for a lazily started server to finish its first connect,
 /// so a skill URI from before a restart can still reach its server.
@@ -84,45 +94,6 @@ fn skills_settings(router: &Router, server: &str) -> Option<Value> {
     router.server_extension_settings(server, mcp_skills::EXTENSION)
 }
 
-/// A client-facing `skill://` URI resolved to (server, original URI, settings).
-/// `None` unless the decoded server exists in this router, is in the request's
-/// scope, and declares the extension. Scope is checked before the server is
-/// started or contacted.
-fn resolve_exposed(
-    router: &Router,
-    allowed: Option<&HashSet<String>>,
-    uri: &str,
-) -> Option<(String, String, Value)> {
-    let (server, original) = mcp_skills::parse_exposed_uri(uri)?;
-    if !router.has_server(&server) || !in_scope(&server, allowed) {
-        return None;
-    }
-    let settings = skills_settings(router, &server)?;
-    Some((server, original, settings))
-}
-
-/// Owner for a skill URI under another scheme, which Toolport does not
-/// namespace: the in-scope declaring server that listed it as a resource, else
-/// the only in-scope declaring server. Several candidates are ambiguous, so
-/// nothing is guessed.
-fn resolve_other_scheme(
-    router: &Router,
-    allowed: Option<&HashSet<String>>,
-    uri: &str,
-) -> Option<(String, String, Value)> {
-    let servers = router.mcp_skills_servers(|server| in_scope(server, allowed));
-    if let Some(owner) = router.resource_server(uri) {
-        return servers
-            .into_iter()
-            .find(|(server, _)| server == owner)
-            .map(|(server, settings)| (server, uri.to_string(), settings));
-    }
-    match servers.as_slice() {
-        [(server, settings)] => Some((server.clone(), uri.to_string(), settings.clone())),
-        _ => None,
-    }
-}
-
 fn not_served(id: Value, uri: &str) -> Value {
     error(
         id,
@@ -145,124 +116,84 @@ fn downstream_error(id: Value, server: &str, message: &str) -> Value {
     )
 }
 
-/// Several in-scope servers serve the same unprefixed `skill://` URI. Toolport
-/// never guesses, so the client is told the namespaced URI of each.
-fn ambiguous(id: Value, uri: &str, servers: &[String]) -> Value {
-    let candidates: Vec<String> = servers
-        .iter()
-        .map(|server| mcp_skills::expose_uri(server, uri))
-        .collect();
-    let printable = candidates.iter().all(|candidate| {
+/// The address names more than one origin, or one origin that could not be
+/// checked against a server that did not answer. Toolport never guesses, so
+/// the client is told an unambiguous address for each origin.
+fn ambiguous(id: Value, candidates: &[String], unverified: &[String]) -> Value {
+    let all: Vec<&String> = candidates.iter().chain(unverified).collect();
+    let printable = all.iter().all(|candidate| {
         !candidate
             .chars()
             .any(|c| c.is_control() || c.is_whitespace())
     });
     let listed = if printable {
-        candidates.join(", ")
+        all.iter()
+            .map(|candidate| candidate.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
     } else {
         "(see error data)".to_string()
     };
+    let message = if unverified.is_empty() {
+        format!("Toolport: several servers serve this address; use one of: {listed}")
+    } else {
+        format!(
+            "Toolport: a server that may serve this address did not answer, so Toolport cannot tell which server it names; use one of: {listed}"
+        )
+    };
+    let mut data = json!({ "candidates": candidates });
+    if !unverified.is_empty() {
+        data["unverified"] = json!(unverified);
+    }
     json!({
         "jsonrpc": "2.0",
         "id": id,
-        "error": {
-            "code": -32602,
-            "message": format!(
-                "Toolport: several servers serve this skill:// URI; use one of: {listed}"
-            ),
-            "data": { "candidates": candidates }
-        }
+        "error": { "code": -32602, "message": message, "data": data }
     })
 }
 
-/// What a request on an unprefixed `skill://` URI asks for, which decides how
-/// a server is shown to serve it.
-#[derive(Clone, Copy, PartialEq)]
-enum Unprefixed {
-    /// `resources/read`: a listed resource or a file in a skill manifest.
-    File,
-    /// `skills/get`: a listed skill, or one the server answers `skills/get` for.
-    Skill,
-    /// `resources/directory/read`: an ancestor of a listed resource or file.
-    Directory,
+/// One place an address can come from: a server and the address it uses.
+#[derive(Clone, Debug)]
+pub(super) struct Origin {
+    pub server: String,
+    pub original: String,
+    /// The server's MCP Skills settings.
+    pub settings: Value,
+    /// The client named it with the raw spelling, so results keep it.
+    pub raw: bool,
 }
 
-fn serves_listed(target: &str, candidate: &str, kind: Unprefixed) -> bool {
-    match kind {
-        Unprefixed::Directory => candidate
-            .strip_prefix(target)
-            .is_some_and(|rest| rest.starts_with('/')),
-        _ => candidate == target,
-    }
+/// How an address resolved.
+pub(super) enum Resolution {
+    /// Exactly one origin.
+    One(Origin),
+    /// No in-scope origin is known for it.
+    Nothing,
+    /// The error response listing each origin's unambiguous address.
+    Ambiguous(Value),
 }
 
-/// Which in-scope servers serve an unprefixed `skill://` URI, from their
-/// resource lists and their `skills/list` manifests (no file is read). For
-/// `skills/get` with no listed owner, declaring servers are asked
-/// `skills/get` itself, since a skill need not be listed.
-fn unprefixed_owners(request: &SkillsRequest<'_>, uri: &str, kind: Unprefixed) -> Vec<String> {
-    let router = request.router;
-    let mut owners: Vec<String> = Vec::new();
-    fn add(owners: &mut Vec<String>, server: &str) {
-        if !owners.iter().any(|owner| owner == server) {
-            owners.push(server.to_string());
-        }
-    }
-    if kind != Unprefixed::Skill {
-        for server in router.server_ids() {
-            if in_scope(&server, request.allowed)
-                && router.server_resources(&server).iter().any(|row| {
-                    row.get("uri")
-                        .and_then(Value::as_str)
-                        .is_some_and(|listed| serves_listed(uri, listed, kind))
-                })
-            {
-                add(&mut owners, &server);
-            }
-        }
-    }
-    let declaring = router.mcp_skills_servers(|server| in_scope(server, request.allowed));
-    for (server, _) in &declaring {
-        let Ok(walked) = mcp_skills::walk_skill_pages(|cursor| {
-            let params = cursor.map_or_else(|| json!({}), |cursor| json!({ "cursor": cursor }));
-            request.forward(server, "skills/list", params)
-        }) else {
-            continue;
-        };
-        let listed = walked.skills.iter().any(|entry| {
-            let skill_uri = entry.get("uri").and_then(Value::as_str).unwrap_or("");
-            match kind {
-                Unprefixed::Skill => skill_uri == uri,
-                _ => {
-                    serves_listed(uri, skill_uri, kind)
-                        || entry
-                            .get("resources")
-                            .and_then(Value::as_array)
-                            .is_some_and(|files| {
-                                files.iter().any(|file| {
-                                    file.get("uri")
-                                        .and_then(Value::as_str)
-                                        .is_some_and(|file| serves_listed(uri, file, kind))
-                                })
-                            })
-                }
-            }
-        });
-        if listed {
-            add(&mut owners, server);
-        }
-    }
-    if kind == Unprefixed::Skill && owners.is_empty() {
-        for (server, _) in &declaring {
-            if request
-                .forward(server, "skills/get", json!({ "uri": uri }))
-                .is_ok()
-            {
-                add(&mut owners, server);
-            }
-        }
-    }
-    owners
+/// One server's answer on whether it serves an address.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Answer {
+    Serves,
+    Absent,
+    /// The server could not be asked (transport failure, timeout, cancel).
+    Silent,
+}
+
+/// Whether `rows` (one server's `resources/list`) show it serves `uri`.
+fn rows_serve(rows: &[Value], uri: &str, kind: Kind) -> bool {
+    let prefix = format!("{uri}/");
+    rows.iter().any(|row| {
+        row.get("uri")
+            .and_then(Value::as_str)
+            .is_some_and(|listed| match kind {
+                Kind::File => listed == uri,
+                Kind::Directory => listed.starts_with(&prefix),
+                Kind::Skill => false,
+            })
+    })
 }
 
 /// Rows of `key` (`uri` or `uriTemplate`) a declaring server publishes under
@@ -381,8 +312,8 @@ impl SkillsRequest<'_> {
             .cloned()
     }
 
-    /// Forward one request to `server`, with live-policy checks and progress
-    /// relaying as `resources/read` has.
+    /// Forward the client's request to `server`, with live-policy checks and
+    /// progress relaying as `resources/read` has.
     fn forward(&self, server: &str, method: &str, params: Value) -> Result<Value, String> {
         let mrtr = MrtrRequest::from_params(self.params());
         let client_meta = self.client_meta();
@@ -395,19 +326,217 @@ impl SkillsRequest<'_> {
             self.cancel.as_ref(),
             !mrtr.is_empty(),
         )?;
-        self.router.mcp_skills_request(
+        match self.router.mcp_skills_request(
             server,
             method,
             params,
             self.cancel.clone(),
             client_meta.as_ref(),
             (!mrtr.is_empty()).then_some(&mrtr),
-        )
+        )? {
+            Ok(result) => Ok(result),
+            Err(error) => Err(error.to_string()),
+        }
     }
 
-    /// Resolve the request's `uri` to (server, original URI, settings), or
-    /// the error response to send.
-    fn resolve(&self, kind: Unprefixed) -> Result<(String, String, Value), Value> {
+    /// Ask `server` something on Toolport's own behalf, to learn which server
+    /// serves an address. No client metadata, progress or input requests ride
+    /// along. `Ok(Err(_))` is the server's own error answer.
+    fn probe(
+        &self,
+        server: &str,
+        method: &str,
+        params: Value,
+    ) -> Result<Result<Value, Value>, String> {
+        prepare_dispatch(
+            self.router,
+            self.live_router,
+            DispatchTarget::Server(server),
+            self.cancel.as_ref(),
+            false,
+        )?;
+        self.router
+            .mcp_skills_request(server, method, params, self.cancel.clone(), None, None)
+    }
+
+    /// Whether the declaring `server` serves `uri` for a request of `kind`,
+    /// from what is known and, where that is not enough, the server's own
+    /// answers to `skills/get` for each `SKILL.md` that could own `uri`,
+    /// nearest first. A directory a server with `directoryRead` answers a
+    /// directory read for is served too, skill or not.
+    fn answer(&self, server: &str, settings: &Value, uri: &str, kind: Kind) -> Answer {
+        let knowledge = self.router.mcp_skills_knowledge();
+        for skill_md in mcp_skills::owning_skills(uri, kind) {
+            let entry = match knowledge.lookup(server, &skill_md) {
+                Known::Skill(entry) => Some(entry),
+                Known::NoSkill => None,
+                Known::Unknown => {
+                    match self.probe(server, "skills/get", json!({ "uri": skill_md })) {
+                        Ok(Ok(result)) => {
+                            // Only an entry for exactly this address counts, so a
+                            // server that answers every request does not claim it.
+                            let entry = result
+                                .get("skill")
+                                .filter(|skill| skill.get("uri") == Some(&json!(skill_md)))
+                                .cloned();
+                            knowledge.record_get(
+                                server,
+                                &skill_md,
+                                entry.as_ref(),
+                                &CacheHint::from_result(&result),
+                            );
+                            entry
+                        }
+                        Ok(Err(_)) => {
+                            knowledge.record_get(server, &skill_md, None, &CacheHint::default());
+                            None
+                        }
+                        Err(_) => return Answer::Silent,
+                    }
+                }
+            };
+            if let Some(entry) = entry {
+                return if mcp_skills::skill_serves(&entry, &skill_md, uri, kind) {
+                    Answer::Serves
+                } else {
+                    Answer::Absent
+                };
+            }
+        }
+        if kind == Kind::Directory && mcp_skills::declares_directory_read(settings) {
+            let served = match knowledge.directory(server, uri) {
+                Some(served) => served,
+                None => match self.probe(server, "resources/directory/read", json!({ "uri": uri })) {
+                    Ok(Ok(result)) => {
+                        knowledge.record_directory(server, uri, true, &CacheHint::from_result(&result));
+                        true
+                    }
+                    Ok(Err(_)) => {
+                        knowledge.record_directory(server, uri, false, &CacheHint::default());
+                        false
+                    }
+                    Err(_) => return Answer::Silent,
+                },
+            };
+            if served {
+                return Answer::Serves;
+            }
+        }
+        Answer::Absent
+    }
+
+    /// Ask every server in `servers` at once.
+    fn answers(&self, servers: &[(String, Value)], uri: &str, kind: Kind) -> Vec<Answer> {
+        match servers {
+            [] => Vec::new(),
+            [(server, settings)] => vec![self.answer(server, settings, uri, kind)],
+            _ => std::thread::scope(|scope| {
+                let asking: Vec<_> = servers
+                    .iter()
+                    .map(|(server, settings)| {
+                        scope.spawn(move || self.answer(server, settings, uri, kind))
+                    })
+                    .collect();
+                asking
+                    .into_iter()
+                    .map(|asked| asked.join().unwrap_or(Answer::Silent))
+                    .collect()
+            }),
+        }
+    }
+
+    /// Resolve `uri` to the one origin that serves it for `kind`.
+    ///
+    /// Two readings exist. As a gateway address it names (server, original)
+    /// when its authority decodes to an in-scope server that declares the
+    /// extension. As an original address it names every in-scope server that
+    /// serves it literally. Exactly one origin across both readings resolves;
+    /// several are ambiguous. A server that does not answer cannot be shown
+    /// not to serve the address: it makes an original-address reading
+    /// ambiguous, but not a gateway address, which Toolport itself issued.
+    fn resolve_address(&self, uri: &str, kind: Kind) -> Resolution {
+        let router = self.router;
+        let prefixed = mcp_skills::parse_exposed_uri(uri)
+            .filter(|(server, _)| router.has_server(server) && in_scope(server, self.allowed))
+            .and_then(|(server, original)| {
+                skills_settings(router, &server).map(|settings| Origin {
+                    server,
+                    original,
+                    settings,
+                    raw: mcp_skills::uses_raw_form(uri),
+                })
+            });
+        let declaring = router.mcp_skills_servers(|server| in_scope(server, self.allowed));
+        // Ordinary reads of other schemes must not pay for probes: only a
+        // server that already claims the address (a listed row or template,
+        // or a known skill) is asked about it.
+        let ask_all = prefixed.is_some() || is_skill_scheme(uri) || kind != Kind::File;
+        let listing = router.mcp_skills_knowledge().servers_listing(uri);
+        let resource_owner = router.resource_server(uri);
+        let ask: Vec<(String, Value)> = declaring
+            .iter()
+            .filter(|(server, _)| {
+                ask_all
+                    || resource_owner == Some(server.as_str())
+                    || listing.contains(server)
+            })
+            .cloned()
+            .collect();
+        let answers = self.answers(&ask, uri, kind);
+        let mut owners: Vec<Origin> = Vec::new();
+        let mut silent: Vec<String> = Vec::new();
+        for ((server, settings), answer) in ask.iter().zip(&answers) {
+            match answer {
+                Answer::Serves => owners.push(Origin {
+                    server: server.clone(),
+                    original: uri.to_string(),
+                    settings: settings.clone(),
+                    raw: false,
+                }),
+                Answer::Silent => silent.push(server.clone()),
+                Answer::Absent => {}
+            }
+        }
+        // A listed resource row shows a server serves the address too.
+        if kind != Kind::Skill && (ask_all || !owners.is_empty()) {
+            for server in router.server_ids() {
+                if in_scope(&server, self.allowed)
+                    && !owners.iter().any(|owner| owner.server == server)
+                    && rows_serve(&router.server_resources(&server), uri, kind)
+                {
+                    owners.push(Origin {
+                        settings: skills_settings(router, &server).unwrap_or(Value::Null),
+                        server,
+                        original: uri.to_string(),
+                        raw: false,
+                    });
+                }
+            }
+        }
+        let address = |origin: &Origin| mcp_skills::expose_uri(&origin.server, &origin.original);
+        match (prefixed, owners.len()) {
+            (Some(origin), 0) => Resolution::One(origin),
+            (Some(origin), _) => {
+                let mut candidates =
+                    vec![mcp_skills::raw_uri(&origin.server, &origin.original)];
+                candidates.extend(owners.iter().map(address));
+                Resolution::Ambiguous(ambiguous(self.id.clone(), &candidates, &[]))
+            }
+            (None, 0) => Resolution::Nothing,
+            (None, 1) if silent.is_empty() => Resolution::One(owners.remove(0)),
+            (None, _) => {
+                let candidates: Vec<String> = owners.iter().map(address).collect();
+                let unverified: Vec<String> = silent
+                    .iter()
+                    .map(|server| mcp_skills::expose_uri(server, uri))
+                    .collect();
+                Resolution::Ambiguous(ambiguous(self.id.clone(), &candidates, &unverified))
+            }
+        }
+    }
+
+    /// Resolve the request's `uri` for a skills method, or the error to send.
+    fn resolve(&self, kind: Kind) -> Result<Origin, Value> {
         let Some(uri) = self.uri() else {
             return Err(error(
                 self.id.clone(),
@@ -415,21 +544,10 @@ impl SkillsRequest<'_> {
                 "Toolport: params.uri is required",
             ));
         };
-        if let Some(target) = resolve_exposed(self.router, self.allowed, uri) {
-            return Ok(target);
-        }
-        if !is_skill_scheme(uri) {
-            return resolve_other_scheme(self.router, self.allowed, uri)
-                .ok_or_else(|| not_served(self.id.clone(), uri));
-        }
-        let owners = unprefixed_owners(self, uri, kind);
-        match owners.as_slice() {
-            [server] => match skills_settings(self.router, server) {
-                Some(settings) => Ok((server.clone(), uri.to_string(), settings)),
-                None => Err(not_served(self.id.clone(), uri)),
-            },
-            [] => Err(not_served(self.id.clone(), uri)),
-            _ => Err(ambiguous(self.id.clone(), uri, &owners)),
+        match self.resolve_address(uri, kind) {
+            Resolution::One(origin) if !origin.settings.is_null() => Ok(origin),
+            Resolution::One(_) | Resolution::Nothing => Err(not_served(self.id.clone(), uri)),
+            Resolution::Ambiguous(response) => Err(response),
         }
     }
 }
@@ -459,6 +577,7 @@ fn list_skills(request: SkillsRequest<'_>) -> Value {
     let servers = request
         .router
         .mcp_skills_servers(|server| in_scope(server, request.allowed));
+    let knowledge = request.router.mcp_skills_knowledge();
     let mut skills = Vec::new();
     let mut hints = Vec::new();
     let mut partial = false;
@@ -477,6 +596,7 @@ fn list_skills(request: SkillsRequest<'_>) -> Value {
             }
         };
         partial |= !walked.complete;
+        knowledge.record_listing(server, &walked.skills, &walked.hint);
         hints.push(walked.hint);
         for mut entry in walked.skills {
             let uri = entry.get("uri").and_then(Value::as_str).unwrap_or("");
@@ -511,23 +631,32 @@ fn list_skills(request: SkillsRequest<'_>) -> Value {
 
 fn get_skill(request: SkillsRequest<'_>) -> Value {
     let id = request.id.clone();
-    let (server, original, _) = match request.resolve(Unprefixed::Skill) {
-        Ok(target) => target,
+    let origin = match request.resolve(Kind::Skill) {
+        Ok(origin) => origin,
         Err(response) => return response,
     };
+    let Origin {
+        server,
+        original,
+        raw,
+        ..
+    } = origin;
     match request.forward(&server, "skills/get", json!({ "uri": original })) {
         Ok(result) => {
             let Some(mut skill) = result.get("skill").cloned().filter(Value::is_object) else {
                 return downstream_error(id, &server, "skills/get result has no skill object");
             };
-            mcp_skills::expose_skill_entry(&server, &mut skill);
+            let hint = CacheHint::from_result(&result);
+            if skill.get("uri") == Some(&json!(original)) {
+                request
+                    .router
+                    .mcp_skills_knowledge()
+                    .record_get(&server, &original, Some(&skill), &hint);
+            }
+            mcp_skills::expose_skill_entry_in(&server, &mut skill, raw);
             success(
                 id,
-                cacheable_for_upstream(
-                    json!({ "skill": skill }),
-                    CacheHint::from_result(&result),
-                    request.cache_scoped,
-                ),
+                cacheable_for_upstream(json!({ "skill": skill }), hint, request.cache_scoped),
             )
         }
         Err(e) => downstream_error(id, &server, &e),
@@ -536,8 +665,13 @@ fn get_skill(request: SkillsRequest<'_>) -> Value {
 
 fn read_directory(request: SkillsRequest<'_>) -> Value {
     let id = request.id.clone();
-    let (server, original, settings) = match request.resolve(Unprefixed::Directory) {
-        Ok(target) => target,
+    let Origin {
+        server,
+        original,
+        settings,
+        raw,
+    } = match request.resolve(Kind::Directory) {
+        Ok(origin) => origin,
         Err(response) => return response,
     };
     if !mcp_skills::declares_directory_read(&settings) {
@@ -558,7 +692,7 @@ fn read_directory(request: SkillsRequest<'_>) -> Value {
     match request.forward(&server, "resources/directory/read", params) {
         Ok(mut result) => {
             let hint = CacheHint::from_result(&result);
-            mcp_skills::expose_directory_result(&server, &mut result);
+            mcp_skills::expose_directory_result(&server, &mut result, raw);
             let mut out = json!({
                 "resources": result.get("resources").cloned().unwrap_or_else(|| json!([]))
             });
@@ -574,11 +708,10 @@ fn read_directory(request: SkillsRequest<'_>) -> Value {
     }
 }
 
-/// `resources/read` of a skill file: a namespaced URI, or an unprefixed
-/// `skill://` URI exactly one in-scope declaring server serves. `None` when it
-/// is neither, so the ordinary resource path (with its own scope guard)
-/// handles it; that includes an unprefixed URI only a server without the
-/// extension lists.
+/// `resources/read` of a skill file: an address exactly one in-scope origin
+/// serves, which is a declaring server. `None` when no skill origin is known
+/// for it, so the ordinary resource path (with its own scope guard) handles
+/// it; that includes an address only a server without the extension lists.
 ///
 /// A skill file is delivered verbatim, byte for byte, so the digest and size
 /// its listing published stay true and the skill loads. Skill files are
@@ -589,23 +722,20 @@ fn read_directory(request: SkillsRequest<'_>) -> Value {
 /// Altered bytes are never returned.
 pub(super) fn read_skill_file(request: SkillsRequest<'_>) -> Option<Value> {
     let uri = request.uri()?.to_string();
-    let (server, original) = match resolve_exposed(request.router, request.allowed, &uri) {
-        Some((server, original, _)) => (server, original),
-        None if is_skill_scheme(&uri) => {
-            let owners = unprefixed_owners(&request, &uri, Unprefixed::File);
-            let declaring: Vec<String> = owners
-                .iter()
-                .filter(|owner| skills_settings(request.router, owner).is_some())
-                .cloned()
-                .collect();
-            match (owners.len(), declaring.as_slice()) {
-                (1, [server]) => (server.clone(), uri.clone()),
-                (n, _) if n > 1 => return Some(ambiguous(request.id.clone(), &uri, &owners)),
-                _ => return None,
-            }
-        }
-        None => return None,
+    let Origin {
+        server,
+        original,
+        settings,
+        raw,
+    } = match request.resolve_address(&uri, Kind::File) {
+        Resolution::One(origin) => origin,
+        Resolution::Nothing => return None,
+        Resolution::Ambiguous(response) => return Some(response),
     };
+    if settings.is_null() {
+        // Only a server without the extension serves it: an ordinary resource.
+        return None;
+    }
     let id = request.id.clone();
     let mut result = match request.forward(&server, "resources/read", json!({ "uri": original })) {
         Ok(result) => result,
@@ -624,7 +754,7 @@ pub(super) fn read_skill_file(request: SkillsRequest<'_>) -> Option<Value> {
         ));
     }
     integrity::label_untrusted_result(&server, &mut result);
-    mcp_skills::expose_read_result(&server, &mut result);
+    mcp_skills::expose_read_result(&server, &mut result, raw);
     let hint = CacheHint::from_result(&result);
     Some(success(
         id,

@@ -17,7 +17,8 @@
 //! `<prefix>/<name>/SKILL.md` shape. File bytes are never rewritten, so
 //! manifest digests and sizes stay true.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Map, Value};
@@ -187,6 +188,24 @@ pub fn raw_uri(server_id: &str, uri: &str) -> String {
     )
 }
 
+/// [`expose_uri`], or [`raw_uri`] when `raw`: a result for a request made
+/// with the raw spelling keeps that spelling, so its links stay unambiguous.
+pub fn expose_uri_in(server_id: &str, uri: &str, raw: bool) -> String {
+    if raw {
+        raw_uri(server_id, uri)
+    } else {
+        expose_uri(server_id, uri)
+    }
+}
+
+/// Whether a client-facing address uses the raw spelling.
+pub fn uses_raw_form(uri: &str) -> bool {
+    uri.get(SKILL_SCHEME.len()..)
+        .and_then(|rest| rest.split_once('/'))
+        .is_some_and(|(authority, _)| authority.ends_with(RAW_MARK))
+        && parse_exposed_uri(uri).is_some()
+}
+
 /// Split a client-facing `skill://` URI into (server id, original URI). The
 /// scheme matches case-insensitively, as URI schemes do; the authority must
 /// be the canonical encoding of a server id, optionally followed by
@@ -230,9 +249,9 @@ fn add_provenance(server_id: &str, object: &mut Map<String, Value>) {
     meta[PROVENANCE_KEY] = provenance(server_id);
 }
 
-fn rewrite_uri_field(server_id: &str, object: &mut Map<String, Value>) {
+fn rewrite_uri_field(server_id: &str, object: &mut Map<String, Value>, raw: bool) {
     if let Some(Value::String(uri)) = object.get_mut("uri") {
-        *uri = expose_uri(server_id, uri);
+        *uri = expose_uri_in(server_id, uri, raw);
     }
 }
 
@@ -241,14 +260,19 @@ fn rewrite_uri_field(server_id: &str, object: &mut Map<String, Value>) {
 /// frontmatter strings (except `name`, as tool names are skipped), and add
 /// provenance. Digests, sizes and `"dynamic"` are left alone.
 pub fn expose_skill_entry(server_id: &str, entry: &mut Value) {
+    expose_skill_entry_in(server_id, entry, false);
+}
+
+/// [`expose_skill_entry`] with the raw spelling when `raw`.
+pub fn expose_skill_entry_in(server_id: &str, entry: &mut Value, raw: bool) {
     let Some(object) = entry.as_object_mut() else {
         return;
     };
-    rewrite_uri_field(server_id, object);
+    rewrite_uri_field(server_id, object, raw);
     if let Some(resources) = object.get_mut("resources").and_then(Value::as_array_mut) {
         for resource in resources {
             if let Some(resource) = resource.as_object_mut() {
-                rewrite_uri_field(server_id, resource);
+                rewrite_uri_field(server_id, resource, raw);
             }
         }
     }
@@ -268,7 +292,7 @@ pub fn expose_skill_entry(server_id: &str, entry: &mut Value) {
 
 /// Rewrite a `resources/directory/read` result: namespace each child's URI and
 /// neutralize its model-visible strings, keeping `uri` itself byte-exact.
-pub fn expose_directory_result(server_id: &str, result: &mut Value) {
+pub fn expose_directory_result(server_id: &str, result: &mut Value, raw: bool) {
     if let Some(resources) = result.get_mut("resources").and_then(Value::as_array_mut) {
         for resource in resources {
             let Some(object) = resource.as_object_mut() else {
@@ -283,7 +307,7 @@ pub fn expose_directory_result(server_id: &str, result: &mut Value) {
             if let Some(uri) = uri {
                 object.insert("uri".to_string(), uri);
             }
-            rewrite_uri_field(server_id, object);
+            rewrite_uri_field(server_id, object, raw);
         }
     }
     if let Some(object) = result.as_object_mut() {
@@ -293,11 +317,11 @@ pub fn expose_directory_result(server_id: &str, result: &mut Value) {
 
 /// Namespace `contents[].uri` in a `resources/read` result. Content bytes
 /// (`text`, `blob`) are not touched.
-pub fn expose_read_result(server_id: &str, result: &mut Value) {
+pub fn expose_read_result(server_id: &str, result: &mut Value, raw: bool) {
     if let Some(contents) = result.get_mut("contents").and_then(Value::as_array_mut) {
         for block in contents {
             if let Some(object) = block.as_object_mut() {
-                rewrite_uri_field(server_id, object);
+                rewrite_uri_field(server_id, object, raw);
             }
         }
     }
@@ -328,6 +352,256 @@ pub fn content_bytes(result: &Value) -> Vec<(Option<String>, Option<String>)> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// What a request on an address asks for, which decides what shows a server
+/// serves it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Kind {
+    /// `resources/read` (and subscriptions): a file of some skill.
+    File,
+    /// `skills/get`: the address is a skill's `SKILL.md`.
+    Skill,
+    /// `resources/directory/read`: a directory inside some skill.
+    Directory,
+}
+
+/// Fallback freshness for what Toolport learned about a server when the
+/// server gave no TTL of its own (a probe that failed with an error, or a
+/// result without `ttlMs`). Matches the partial listing cap.
+pub const DEFAULT_KNOWLEDGE_TTL: Duration = Duration::from_millis(PARTIAL_LISTING_TTL_MS);
+
+/// What Toolport currently knows about a server's skills: entries from the
+/// listing pages clients fetched and from `skills/get`, addresses the server
+/// said it does not serve as a skill, and directory reads it answered. Each
+/// fact expires with the TTL the server gave it. A listing never proves
+/// absence (the extension allows partial listings), so only a server's own
+/// answer for one address does.
+#[derive(Default)]
+pub struct SkillsKnowledge {
+    servers: Mutex<HashMap<String, ServerKnowledge>>,
+}
+
+#[derive(Default)]
+struct ServerKnowledge {
+    /// Skill `uri` (original address) -> (entry, expiry).
+    skills: HashMap<String, (Value, Instant)>,
+    /// `SKILL.md` addresses the server answered `skills/get` for with an error.
+    absent: HashMap<String, Instant>,
+    /// Directory address -> (whether the server answered a directory read).
+    directories: HashMap<String, (bool, Instant)>,
+    /// The freshness of the server's latest listing page, used for facts that
+    /// carry no TTL of their own.
+    listing_ttl: Option<Duration>,
+}
+
+/// What is known about a `SKILL.md` address on one server.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Known {
+    /// The server serves a skill there; its entry.
+    Skill(Value),
+    /// The server answered that it serves no skill there.
+    NoSkill,
+    /// Not known: the server has to be asked.
+    Unknown,
+}
+
+fn ttl_of(hint: &CacheHint) -> Option<Duration> {
+    let ttl = hint.remaining_ttl_ms();
+    (ttl > 0).then(|| Duration::from_millis(ttl))
+}
+
+impl SkillsKnowledge {
+    fn with<T>(&self, server: &str, f: impl FnOnce(&mut ServerKnowledge, Instant) -> T) -> T {
+        let mut servers = self
+            .servers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let knowledge = servers.entry(server.to_string()).or_default();
+        let now = Instant::now();
+        knowledge.skills.retain(|_, (_, expiry)| *expiry > now);
+        knowledge.absent.retain(|_, expiry| *expiry > now);
+        knowledge.directories.retain(|_, (_, expiry)| *expiry > now);
+        f(knowledge, now)
+    }
+
+    /// Record one listing page's entries (original addresses) for `server`.
+    pub fn record_listing(&self, server: &str, entries: &[Value], hint: &CacheHint) {
+        let ttl = ttl_of(hint);
+        self.with(server, |knowledge, now| {
+            knowledge.listing_ttl = ttl;
+            let Some(ttl) = ttl else {
+                return;
+            };
+            for entry in entries {
+                if let Some(uri) = entry.get("uri").and_then(Value::as_str) {
+                    knowledge.absent.remove(uri);
+                    knowledge
+                        .skills
+                        .insert(uri.to_string(), (entry.clone(), now + ttl));
+                }
+            }
+        });
+    }
+
+    /// Record a `skills/get` answer: the entry, or `None` when the server
+    /// answered with an error.
+    pub fn record_get(&self, server: &str, uri: &str, entry: Option<&Value>, hint: &CacheHint) {
+        let ttl = ttl_of(hint);
+        self.with(server, |knowledge, now| {
+            let ttl = ttl
+                .or(knowledge.listing_ttl)
+                .unwrap_or(DEFAULT_KNOWLEDGE_TTL);
+            match entry {
+                Some(entry) => {
+                    knowledge.absent.remove(uri);
+                    knowledge
+                        .skills
+                        .insert(uri.to_string(), (entry.clone(), now + ttl));
+                }
+                None => {
+                    knowledge.skills.remove(uri);
+                    knowledge.absent.insert(uri.to_string(), now + ttl);
+                }
+            }
+        });
+    }
+
+    /// Record whether `server` answered a directory read of `uri`.
+    pub fn record_directory(&self, server: &str, uri: &str, served: bool, hint: &CacheHint) {
+        let ttl = ttl_of(hint);
+        self.with(server, |knowledge, now| {
+            let ttl = ttl
+                .or(knowledge.listing_ttl)
+                .unwrap_or(DEFAULT_KNOWLEDGE_TTL);
+            knowledge
+                .directories
+                .insert(uri.to_string(), (served, now + ttl));
+        });
+    }
+
+    pub fn directory(&self, server: &str, uri: &str) -> Option<bool> {
+        self.with(server, |knowledge, _| {
+            knowledge.directories.get(uri).map(|(served, _)| *served)
+        })
+    }
+
+    /// A known skill whose `uri` is `uri`.
+    pub fn skill(&self, server: &str, uri: &str) -> Option<Value> {
+        self.with(server, |knowledge, _| {
+            knowledge.skills.get(uri).map(|(entry, _)| entry.clone())
+        })
+    }
+
+    /// What is known about the skill at the `SKILL.md` address `skill_md`.
+    pub fn lookup(&self, server: &str, skill_md: &str) -> Known {
+        self.with(server, |knowledge, _| {
+            if let Some((entry, _)) = knowledge.skills.get(skill_md) {
+                Known::Skill(entry.clone())
+            } else if knowledge.absent.contains_key(skill_md) {
+                Known::NoSkill
+            } else {
+                Known::Unknown
+            }
+        })
+    }
+
+    /// The servers whose known skills list `uri` (as a skill or a manifest
+    /// file), from listings and earlier answers.
+    pub fn servers_listing(&self, uri: &str) -> Vec<String> {
+        let mut servers = self
+            .servers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let now = Instant::now();
+        let mut out: Vec<String> = servers
+            .iter_mut()
+            .filter(|(_, knowledge)| {
+                knowledge.skills.values().any(|(entry, expiry)| {
+                    *expiry > now
+                        && (entry.get("uri").and_then(Value::as_str) == Some(uri)
+                            || manifest(entry).is_some_and(|files| files.contains(&uri)))
+                })
+            })
+            .map(|(server, _)| server.clone())
+            .collect();
+        out.sort();
+        out
+    }
+}
+
+/// The file addresses of an entry's array manifest. `None` for `"dynamic"`.
+fn manifest(entry: &Value) -> Option<Vec<&str>> {
+    entry
+        .get("resources")
+        .and_then(Value::as_array)
+        .map(|files| {
+            files
+                .iter()
+                .filter_map(|file| file.get("uri").and_then(Value::as_str))
+                .collect()
+        })
+}
+
+fn is_dynamic(entry: &Value) -> bool {
+    entry.get("resources").and_then(Value::as_str) == Some("dynamic")
+}
+
+/// Where the path of `uri` starts: after `scheme://authority` or `scheme:`.
+fn path_start(uri: &str) -> usize {
+    match uri.find("://") {
+        Some(at) => {
+            let after = at + 3;
+            uri[after..].find('/').map_or(uri.len(), |slash| after + slash)
+        }
+        None => uri.find(':').map_or(0, |colon| colon + 1),
+    }
+}
+
+/// The `SKILL.md` addresses that could own `uri`, nearest first. A file is in
+/// the skill rooted at one of its ancestor directories; a directory may be a
+/// skill root itself; `skills/get` names the skill directly.
+pub fn owning_skills(uri: &str, kind: Kind) -> Vec<String> {
+    if kind == Kind::Skill {
+        return vec![uri.to_string()];
+    }
+    let start = path_start(uri);
+    let mut out = Vec::new();
+    if kind == Kind::Directory {
+        out.push(format!("{uri}/SKILL.md"));
+    }
+    let mut end = uri.len();
+    while let Some(slash) = uri[..end].rfind('/') {
+        if slash < start {
+            break;
+        }
+        out.push(format!("{}/SKILL.md", &uri[..slash]));
+        end = slash;
+    }
+    out
+}
+
+/// Given that the server serves the skill `entry` at `skill_md` (one of
+/// [`owning_skills`] for `uri`, the nearest one it has), whether it serves
+/// `uri` for a request of `kind`. A complete manifest also lists every nested
+/// skill's files, so it decides for every address under its root; a dynamic
+/// skill may generate any file under it; an entry with no valid manifest must
+/// not be loaded, so it serves nothing.
+pub fn skill_serves(entry: &Value, skill_md: &str, uri: &str, kind: Kind) -> bool {
+    if is_dynamic(entry) {
+        return true;
+    }
+    let Some(files) = manifest(entry) else {
+        return false;
+    };
+    match kind {
+        Kind::Skill => true,
+        Kind::File => files.contains(&uri),
+        Kind::Directory => {
+            let prefix = format!("{uri}/");
+            skill_md == format!("{uri}/SKILL.md") || files.iter().any(|file| file.starts_with(&prefix))
+        }
+    }
 }
 
 /// One server's walked `skills/list`.

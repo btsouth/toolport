@@ -1795,6 +1795,9 @@ pub struct Router {
     /// Server ids in the order the build added or deferred them, so a server that
     /// joins late takes the same place (and collision suffixes) a cold build would.
     server_order: Vec<String>,
+    /// What this router's servers said about their MCP Skills, shared by every
+    /// clone and view of one build so a verdict is paid for once per TTL.
+    mcp_skills_knowledge: Arc<crate::mcp_skills::SkillsKnowledge>,
 }
 
 #[derive(Clone)]
@@ -3520,9 +3523,18 @@ impl Router {
             .clone()
     }
 
+    /// What this router's servers said about their MCP Skills.
+    pub fn mcp_skills_knowledge(&self) -> &crate::mcp_skills::SkillsKnowledge {
+        &self.mcp_skills_knowledge
+    }
+
     /// Forward one MCP Skills request to `server_id`, with the original
     /// (un-namespaced) URI. The caller has already checked the server against
     /// the request's scope. Read-only, so an ambiguous failure may replay.
+    ///
+    /// `Ok(Err(error))` is the server's own JSON-RPC error answer, which says
+    /// something about the address (for example `-32602`, not served);
+    /// `Err` is a failure to get any answer (transport, timeout, cancel).
     pub fn mcp_skills_request(
         &self,
         server_id: &str,
@@ -3531,7 +3543,7 @@ impl Router {
         cancel: Option<CancelContext>,
         meta: Option<&Value>,
         mrtr: Option<&MrtrRequest>,
-    ) -> Result<Value, String> {
+    ) -> Result<Result<Value, Value>, String> {
         let slot = self.authorized_slot(server_id)?;
         self.call_with_retry(
             &slot,
@@ -3539,7 +3551,14 @@ impl Router {
             mrtr.is_some_and(|request| !request.is_empty()),
             ReplayPolicy::ReadOnly,
             SlotAccess::Shared,
-            |server| server.mcp_skills_request(method, params.clone(), cancel.clone(), meta, mrtr),
+            |server| {
+                match server.mcp_skills_request(method, params.clone(), cancel.clone(), meta, mrtr)
+                {
+                    Ok(result) => Ok(Ok(result)),
+                    Err(TransportError::Rpc(error)) => Ok(Err(error)),
+                    Err(error) => Err(error),
+                }
+            },
         )
     }
 

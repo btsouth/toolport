@@ -286,10 +286,6 @@ fn invalid(message: &str) -> downstream::TransportError {
     downstream::TransportError::Rpc(json!({ "code": -32602, "message": message }))
 }
 
-fn unknown_method() -> downstream::TransportError {
-    downstream::TransportError::Rpc(json!({ "code": -32601, "message": "method not found" }))
-}
-
 /// A skill entry with an array manifest of `files`.
 fn skill_entry(uri: &str, name: &str, files: &[&str]) -> Value {
     json!({
@@ -426,4 +422,287 @@ fn an_upper_case_skill_scheme_cannot_borrow_another_servers_namespace() {
         "{:?}",
         fleet.log("victim")
     );
+}
+
+fn count(log: &[String], line: &str) -> usize {
+    log.iter().filter(|entry| entry.as_str() == line).count()
+}
+
+fn candidates(response: &Value) -> Vec<String> {
+    response["error"]["data"]["candidates"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no candidates: {response}"))
+        .iter()
+        .map(|candidate| candidate.as_str().unwrap().to_string())
+        .collect()
+}
+
+/// alpha serves `skill://x/SKILL.md`. beta serves the literal address
+/// `skill://alpha/x/SKILL.md`, which is also alpha's gateway address. `listed`
+/// says whether beta lists it or only answers `skills/get` for it.
+fn colliding_fleet(listed: bool) -> Fleet {
+    let alpha: Script = Arc::new(|method, params| {
+        let uri = params["uri"].as_str().unwrap_or("");
+        let files = ["skill://x/SKILL.md", "skill://x/a.md"];
+        match method {
+            "skills/list" => Ok(json!({ "skills": [skill_entry("skill://x/SKILL.md", "x", &files)] })),
+            "skills/get" if uri == "skill://x/SKILL.md" => {
+                Ok(json!({ "skill": skill_entry(uri, "x", &files) }))
+            }
+            "resources/read" if files.contains(&uri) => Ok(file_text("alpha", uri)),
+            "resources/directory/read" if uri == "skill://x" => Ok(json!({
+                "resources": [{ "uri": "skill://x/SKILL.md", "name": "SKILL.md" }]
+            })),
+            _ => Err(invalid("unknown")),
+        }
+    });
+    let beta: Script = Arc::new(move |method, params| {
+        let uri = params["uri"].as_str().unwrap_or("");
+        let skill = "skill://alpha/x/SKILL.md";
+        let files = [skill, "skill://alpha/x/a.md"];
+        match method {
+            "skills/list" if listed => Ok(json!({ "skills": [skill_entry(skill, "x", &files)] })),
+            "skills/list" => Ok(json!({ "skills": [] })),
+            "skills/get" if uri == skill => Ok(json!({ "skill": skill_entry(skill, "x", &files) })),
+            "resources/read" if files.contains(&uri) => Ok(file_text("beta", uri)),
+            "resources/directory/read" if uri == "skill://alpha/x" => Ok(json!({
+                "resources": [{ "uri": skill, "name": "SKILL.md" }]
+            })),
+            _ => Err(invalid("unknown")),
+        }
+    });
+    Fleet::new(vec![("alpha", true, alpha), ("beta", true, beta)])
+}
+
+#[test]
+fn a_gateway_address_that_is_also_another_servers_original_address_is_ambiguous() {
+    for listed in [true, false] {
+        let fleet = colliding_fleet(listed);
+        for (method, uri, alpha_form, beta_form) in [
+            (
+                "resources/read",
+                "skill://alpha/x/a.md",
+                "skill://alpha.raw/skill://x/a.md",
+                "skill://beta/alpha/x/a.md",
+            ),
+            (
+                "skills/get",
+                "skill://alpha/x/SKILL.md",
+                "skill://alpha.raw/skill://x/SKILL.md",
+                "skill://beta/alpha/x/SKILL.md",
+            ),
+            (
+                "resources/directory/read",
+                "skill://alpha/x",
+                "skill://alpha.raw/skill://x",
+                "skill://beta/alpha/x",
+            ),
+        ] {
+            let response = fleet.send(None, method, json!({ "uri": uri }));
+            assert_eq!(response["error"]["code"], -32602, "{listed} {method}: {response}");
+            assert_eq!(
+                candidates(&response),
+                vec![alpha_form.to_string(), beta_form.to_string()],
+                "{listed} {method}: {response}"
+            );
+            // Each candidate reaches exactly its own origin.
+            let alpha = fleet.send(None, method, json!({ "uri": alpha_form }));
+            assert!(alpha.get("result").is_some(), "{listed} {method} {alpha_form}: {alpha}");
+            let beta = fleet.send(None, method, json!({ "uri": beta_form }));
+            assert!(beta.get("result").is_some(), "{listed} {method} {beta_form}: {beta}");
+        }
+        let alpha_read = fleet.send(
+            None,
+            "resources/read",
+            json!({ "uri": "skill://alpha.raw/skill://x/a.md" }),
+        );
+        assert_eq!(alpha_read["result"]["contents"][0]["text"], "skill://x/a.md from alpha");
+        let beta_read = fleet.send(
+            None,
+            "resources/read",
+            json!({ "uri": "skill://beta/alpha/x/a.md" }),
+        );
+        assert_eq!(
+            beta_read["result"]["contents"][0]["text"],
+            "skill://alpha/x/a.md from beta"
+        );
+    }
+}
+
+#[test]
+fn a_gateway_address_resolves_when_no_server_in_scope_serves_it_literally() {
+    let fleet = colliding_fleet(true);
+    let only_alpha = HashSet::from(["alpha".to_string()]);
+    let got = fleet.send(
+        Some(&only_alpha),
+        "skills/get",
+        json!({ "uri": "skill://alpha/x/SKILL.md" }),
+    );
+    assert_eq!(got["result"]["skill"]["uri"], "skill://alpha/x/SKILL.md", "{got}");
+    assert!(fleet.log("beta").is_empty(), "{:?}", fleet.log("beta"));
+}
+
+/// A server whose listing is empty (allowed, partial) but which serves an
+/// unlisted skill `skill://hidden/SKILL.md` and a listed dynamic skill whose
+/// files are generated.
+fn unlisted_fleet() -> Fleet {
+    let alpha: Script = Arc::new(|method, params| {
+        let uri = params["uri"].as_str().unwrap_or("");
+        let hidden = ["skill://hidden/SKILL.md", "skill://hidden/refs/a.md"];
+        match method {
+            "skills/list" => Ok(json!({ "skills": [{
+                "uri": "skill://dyn/SKILL.md",
+                "frontmatter": { "name": "dyn", "description": "d" },
+                "resources": "dynamic"
+            }] })),
+            "skills/get" if uri == "skill://hidden/SKILL.md" => {
+                Ok(json!({ "skill": skill_entry(uri, "hidden", &hidden) }))
+            }
+            "skills/get" if uri == "skill://dyn/SKILL.md" => Ok(json!({ "skill": {
+                "uri": uri,
+                "frontmatter": { "name": "dyn", "description": "d" },
+                "resources": "dynamic"
+            } })),
+            "resources/read"
+                if hidden.contains(&uri)
+                    || uri == "skill://dyn/SKILL.md"
+                    || uri.starts_with("skill://dyn/data/") =>
+            {
+                Ok(file_text("alpha", uri))
+            }
+            "resources/directory/read" if uri == "skill://dyn/data" => Ok(json!({
+                "resources": [{ "uri": "skill://dyn/data/today.md", "name": "today.md" }]
+            })),
+            "resources/directory/read" if uri == "skill://hidden/refs" => Ok(json!({
+                "resources": [{ "uri": "skill://hidden/refs/a.md", "name": "a.md" }]
+            })),
+            _ => Err(invalid("unknown")),
+        }
+    });
+    let beta: Script = Arc::new(|method, _| match method {
+        "skills/list" => Ok(json!({ "skills": [] })),
+        _ => Err(invalid("unknown")),
+    });
+    Fleet::new(vec![("alpha", true, alpha), ("beta", true, beta)])
+}
+
+#[test]
+fn unlisted_skills_and_dynamic_files_resolve_by_their_original_address() {
+    let fleet = unlisted_fleet();
+    for (method, uri, expect) in [
+        ("skills/get", "skill://hidden/SKILL.md", "skill://alpha/hidden/SKILL.md"),
+        ("resources/read", "skill://hidden/SKILL.md", "skill://alpha/hidden/SKILL.md"),
+        ("resources/read", "skill://hidden/refs/a.md", "skill://alpha/hidden/refs/a.md"),
+        ("resources/read", "skill://dyn/data/today.md", "skill://alpha/dyn/data/today.md"),
+        ("resources/directory/read", "skill://dyn/data", "skill://alpha/dyn/data/today.md"),
+        ("resources/directory/read", "skill://hidden/refs", "skill://alpha/hidden/refs/a.md"),
+    ] {
+        let response = fleet.send(None, method, json!({ "uri": uri }));
+        let found = match method {
+            "skills/get" => response["result"]["skill"]["uri"].clone(),
+            "resources/read" => response["result"]["contents"][0]["uri"].clone(),
+            _ => response["result"]["resources"][0]["uri"].clone(),
+        };
+        assert_eq!(found, expect, "{method} {uri}: {response}");
+    }
+    // An address no server serves is still not found, and never guessed.
+    let missing = fleet.send(None, "resources/read", json!({ "uri": "skill://hidden/nope.md" }));
+    assert!(missing.get("error").is_some(), "{missing}");
+    assert!(fleet.log("alpha").iter().all(|line| line != "resources/read skill://hidden/nope.md"));
+}
+
+/// alpha lists `skill://x/SKILL.md`. beta's listing is partial (it omits the
+/// skill, or fails outright) but beta answers `skills/get` for it.
+fn partial_fleet(beta_listing_fails: bool) -> Fleet {
+    let alpha: Script = Arc::new(|method, params| {
+        let uri = params["uri"].as_str().unwrap_or("");
+        let files = ["skill://x/SKILL.md"];
+        match method {
+            "skills/list" => Ok(json!({ "skills": [skill_entry("skill://x/SKILL.md", "x", &files)], "ttlMs": 60000, "cacheScope": "public" })),
+            "skills/get" if uri == "skill://x/SKILL.md" => Ok(json!({ "skill": skill_entry(uri, "x", &files) })),
+            "resources/read" if uri == "skill://x/SKILL.md" => Ok(file_text("alpha", uri)),
+            _ => Err(invalid("unknown")),
+        }
+    });
+    let beta: Script = Arc::new(move |method, params| {
+        let uri = params["uri"].as_str().unwrap_or("");
+        let files = ["skill://x/SKILL.md"];
+        match method {
+            "skills/list" if beta_listing_fails => Err(downstream::TransportError::Rpc(
+                json!({ "code": -32603, "message": "listing unavailable" }),
+            )),
+            "skills/list" => Ok(json!({ "skills": [], "ttlMs": 60000, "cacheScope": "public" })),
+            "skills/get" if uri == "skill://x/SKILL.md" => Ok(json!({ "skill": skill_entry(uri, "x", &files), "ttlMs": 60000, "cacheScope": "public" })),
+            "resources/read" if uri == "skill://x/SKILL.md" => Ok(file_text("beta", uri)),
+            _ => Err(invalid("unknown")),
+        }
+    });
+    let gamma: Script = Arc::new(|method, _| match method {
+        "skills/list" => Ok(json!({ "skills": [], "ttlMs": 60000, "cacheScope": "public" })),
+        _ => Err(invalid("unknown")),
+    });
+    Fleet::new(vec![("alpha", false, alpha), ("beta", false, beta), ("gamma", false, gamma)])
+}
+
+#[test]
+fn a_partial_listing_never_proves_a_server_does_not_serve_an_address() {
+    for beta_listing_fails in [false, true] {
+        let fleet = partial_fleet(beta_listing_fails);
+        for method in ["skills/get", "resources/read"] {
+            let response = fleet.send(None, method, json!({ "uri": "skill://x/SKILL.md" }));
+            assert_eq!(
+                candidates(&response),
+                vec!["skill://alpha/x/SKILL.md", "skill://beta/x/SKILL.md"],
+                "{beta_listing_fails} {method}: {response}"
+            );
+        }
+        // The verdict is cached for the listing's TTL: asking again sends no
+        // further probes.
+        let probes = count(&fleet.log("gamma"), "skills/get skill://x/SKILL.md");
+        assert!(probes >= 1, "{:?}", fleet.log("gamma"));
+        fleet.send(None, "skills/get", json!({ "uri": "skill://x/SKILL.md" }));
+        fleet.send(None, "resources/read", json!({ "uri": "skill://x/SKILL.md" }));
+        assert_eq!(
+            count(&fleet.log("gamma"), "skills/get skill://x/SKILL.md"),
+            probes,
+            "{:?}",
+            fleet.log("gamma")
+        );
+        assert!(
+            fleet.log("alpha").iter().chain(fleet.log("beta").iter()).all(|line| !line.starts_with("resources/read")),
+            "an ambiguous address is never read"
+        );
+    }
+}
+
+#[test]
+fn uniqueness_probes_run_concurrently() {
+    let slow = |name: &'static str| -> (&'static str, bool, Script) {
+        (
+            name,
+            false,
+            Arc::new(move |method, params| {
+                let uri = params["uri"].as_str().unwrap_or("");
+                match method {
+                    "skills/list" => Ok(json!({ "skills": [] })),
+                    "skills/get" => {
+                        std::thread::sleep(Duration::from_millis(400));
+                        if name == "a" && uri == "skill://only-a/SKILL.md" {
+                            Ok(json!({ "skill": skill_entry(uri, "only-a", &[uri]) }))
+                        } else {
+                            Err(invalid("unknown"))
+                        }
+                    }
+                    _ => Err(invalid("unknown")),
+                }
+            }),
+        )
+    };
+    let fleet = Fleet::new(vec![slow("a"), slow("b"), slow("c"), slow("d")]);
+    let started = Instant::now();
+    let got = fleet.send(None, "skills/get", json!({ "uri": "skill://only-a/SKILL.md" }));
+    assert_eq!(got["result"]["skill"]["uri"], "skill://a/only-a/SKILL.md", "{got}");
+    // Four servers at 400 ms each, plus the final get on a: well under the
+    // 2 s a sequential walk would take.
+    assert!(started.elapsed() < Duration::from_millis(1_500), "{:?}", started.elapsed());
 }
