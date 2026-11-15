@@ -22,7 +22,7 @@
 //! `capabilities.extensions` itself (the pre-2026-07-28 negotiation form).
 
 use super::*;
-use conduit_lib::mcp_skills::{self, Kind, Known};
+use conduit_lib::mcp_skills::{self, Kind, Known, Probed};
 
 /// Bound on waiting for a lazily started server to finish its first connect,
 /// so a skill URI from before a restart can still reach its server.
@@ -399,52 +399,73 @@ impl SkillsRequest<'_> {
     /// Whether the declaring `server` serves `uri` for a request of `kind`,
     /// from what is known and, where that is not enough, the server's own
     /// answers to `skills/get` for each `SKILL.md` that could own `uri`,
-    /// nearest first. A directory a server with `directoryRead` answers a
+    /// nearest first, stopping at the first skill it has. Only ancestors a
+    /// skill could be rooted at are asked about (a skill's directory carries
+    /// its name), and each question is asked once across every request at
+    /// the same moment, under the server's probe limit, then remembered for
+    /// the answer's TTL. A directory a server with `directoryRead` answers a
     /// directory read for is served too, skill or not.
     fn answer(&self, server: &str, settings: &Value, uri: &str, kind: Kind) -> Answer {
         let knowledge = self.router.mcp_skills_knowledge();
+        let cancelled = || {
+            self.cancel
+                .as_ref()
+                .is_some_and(downstream::CancelContext::is_cancelled)
+        };
         for skill_md in mcp_skills::owning_skills(uri, kind) {
-            let entry = match knowledge.lookup(server, &skill_md) {
-                Known::Skill(entry) => Some(entry),
-                Known::NoSkill => None,
-                Known::Unknown => {
-                    match self.probe(server, "skills/get", json!({ "uri": skill_md })) {
-                        Ok(Ok(result)) => {
-                            // Only an entry for exactly this address counts, so a
-                            // server that answers every request does not claim it.
-                            let entry = result
-                                .get("skill")
-                                .filter(|skill| skill.get("uri") == Some(&json!(skill_md)))
-                                .cloned();
-                            knowledge.record_get(
-                                server,
-                                &skill_md,
-                                entry.as_ref(),
-                                &CacheHint::from_result(&result),
-                            );
-                            entry
-                        }
-                        Ok(Err(_)) => {
-                            knowledge.record_get(server, &skill_md, None, &CacheHint::default());
-                            None
-                        }
-                        Err(_) => return Answer::Silent,
-                    }
+            let known = || match knowledge.lookup(server, &skill_md) {
+                Known::Skill(entry) => Some(Probed::Skill(entry)),
+                Known::NoSkill => Some(Probed::NoSkill),
+                // An address the client named as a skill is always asked
+                // about; an ancestor no skill could be rooted at never is.
+                Known::Unknown
+                    if kind != Kind::Skill && !mcp_skills::could_be_skill_root(&skill_md) =>
+                {
+                    Some(Probed::NoSkill)
                 }
+                Known::Unknown => None,
             };
-            if let Some(entry) = entry {
-                return if mcp_skills::skill_serves(&entry, &skill_md, uri, kind) {
-                    Answer::Serves
-                } else {
-                    Answer::Absent
-                };
+            let probed = knowledge.probe_once(server, &skill_md, &cancelled, &known, || {
+                match self.probe(server, "skills/get", json!({ "uri": skill_md })) {
+                    Ok(Ok(result)) => {
+                        // Only an entry for exactly this address counts, so a
+                        // server that answers every request does not claim it.
+                        let entry = result
+                            .get("skill")
+                            .filter(|skill| skill.get("uri") == Some(&json!(skill_md)))
+                            .cloned();
+                        knowledge.record_get(
+                            server,
+                            &skill_md,
+                            entry.as_ref(),
+                            &CacheHint::from_result(&result),
+                        );
+                        entry.map_or(Probed::NoSkill, Probed::Skill)
+                    }
+                    Ok(Err(_)) => {
+                        knowledge.record_get(server, &skill_md, None, &CacheHint::default());
+                        Probed::NoSkill
+                    }
+                    Err(_) => Probed::Silent,
+                }
+            });
+            match probed {
+                Probed::Skill(entry) => {
+                    return if mcp_skills::skill_serves(&entry, &skill_md, uri, kind) {
+                        Answer::Serves
+                    } else {
+                        Answer::Absent
+                    };
+                }
+                Probed::NoSkill | Probed::Directory(_) => {}
+                Probed::Silent | Probed::Cancelled => return Answer::Silent,
             }
         }
         if kind == Kind::Directory && mcp_skills::declares_directory_read(settings) {
-            let served = match knowledge.directory(server, uri) {
-                Some(served) => served,
-                None => match self.probe(server, "resources/directory/read", json!({ "uri": uri }))
-                {
+            let known = || knowledge.directory(server, uri).map(Probed::Directory);
+            let key = format!("directory {uri}");
+            let probed = knowledge.probe_once(server, &key, &cancelled, &known, || {
+                match self.probe(server, "resources/directory/read", json!({ "uri": uri })) {
                     Ok(Ok(result)) => {
                         knowledge.record_directory(
                             server,
@@ -452,17 +473,19 @@ impl SkillsRequest<'_> {
                             true,
                             &CacheHint::from_result(&result),
                         );
-                        true
+                        Probed::Directory(true)
                     }
                     Ok(Err(_)) => {
                         knowledge.record_directory(server, uri, false, &CacheHint::default());
-                        false
+                        Probed::Directory(false)
                     }
-                    Err(_) => return Answer::Silent,
-                },
-            };
-            if served {
-                return Answer::Serves;
+                    Err(_) => Probed::Silent,
+                }
+            });
+            match probed {
+                Probed::Directory(true) => return Answer::Serves,
+                Probed::Silent | Probed::Cancelled => return Answer::Silent,
+                _ => {}
             }
         }
         Answer::Absent

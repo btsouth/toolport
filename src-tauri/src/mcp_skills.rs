@@ -18,7 +18,7 @@
 //! manifest digests and sizes stay true.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Map, Value};
@@ -376,6 +376,146 @@ pub const DEFAULT_KNOWLEDGE_TTL: Duration = Duration::from_millis(PARTIAL_LISTIN
 #[derive(Default)]
 pub struct SkillsKnowledge {
     servers: Mutex<HashMap<String, ServerKnowledge>>,
+    /// `(server, probe key)` -> the one request asking it right now, which
+    /// every other request asking the same thing waits on.
+    probes: Mutex<HashMap<(String, String), Arc<ProbeGate>>>,
+    /// Probes in flight per server, at most [`MAX_PROBES_PER_SERVER`].
+    permits: Mutex<HashMap<String, usize>>,
+    permit_freed: Condvar,
+}
+
+/// Ownership probes one server answers at once, across every request. A
+/// deep address asks about each ancestor in turn; many clients at once must
+/// not turn that into a flood on one server.
+pub const MAX_PROBES_PER_SERVER: usize = 4;
+
+/// How often a request parked on another's probe, or on a probe permit,
+/// rechecks its own cancellation.
+const PROBE_WAIT_POLL: Duration = Duration::from_millis(25);
+
+/// The outcome of one ownership probe.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Probed {
+    /// The server serves a skill at the `SKILL.md` asked about; its entry.
+    Skill(Value),
+    /// The server answered that it serves no skill there.
+    NoSkill,
+    /// The server answered a directory read for the address, or refused it.
+    Directory(bool),
+    /// The server could not be asked (transport failure).
+    Silent,
+    /// The asking request was cancelled before an answer came.
+    Cancelled,
+}
+
+#[derive(Default)]
+struct ProbeGate {
+    done: Mutex<Option<Probed>>,
+    finished: Condvar,
+}
+
+impl ProbeGate {
+    fn finish(&self, outcome: Probed) {
+        let mut done = self
+            .done
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if done.is_none() {
+            *done = Some(outcome);
+        }
+        self.finished.notify_all();
+    }
+
+    /// The leader's outcome, or `None` when `cancelled` fires first.
+    fn wait(&self, cancelled: &dyn Fn() -> bool) -> Option<Probed> {
+        let mut done = self
+            .done
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        loop {
+            if let Some(outcome) = done.as_ref() {
+                return Some(outcome.clone());
+            }
+            if cancelled() {
+                return None;
+            }
+            done = self
+                .finished
+                .wait_timeout(done, PROBE_WAIT_POLL)
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .0;
+        }
+    }
+}
+
+/// Releases a leader's probe: finishes its gate (as cancelled, if it never
+/// finished, so a panic cannot park the others) and forgets it.
+struct LeadProbe<'a> {
+    knowledge: &'a SkillsKnowledge,
+    key: (String, String),
+    gate: Arc<ProbeGate>,
+}
+
+impl Drop for LeadProbe<'_> {
+    fn drop(&mut self) {
+        self.gate.finish(Probed::Cancelled);
+        let mut probes = self
+            .knowledge
+            .probes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if probes
+            .get(&self.key)
+            .is_some_and(|gate| Arc::ptr_eq(gate, &self.gate))
+        {
+            probes.remove(&self.key);
+        }
+    }
+}
+
+/// One of a server's [`MAX_PROBES_PER_SERVER`] probe slots.
+struct ProbePermit<'a> {
+    knowledge: &'a SkillsKnowledge,
+    server: String,
+}
+
+impl Drop for ProbePermit<'_> {
+    fn drop(&mut self) {
+        let mut permits = self
+            .knowledge
+            .permits
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(used) = permits.get_mut(&self.server) {
+            *used = used.saturating_sub(1);
+            if *used == 0 {
+                permits.remove(&self.server);
+            }
+        }
+        self.knowledge.permit_freed.notify_all();
+    }
+}
+
+/// Whether the `SKILL.md` address `skill_md` could name a skill: the
+/// directory it sits in carries a valid skill name (the extension requires
+/// a skill's directory to be named after it, under the Agent Skills naming
+/// rules: 1 to 64 lowercase letters, digits and hyphens, not starting or
+/// ending with a hyphen). Only such ancestors are worth asking a server
+/// about when resolving who owns a file.
+pub fn could_be_skill_root(skill_md: &str) -> bool {
+    let Some(root) = skill_md.strip_suffix("/SKILL.md") else {
+        return false;
+    };
+    let name = match root.rfind('/') {
+        Some(slash) => &root[slash + 1..],
+        None => root.rsplit(':').next().unwrap_or(root),
+    };
+    (1..=64).contains(&name.len())
+        && !name.starts_with('-')
+        && !name.ends_with('-')
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
 }
 
 #[derive(Default)]
@@ -408,6 +548,101 @@ fn ttl_of(hint: &CacheHint) -> Option<Duration> {
 }
 
 impl SkillsKnowledge {
+    /// Ask `server` the probe `key` once, however many requests want the
+    /// answer at the same moment: the first runs `run` (holding one of the
+    /// server's probe slots) and the rest wait for its outcome. `known`
+    /// answers from what is already known, rechecked before asking. A
+    /// leader that was cancelled hands its waiters nothing, so one of them
+    /// asks instead. `cancelled` is this request's own cancellation.
+    pub fn probe_once(
+        &self,
+        server: &str,
+        key: &str,
+        cancelled: &dyn Fn() -> bool,
+        known: &dyn Fn() -> Option<Probed>,
+        run: impl FnOnce() -> Probed,
+    ) -> Probed {
+        let key = (server.to_string(), key.to_string());
+        let mut run = Some(run);
+        loop {
+            if let Some(outcome) = known() {
+                return outcome;
+            }
+            let (gate, lead) = {
+                let mut probes = self
+                    .probes
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                match probes.get(&key) {
+                    Some(gate) => (Arc::clone(gate), false),
+                    None => {
+                        let gate = Arc::new(ProbeGate::default());
+                        probes.insert(key.clone(), Arc::clone(&gate));
+                        (gate, true)
+                    }
+                }
+            };
+            if !lead {
+                match gate.wait(cancelled) {
+                    None => return Probed::Cancelled,
+                    Some(Probed::Cancelled) => continue,
+                    Some(outcome) => return outcome,
+                }
+            }
+            let lead = LeadProbe {
+                knowledge: self,
+                key: key.clone(),
+                gate: Arc::clone(&gate),
+            };
+            // The previous leader may have answered between the check above
+            // and taking the lead.
+            if let Some(outcome) = known() {
+                gate.finish(outcome.clone());
+                return outcome;
+            }
+            let outcome = match self.probe_permit(server, cancelled) {
+                Some(_permit) => {
+                    let run = run.take().expect("a request leads a probe once");
+                    match run() {
+                        Probed::Silent if cancelled() => Probed::Cancelled,
+                        outcome => outcome,
+                    }
+                }
+                None => Probed::Cancelled,
+            };
+            gate.finish(outcome.clone());
+            drop(lead);
+            return outcome;
+        }
+    }
+
+    /// One of `server`'s probe slots, waiting for one to free up. `None`
+    /// when the request is cancelled while it waits.
+    fn probe_permit(&self, server: &str, cancelled: &dyn Fn() -> bool) -> Option<ProbePermit<'_>> {
+        let mut permits = self
+            .permits
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        loop {
+            let used = permits.entry(server.to_string()).or_default();
+            if *used < MAX_PROBES_PER_SERVER {
+                *used += 1;
+                return Some(ProbePermit {
+                    knowledge: self,
+                    server: server.to_string(),
+                });
+            }
+            if cancelled() {
+                return None;
+            }
+            permits = self
+                .permit_freed
+                .wait_timeout(permits, PROBE_WAIT_POLL)
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .0;
+        }
+    }
+
     fn with<T>(&self, server: &str, f: impl FnOnce(&mut ServerKnowledge, Instant) -> T) -> T {
         let mut servers = self
             .servers
@@ -1221,5 +1456,125 @@ mod tests {
         expose_skill_entry("docs", &mut entry);
         assert_eq!(entry["uri"], exposed);
         assert_eq!(entry["resources"][0]["uri"], exposed);
+    }
+
+    #[test]
+    fn only_ancestors_a_skill_could_be_rooted_at_are_root_candidates() {
+        for (skill_md, could) in [
+            ("skill://git-workflow/SKILL.md", true),
+            ("skill://acme/billing/refunds/SKILL.md", true),
+            ("github://o/r/skills/x1/SKILL.md", true),
+            ("file:///home/me/Docs/SKILL.md", false),
+            ("file:///home/me/notes.v2/SKILL.md", false),
+            ("file:///home/me/my_skill/SKILL.md", false),
+            ("file:///SKILL.md", false),
+            ("skill://-lead/SKILL.md", false),
+            ("skill://trail-/SKILL.md", false),
+            ("urn:skill/SKILL.md", true),
+            ("skill://x/README.md", false),
+        ] {
+            assert_eq!(could_be_skill_root(skill_md), could, "{skill_md}");
+        }
+        let long = format!("skill://{}/SKILL.md", "a".repeat(65));
+        assert!(!could_be_skill_root(&long));
+        assert!(could_be_skill_root(&format!(
+            "skill://{}/SKILL.md",
+            "a".repeat(64)
+        )));
+    }
+
+    #[test]
+    fn concurrent_identical_probes_ask_once() {
+        let knowledge = SkillsKnowledge::default();
+        let asked = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..16 {
+                scope.spawn(|| {
+                    let outcome = knowledge.probe_once(
+                        "alpha",
+                        "skill://x/SKILL.md",
+                        &|| false,
+                        &|| None,
+                        || {
+                            asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            std::thread::sleep(Duration::from_millis(50));
+                            Probed::NoSkill
+                        },
+                    );
+                    assert_eq!(outcome, Probed::NoSkill);
+                });
+            }
+        });
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn probes_to_one_server_are_capped() {
+        let knowledge = SkillsKnowledge::default();
+        let (now, peak) = (
+            std::sync::atomic::AtomicUsize::new(0),
+            std::sync::atomic::AtomicUsize::new(0),
+        );
+        std::thread::scope(|scope| {
+            for index in 0..16 {
+                let (knowledge, now, peak) = (&knowledge, &now, &peak);
+                scope.spawn(move || {
+                    knowledge.probe_once(
+                        "alpha",
+                        &format!("skill://s{index}/SKILL.md"),
+                        &|| false,
+                        &|| None,
+                        || {
+                            let holding = now.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                            peak.fetch_max(holding, std::sync::atomic::Ordering::SeqCst);
+                            std::thread::sleep(Duration::from_millis(30));
+                            now.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                            Probed::NoSkill
+                        },
+                    );
+                });
+            }
+            // Another server is not held up by alpha's limit.
+            let started = Instant::now();
+            knowledge.probe_once("beta", "skill://b/SKILL.md", &|| false, &|| None, || {
+                Probed::NoSkill
+            });
+            assert!(started.elapsed() < Duration::from_millis(30));
+        });
+        let peak = peak.load(std::sync::atomic::Ordering::SeqCst);
+        assert!((2..=MAX_PROBES_PER_SERVER).contains(&peak), "{peak}");
+    }
+
+    #[test]
+    fn a_cancelled_leader_hands_the_probe_to_a_waiter() {
+        let knowledge = SkillsKnowledge::default();
+        let cancel_leader = std::sync::atomic::AtomicBool::new(false);
+        let leading = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            let leader = scope.spawn(|| {
+                knowledge.probe_once(
+                    "alpha",
+                    "skill://x/SKILL.md",
+                    &|| cancel_leader.load(std::sync::atomic::Ordering::SeqCst),
+                    &|| None,
+                    || {
+                        leading.wait();
+                        std::thread::sleep(Duration::from_millis(50));
+                        cancel_leader.store(true, std::sync::atomic::Ordering::SeqCst);
+                        Probed::Silent
+                    },
+                )
+            });
+            leading.wait();
+            let waiter =
+                knowledge.probe_once("alpha", "skill://x/SKILL.md", &|| false, &|| None, || {
+                    Probed::Skill(json!({ "uri": "skill://x/SKILL.md" }))
+                });
+            assert_eq!(leader.join().unwrap(), Probed::Cancelled);
+            assert_eq!(
+                waiter,
+                Probed::Skill(json!({ "uri": "skill://x/SKILL.md" }))
+            );
+        });
     }
 }

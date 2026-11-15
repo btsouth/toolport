@@ -1426,3 +1426,130 @@ fn a_known_claimant_never_proves_an_other_scheme_address_is_unique() {
         "an ambiguous address is never read"
     );
 }
+
+/// A fleet of `servers` declaring servers that serve no skill at all, each
+/// answering `skills/get` after `delay` and counting what it is asked and how
+/// many requests it holds at once.
+struct ProbeFleet {
+    fleet: Fleet,
+    asked: Arc<AtomicUsize>,
+    peak: Arc<Mutex<HashMap<String, usize>>>,
+}
+
+fn probe_fleet(servers: usize, delay: Duration) -> ProbeFleet {
+    let asked = Arc::new(AtomicUsize::new(0));
+    let peak: Arc<Mutex<HashMap<String, usize>>> = Arc::new(Mutex::new(HashMap::new()));
+    let names: Vec<&'static str> = (0..servers)
+        .map(|index| &*Box::leak(format!("s{index:02}").into_boxed_str()))
+        .collect();
+    let fleet = Fleet::new(
+        names
+            .iter()
+            .map(|&name| {
+                let asked = Arc::clone(&asked);
+                let peak = Arc::clone(&peak);
+                let now = Arc::new(AtomicUsize::new(0));
+                let script: Script = Arc::new(move |method, _| match method {
+                    "skills/list" => Ok(json!({ "skills": [] })),
+                    "skills/get" => {
+                        asked.fetch_add(1, Ordering::SeqCst);
+                        let holding = now.fetch_add(1, Ordering::SeqCst) + 1;
+                        {
+                            let mut peak = peak.lock().unwrap();
+                            let seen = peak.entry(name.to_string()).or_default();
+                            *seen = (*seen).max(holding);
+                        }
+                        std::thread::sleep(delay);
+                        now.fetch_sub(1, Ordering::SeqCst);
+                        Err(invalid("no such skill"))
+                    }
+                    _ => Err(invalid("unknown")),
+                });
+                (name, false, script)
+            })
+            .collect(),
+    );
+    ProbeFleet { fleet, asked, peak }
+}
+
+/// Read `uri` from `clients` concurrent clients at once; how long it took.
+fn read_concurrently(fleet: &Fleet, uri: &str, clients: usize) -> Duration {
+    let _lock = registry::data_dir_test_lock();
+    let dir = std::env::temp_dir().join(format!("toolport-mcp-skills-{}", new_correlation_id()));
+    let _data = registry::DataDirOverride::set(&dir);
+    let started = Instant::now();
+    std::thread::scope(|scope| {
+        for client in 0..clients {
+            let router = &fleet.router;
+            scope.spawn(move || {
+                let host = dispatch_host(false);
+                let reply = handle_request(
+                    &host,
+                    &skills_req(client as i64, "resources/read", json!({ "uri": uri })),
+                    &Registry::default(),
+                    router,
+                    &[],
+                    true,
+                    None,
+                    &SearchGuard::default(),
+                    None,
+                    None,
+                );
+                assert!(reply.is_some());
+            });
+        }
+    });
+    let took = started.elapsed();
+    let _ = std::fs::remove_dir_all(&dir);
+    took
+}
+
+/// A 200-segment address. `realistic` mixes in segments no skill could be
+/// named (capitals, dots, underscores), as real file trees do.
+fn deep_address(realistic: bool) -> String {
+    let segments: Vec<String> = (0..200)
+        .map(|index| {
+            if realistic && index % 2 == 1 {
+                format!("Dir_{index}.v2")
+            } else {
+                format!("d{index}")
+            }
+        })
+        .collect();
+    format!("github://o/{}/file.md", segments.join("/"))
+}
+
+#[test]
+fn ownership_probing_is_bounded_on_a_deep_address_across_many_servers() {
+    for realistic in [false, true] {
+        let probes = probe_fleet(50, Duration::from_millis(1));
+        let uri = deep_address(realistic);
+        let first = read_concurrently(&probes.fleet, &uri, 1);
+        let one = probes.asked.swap(0, Ordering::SeqCst);
+        let again = read_concurrently(&probes.fleet, &uri, 1);
+        let repeat = probes.asked.swap(0, Ordering::SeqCst);
+        // A fresh address of the same depth, read by eight clients at once.
+        let fresh = uri.replacen("github://o/", "github://p/", 1);
+        let together = read_concurrently(&probes.fleet, &fresh, 8);
+        let eight = probes.asked.swap(0, Ordering::SeqCst);
+        let peak = probes.peak.lock().unwrap().values().copied().max().unwrap_or(0);
+        eprintln!(
+            "probe-bound realistic={realistic}: one read {one} requests in {first:?}; \
+             repeat read {repeat} requests in {again:?}; eight concurrent reads of a \
+             fresh address {eight} requests in {together:?}; peak per server {peak}"
+        );
+        // Only ancestors a skill could be rooted at are asked, each once per
+        // server however many clients ask, and never again while fresh.
+        let candidates = conduit_lib::mcp_skills::owning_skills(&uri, conduit_lib::mcp_skills::Kind::File)
+            .into_iter()
+            .filter(|skill_md| conduit_lib::mcp_skills::could_be_skill_root(skill_md))
+            .count();
+        assert_eq!(one, 50 * candidates, "realistic={realistic}");
+        assert_eq!(repeat, 0, "realistic={realistic}");
+        assert_eq!(eight, one, "realistic={realistic}");
+        assert!(
+            peak <= conduit_lib::mcp_skills::MAX_PROBES_PER_SERVER,
+            "realistic={realistic}: {peak}"
+        );
+    }
+}
