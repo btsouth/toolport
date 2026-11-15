@@ -667,18 +667,52 @@ const PARTIAL_KEY: &str = "app.toolport/partialListing";
 /// time ceiling: each upstream page is one request under the server's own
 /// timeout and the client's cancellation, and the client decides how far to
 /// page.
+/// What a `skills/list` cursor is bound to: the session it was issued in
+/// (none for a stdio client or a sessionless modern request) and the
+/// client's server scope.
+fn cursor_binding(allowed: Option<&HashSet<String>>) -> String {
+    let scope = allowed.map_or_else(
+        || "*".to_string(),
+        |allowed| {
+            let mut ids: Vec<&str> = allowed.iter().map(String::as_str).collect();
+            ids.sort_unstable();
+            serde_json::to_string(&ids).unwrap_or_default()
+        },
+    );
+    format!(
+        "session={}\nscope={scope}",
+        active_mcp_session().unwrap_or_default()
+    )
+}
+
 fn list_skills(request: SkillsRequest<'_>) -> Value {
     let id = request.id.clone();
+    let binding = cursor_binding(request.allowed);
+    let refused = |reason: &str| {
+        error(
+            id.clone(),
+            -32602,
+            &format!("Toolport: {reason}; restart the listing without a cursor"),
+        )
+    };
     let cursor = match request.params().and_then(|params| params.get("cursor")) {
         None | Some(Value::Null) => mcp_skills::ListCursor {
             walk: mcp_skills::new_walk(),
             position: mcp_skills::ListPosition::Start,
         },
-        Some(Value::String(cursor)) => match mcp_skills::ListCursor::decode(cursor) {
-            Some(cursor) => cursor,
-            None => return error(id, -32602, "Toolport: invalid skills/list cursor"),
+        Some(Value::String(cursor)) => match mcp_skills::ListCursor::decode(cursor, &binding) {
+            Ok(cursor) => cursor,
+            Err(mcp_skills::CursorError::Malformed) => {
+                return refused("this is not a skills/list cursor Toolport issued")
+            }
+            Err(mcp_skills::CursorError::EarlierProcess) => {
+                return refused("Toolport restarted since this skills/list cursor was issued")
+            }
+            Err(mcp_skills::CursorError::NotIssuedHere) => return refused(
+                "this skills/list cursor was not issued to this client and scope, or was altered",
+            ),
         },
-        Some(_) => return error(id, -32602, "Toolport: invalid skills/list cursor"),
+        Some(_) => return refused("this is not a skills/list cursor Toolport issued"),
     };
     let walk = cursor.walk;
     let mut servers = request
@@ -790,7 +824,7 @@ fn list_skills(request: SkillsRequest<'_>) -> Value {
     let hint = mcp_skills::merged_listing_hint(hint, !missing.is_empty());
     let mut result = json!({ "skills": skills });
     if more {
-        result["nextCursor"] = json!(mcp_skills::ListCursor { walk, position }.encode());
+        result["nextCursor"] = json!(mcp_skills::ListCursor { walk, position }.encode(&binding));
     }
     if !missing.is_empty() {
         result["_meta"] = json!({

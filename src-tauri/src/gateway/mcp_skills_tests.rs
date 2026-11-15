@@ -992,14 +992,49 @@ fn a_cursor_never_reaches_a_server_outside_the_scope() {
     let before = count(&fleet.log("beta"), "skills/list");
     let scoped = HashSet::from(["alpha".to_string()]);
     // One cursor continues after alpha (beta is next), one points into beta.
+    // Neither was issued to this scope, so neither is followed.
     for page in [&pages[index - 1], &pages[index]] {
         let cursor = page["result"]["nextCursor"].clone();
         assert!(cursor.is_string(), "{page}");
         let scoped_page = fleet.send(Some(&scoped), "skills/list", json!({ "cursor": cursor }));
-        assert_eq!(scoped_page["result"]["skills"], json!([]), "{scoped_page}");
-        assert!(scoped_page["result"].get("nextCursor").is_none(), "{scoped_page}");
+        assert_eq!(scoped_page["error"]["code"], -32602, "{scoped_page}");
+        assert!(
+            scoped_page["error"]["message"].as_str().unwrap().contains("restart the listing"),
+            "{scoped_page}"
+        );
     }
     assert_eq!(count(&fleet.log("beta"), "skills/list"), before, "beta was contacted");
+}
+
+#[test]
+fn a_crafted_or_altered_cursor_is_refused_and_a_retry_still_works() {
+    use base64::Engine as _;
+    let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    let fleet = Fleet::new(vec![paged_server("alpha", 3, 1), paged_server("beta", 2, 1)]);
+    let first = fleet.send(None, "skills/list", json!({}));
+    let cursor = first["result"]["nextCursor"].as_str().unwrap().to_string();
+    let before = (fleet.log("alpha").len(), fleet.log("beta").len());
+    // A cursor in the shape Toolport used to issue, pointing into beta.
+    let crafted = b64.encode(json!({ "v": 1, "w": 1, "s": "beta", "c": "page-1" }).to_string());
+    // The issued cursor with its position rewritten to beta.
+    let altered = {
+        let (payload, mac) = cursor.split_once('.').expect("a signed cursor");
+        let mut value: Value = serde_json::from_slice(&b64.decode(payload).unwrap()).unwrap();
+        value["s"] = json!("beta");
+        format!("{}.{mac}", b64.encode(value.to_string()))
+    };
+    for bad in [crafted, altered, "garbage".to_string()] {
+        let page = fleet.send(None, "skills/list", json!({ "cursor": bad }));
+        assert_eq!(page["error"]["code"], -32602, "{bad}: {page}");
+        assert!(page["error"]["message"].as_str().unwrap().contains("restart the listing"), "{page}");
+    }
+    assert_eq!((fleet.log("alpha").len(), fleet.log("beta").len()), before, "a refused cursor reached a server");
+    // The genuine cursor, sent twice, gives the same page both times.
+    let again = fleet.send(None, "skills/list", json!({ "cursor": cursor }));
+    let retry = fleet.send(None, "skills/list", json!({ "cursor": cursor }));
+    assert!(again.get("error").is_none(), "{again}");
+    assert_eq!(again["result"]["skills"], retry["result"]["skills"]);
+    assert_eq!(again["result"]["nextCursor"], retry["result"]["nextCursor"]);
 }
 
 #[test]

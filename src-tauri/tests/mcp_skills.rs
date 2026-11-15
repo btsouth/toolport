@@ -1151,3 +1151,48 @@ fn a_restored_declaration_stays_while_the_server_cannot_connect() {
     }
     assert!(cached_extensions(&dir, "alpha").get(SKILLS).is_some());
 }
+
+#[test]
+fn a_listing_cursor_from_before_a_restart_asks_to_restart_the_listing() {
+    let dir = scratch_dir();
+    let mut server = skills_server("alpha", "1");
+    server.env.push(("MOCK_MCP_SKILLS_PAGED", "1".to_string()));
+    let paged = |server: &Server| Server {
+        id: server.id,
+        env: server.env.clone(),
+    };
+    let cursor = {
+        let mut first = Gateway::start_with_env(
+            dir.clone(),
+            vec![paged(&server)],
+            |_| {},
+            None,
+            &[("TOOLPORT_DAEMON_IDLE_GRACE_MS", "300")],
+        );
+        first.keep_dir = true;
+        first.handshake();
+        let page = first.request("skills/list", json!({}));
+        page["result"]["nextCursor"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{page}"))
+            .to_string()
+    };
+    wait_for_daemon_exit(&dir);
+    let mut gateway = Gateway::start_in(dir, vec![paged(&server)], |_| {}, None);
+    gateway.handshake();
+    let page = gateway.request("skills/list", json!({ "cursor": cursor }));
+    assert_eq!(page["error"]["code"], -32602, "{page}");
+    let message = page["error"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("restarted") && message.contains("restart the listing"),
+        "{message}"
+    );
+    // Starting over works.
+    let fresh = gateway.request("skills/list", json!({}));
+    assert!(
+        fresh["result"]["skills"]
+            .as_array()
+            .is_some_and(|skills| !skills.is_empty()),
+        "{fresh}"
+    );
+}

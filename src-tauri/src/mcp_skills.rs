@@ -850,38 +850,115 @@ pub struct ListCursor {
     pub position: ListPosition,
 }
 
+/// Why a client's `skills/list` cursor was refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CursorError {
+    /// Not a cursor Toolport issues at all.
+    Malformed,
+    /// Issued by an earlier Toolport process; its walk is gone.
+    EarlierProcess,
+    /// Not issued to this client and scope, or altered since.
+    NotIssuedHere,
+}
+
+/// The cursor format version. Version 1 was unsigned.
+const CURSOR_VERSION: u64 = 2;
+/// Bytes of HMAC-SHA256 a cursor carries.
+const CURSOR_TAG_LEN: usize = 16;
+
+/// This process's cursor key and epoch: random, never stored, so a cursor
+/// only verifies in the process that issued it.
+fn cursor_secret() -> &'static ([u8; 32], u64) {
+    static SECRET: std::sync::OnceLock<([u8; 32], u64)> = std::sync::OnceLock::new();
+    SECRET.get_or_init(|| {
+        let mut key = [0u8; 32];
+        let mut epoch = [0u8; 8];
+        getrandom::getrandom(&mut key).expect("the OS random source is available");
+        getrandom::getrandom(&mut epoch).expect("the OS random source is available");
+        (key, u64::from_le_bytes(epoch))
+    })
+}
+
+fn cursor_mac(payload: &[u8], binding: &str) -> hmac::Hmac<sha2::Sha256> {
+    use hmac::Mac as _;
+    let mut mac = <hmac::Hmac<sha2::Sha256>>::new_from_slice(&cursor_secret().0)
+        .expect("HMAC takes a key of any length");
+    mac.update(payload);
+    mac.update(&[0]);
+    mac.update(binding.as_bytes());
+    mac
+}
+
 impl ListCursor {
-    pub fn encode(&self) -> String {
+    /// The cursor to hand a client, signed with this process's key over the
+    /// position and `binding` (the client's session and scope), so it can
+    /// only be followed by the client and scope it was issued to.
+    pub fn encode(&self, binding: &str) -> String {
         use base64::Engine as _;
+        use hmac::Mac as _;
+        let (epoch, walk) = (cursor_secret().1, self.walk);
         let value = match &self.position {
-            ListPosition::Start => json!({ "v": 1, "w": self.walk }),
+            ListPosition::Start => json!({ "v": CURSOR_VERSION, "e": epoch, "w": walk }),
             ListPosition::At { server, cursor } => {
-                json!({ "v": 1, "w": self.walk, "s": server, "c": cursor })
+                json!({ "v": CURSOR_VERSION, "e": epoch, "w": walk, "s": server, "c": cursor })
             }
-            ListPosition::After(server) => json!({ "v": 1, "w": self.walk, "a": server }),
+            ListPosition::After(server) => {
+                json!({ "v": CURSOR_VERSION, "e": epoch, "w": walk, "a": server })
+            }
         };
-        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(value.to_string())
+        let payload = value.to_string();
+        let tag = cursor_mac(payload.as_bytes(), binding)
+            .finalize()
+            .into_bytes();
+        let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        format!(
+            "{}.{}",
+            b64.encode(payload),
+            b64.encode(&tag[..CURSOR_TAG_LEN])
+        )
     }
 
-    /// `None` for anything Toolport did not issue.
-    pub fn decode(cursor: &str) -> Option<Self> {
+    /// The cursor a client sent back, verified against `binding`.
+    pub fn decode(cursor: &str, binding: &str) -> Result<Self, CursorError> {
         use base64::Engine as _;
-        let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .decode(cursor)
-            .ok()?;
-        let value: Value = serde_json::from_slice(&bytes).ok()?;
-        if value.get("v")?.as_u64()? != 1 {
-            return None;
+        use hmac::Mac as _;
+        let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        let json =
+            |text: &str| -> Option<Value> { serde_json::from_slice(&b64.decode(text).ok()?).ok() };
+        let Some((payload, tag)) = cursor.split_once('.') else {
+            // An unsigned cursor from a build before cursors were signed.
+            return match json(cursor).and_then(|value| value.get("v")?.as_u64()) {
+                Some(1) => Err(CursorError::EarlierProcess),
+                _ => Err(CursorError::Malformed),
+            };
+        };
+        let value = json(payload).ok_or(CursorError::Malformed)?;
+        if value.get("v").and_then(Value::as_u64) != Some(CURSOR_VERSION) {
+            return Err(CursorError::Malformed);
         }
-        let walk = value.get("w")?.as_u64()?;
+        if value.get("e").and_then(Value::as_u64) != Some(cursor_secret().1) {
+            return Err(CursorError::EarlierProcess);
+        }
+        let tag = b64.decode(tag).map_err(|_| CursorError::NotIssuedHere)?;
+        if tag.len() != CURSOR_TAG_LEN {
+            return Err(CursorError::NotIssuedHere);
+        }
+        let payload = b64.decode(payload).map_err(|_| CursorError::Malformed)?;
+        cursor_mac(&payload, binding)
+            .verify_truncated_left(&tag)
+            .map_err(|_| CursorError::NotIssuedHere)?;
+        let walk = value
+            .get("w")
+            .and_then(Value::as_u64)
+            .ok_or(CursorError::Malformed)?;
         let text = |key: &str| value.get(key).and_then(Value::as_str).map(str::to_string);
         let position = match (text("s"), text("c"), text("a")) {
             (Some(server), Some(cursor), None) => ListPosition::At { server, cursor },
             (None, None, Some(server)) => ListPosition::After(server),
             (None, None, None) => ListPosition::Start,
-            _ => return None,
+            _ => return Err(CursorError::Malformed),
         };
-        Some(Self { walk, position })
+        Ok(Self { walk, position })
     }
 }
 
@@ -1134,7 +1211,9 @@ mod tests {
     }
 
     #[test]
-    fn list_cursors_round_trip_and_reject_anything_else() {
+    fn list_cursors_round_trip_only_for_the_client_they_were_issued_to() {
+        use base64::Engine as _;
+        let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
         for position in [
             ListPosition::Start,
             ListPosition::At {
@@ -1144,11 +1223,57 @@ mod tests {
             ListPosition::After("zeta".to_string()),
         ] {
             let cursor = ListCursor { walk: 42, position };
-            assert_eq!(ListCursor::decode(&cursor.encode()), Some(cursor));
+            let issued = cursor.encode("session=s1\nscope=alpha");
+            assert_eq!(
+                ListCursor::decode(&issued, "session=s1\nscope=alpha"),
+                Ok(cursor)
+            );
+            // Another session or scope cannot follow it.
+            for other in ["session=s2\nscope=alpha", "session=s1\nscope=alpha,beta"] {
+                assert_eq!(
+                    ListCursor::decode(&issued, other),
+                    Err(CursorError::NotIssuedHere)
+                );
+            }
+            // Nor can anyone who rewrites it.
+            let (payload, tag) = issued.split_once('.').unwrap();
+            let mut value: Value = serde_json::from_slice(&b64.decode(payload).unwrap()).unwrap();
+            value["w"] = json!(43);
+            let altered = format!("{}.{tag}", b64.encode(value.to_string()));
+            assert_eq!(
+                ListCursor::decode(&altered, "session=s1\nscope=alpha"),
+                Err(CursorError::NotIssuedHere)
+            );
+            // A cursor from another process names a different epoch.
+            value["w"] = json!(42);
+            value["e"] = json!(cursor_secret().1.wrapping_add(1));
+            let earlier = format!("{}.{tag}", b64.encode(value.to_string()));
+            assert_eq!(
+                ListCursor::decode(&earlier, "session=s1\nscope=alpha"),
+                Err(CursorError::EarlierProcess)
+            );
         }
-        for bad in ["", "not-a-cursor", "eyJ2IjoyLCJ3IjoxfQ", "eyJ2IjoxfQ"] {
-            assert_eq!(ListCursor::decode(bad), None, "{bad}");
+        // An unsigned cursor from an older build.
+        let unsigned = b64.encode(json!({ "v": 1, "w": 1 }).to_string());
+        assert_eq!(
+            ListCursor::decode(&unsigned, ""),
+            Err(CursorError::EarlierProcess)
+        );
+        for bad in ["", "not-a-cursor", "eyJ2IjoyLCJ3IjoxfQ", "a.b", "e30.e30"] {
+            assert!(ListCursor::decode(bad, "").is_err(), "{bad}");
         }
+        // A tag cut short never verifies.
+        let issued = ListCursor {
+            walk: 1,
+            position: ListPosition::Start,
+        }
+        .encode("");
+        let (payload, tag) = issued.split_once('.').unwrap();
+        let short = format!("{payload}.{}", &tag[..4]);
+        assert_eq!(
+            ListCursor::decode(&short, ""),
+            Err(CursorError::NotIssuedHere)
+        );
     }
 
     #[test]
