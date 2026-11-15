@@ -7935,11 +7935,13 @@ fn handle_request_with_cancel(
         // it, and it is also the stdio backward-compatibility probe a dual-era
         // client uses to decide which era Toolport speaks.
         "server/discover" => {
-            // While a server in scope has not reported its extension
-            // declarations, the advertised set may still grow, so ask the
-            // client to discover again soon rather than in five minutes.
+            // While a server in scope has not confirmed its extension
+            // declarations in this process (unknown, or restored from the
+            // last run's record and possibly stale), the advertised set may
+            // still change, so ask the client to discover again soon rather
+            // than in five minutes.
             let settled = router
-                .servers_with_unknown_extensions(|server| {
+                .servers_with_unconfirmed_extensions(|server| {
                     allowed.is_none_or(|scope| server_in_allowed_scope(server, scope))
                 })
                 .is_empty();
@@ -16935,6 +16937,14 @@ const EXTENSION_DISCOVERY_WAIT: Duration = FIRST_CATALOG_WAIT;
 /// Wait (bounded by [`EXTENSION_DISCOVERY_WAIT`]) until every visible server's
 /// extension declarations are known, starting the ones that have not
 /// connected.
+///
+/// A declaration restored from the last run is answered from at once, never
+/// waited on, but advertising it starts that server in the background: its
+/// live declaration replaces the record (and the record on disk) as soon as
+/// it connects. Until then discovery carries a short `ttlMs`. A handshake
+/// session keeps the capabilities it was given at `initialize`: a skill set
+/// that disappeared answers as an empty catalog, and one that appeared is
+/// advertised from the next `initialize`.
 fn wait_for_extension_declarations(
     state: &GatewayState,
     allowed: Option<&std::collections::HashSet<String>>,
@@ -16945,6 +16955,12 @@ fn wait_for_extension_declarations(
     while !state.ready.load(Ordering::SeqCst) && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(25));
     }
+    state
+        .router
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+        .revalidate_restored_extensions(visible);
     let mut started = false;
     loop {
         let live = state

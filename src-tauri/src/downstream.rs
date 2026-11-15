@@ -8266,6 +8266,18 @@ impl Transport for StoppedTransport {
     }
 }
 
+/// Where a server's extension declarations came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExtensionsSource {
+    /// Never connected in this process and nothing recorded.
+    Unknown,
+    /// The last connection's on-disk record, not yet confirmed by this
+    /// process. It may be stale.
+    Restored,
+    /// Reported by a connection in this process.
+    Live,
+}
+
 /// One connected downstream server: its id, its transport, and its cached
 /// tools, resources, resource templates, and prompts.
 pub struct DownstreamServer {
@@ -8299,10 +8311,9 @@ pub struct DownstreamServer {
     /// aggregated verbatim for modern upstream discovery; legacy extension
     /// negotiation is initialize-scoped and cannot safely be bridged here.
     caps_extensions: serde_json::Map<String, Value>,
-    /// Whether `caps_extensions` is the server's real declaration: set by a
-    /// connection, or restored from the last connection's on-disk record. A
-    /// never-connected placeholder without that record does not know yet.
-    extensions_known: bool,
+    /// Where `caps_extensions` came from: this connection, the last
+    /// connection's on-disk record, or nowhere yet.
+    extensions_source: ExtensionsSource,
     /// The protocol era this connection settled on at handshake (SOU-445).
     era: Era,
     /// Modern Streamable HTTP can mirror schema-annotated tool arguments into
@@ -8583,7 +8594,7 @@ impl DownstreamServer {
             caps_prompts,
             caps_completions,
             caps_extensions,
-            extensions_known: true,
+            extensions_source: ExtensionsSource::Live,
             era,
             modern_http,
             modern_resource_subscriptions: std::collections::HashSet::new(),
@@ -8614,7 +8625,7 @@ impl DownstreamServer {
             caps_prompts: false,
             caps_completions: false,
             caps_extensions: serde_json::Map::new(),
-            extensions_known: false,
+            extensions_source: ExtensionsSource::Unknown,
             era: Era::Legacy {
                 version: PROTOCOL_VERSION.to_string(),
             },
@@ -8625,19 +8636,25 @@ impl DownstreamServer {
         }
     }
 
-    /// Whether this server's extension declarations are known (see
-    /// `extensions_known`).
+    /// Whether this server's extension declarations are known: reported by
+    /// a connection, or restored from the last one's record.
     pub fn extensions_known(&self) -> bool {
-        self.extensions_known
+        self.extensions_source != ExtensionsSource::Unknown
+    }
+
+    /// Whether this server's extension declarations were reported by a live
+    /// connection in this process, rather than restored or unknown.
+    pub fn extensions_confirmed(&self) -> bool {
+        self.extensions_source == ExtensionsSource::Live
     }
 
     /// Restore the extension declarations the last connection recorded, for a
     /// placeholder that has not connected yet. A real connection's
     /// declarations always win, so this never overwrites one.
     pub fn restore_extensions(&mut self, extensions: serde_json::Map<String, Value>) {
-        if !self.extensions_known {
+        if self.extensions_source == ExtensionsSource::Unknown {
             self.caps_extensions = extensions;
-            self.extensions_known = true;
+            self.extensions_source = ExtensionsSource::Restored;
         }
     }
 
@@ -9806,9 +9823,9 @@ mod tests {
         fetch_paginated_list, file_uri_to_path, is_implausible_shrink, protocol_meta_for,
         resolve_command, resolve_project_root, resolve_root_token, screen_resolved_addrs,
         screen_spawn_command, screen_spawn_env, validate_cwd, CacheHint, CancelRegistry,
-        DownstreamServer, HttpTransport, MrtrRequest, RootSource, ServerRequestAction,
-        ServerRequestHandler, Transport, TransportError, Truncation, MODERN_PROTOCOL_VERSION,
-        OAUTH_CLIENT_CREDENTIALS_EXTENSION,
+        DownstreamServer, ExtensionsSource, HttpTransport, MrtrRequest, RootSource,
+        ServerRequestAction, ServerRequestHandler, Transport, TransportError, Truncation,
+        MODERN_PROTOCOL_VERSION, OAUTH_CLIENT_CREDENTIALS_EXTENSION,
     };
     use serde_json::{json, Value};
     use std::collections::{HashMap, VecDeque};
@@ -10354,7 +10371,7 @@ mod tests {
             caps_prompts: false,
             caps_completions: false,
             caps_extensions: serde_json::Map::new(),
-            extensions_known: true,
+            extensions_source: ExtensionsSource::Live,
             era: super::Era::Legacy {
                 version: super::PROTOCOL_VERSION.to_string(),
             },
@@ -10394,7 +10411,7 @@ mod tests {
             caps_prompts: false,
             caps_completions: false,
             caps_extensions: serde_json::Map::new(),
-            extensions_known: true,
+            extensions_source: ExtensionsSource::Live,
             era: super::Era::Legacy {
                 version: super::PROTOCOL_VERSION.to_string(),
             },
@@ -10440,7 +10457,7 @@ mod tests {
             caps_prompts: false,
             caps_completions: false,
             caps_extensions: serde_json::Map::new(),
-            extensions_known: true,
+            extensions_source: ExtensionsSource::Live,
             era: super::Era::Legacy {
                 version: super::PROTOCOL_VERSION.to_string(),
             },
@@ -10483,7 +10500,7 @@ mod tests {
             caps_prompts: false,
             caps_completions: false,
             caps_extensions: serde_json::Map::new(),
-            extensions_known: true,
+            extensions_source: ExtensionsSource::Live,
             era: super::Era::Legacy {
                 version: super::PROTOCOL_VERSION.to_string(),
             },
@@ -10526,7 +10543,7 @@ mod tests {
             caps_prompts: true,
             caps_completions: false,
             caps_extensions: serde_json::Map::new(),
-            extensions_known: true,
+            extensions_source: ExtensionsSource::Live,
             era: super::Era::Legacy {
                 version: super::PROTOCOL_VERSION.to_string(),
             },
@@ -10575,7 +10592,7 @@ mod tests {
             caps_prompts: false,
             caps_completions: false,
             caps_extensions: serde_json::Map::new(),
-            extensions_known: true,
+            extensions_source: ExtensionsSource::Live,
             era: super::Era::Legacy {
                 version: super::PROTOCOL_VERSION.to_string(),
             },

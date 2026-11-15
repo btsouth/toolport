@@ -64,6 +64,9 @@
 //!   `MOCK_MCP_SKILLS_PAGED=1` returns one skill per `skills/list` page. It also
 //!   answers `completion/complete` and, on a `grow` call, announces
 //!   `notifications/resources/updated` for every subscribed `skill://` URI.
+//!   `MOCK_MCP_SKILLS_FILE=<path>` reads the mode from that file at start
+//!   instead (no file: off), so a test can switch skills on or off between
+//!   starts without changing the server's launch spec.
 //!
 //! The default configuration (no env set) is byte-identical to the pre-SOU-443
 //! fixture apart from the added `echo_meta` tool, so `list_changed`,
@@ -416,13 +419,20 @@ mod skills {
     pub const EXTENSION: &str = "io.modelcontextprotocol/skills";
     const INVALID_PARAMS: i64 = -32602;
 
-    /// `Some(directoryRead)` when the extension is on.
+    /// `Some(directoryRead)` when the extension is on. Read once, at start.
     pub fn mode() -> Option<bool> {
-        match std::env::var("MOCK_MCP_SKILLS").as_deref() {
-            Ok("1") => Some(false),
-            Ok("dir") => Some(true),
-            _ => None,
-        }
+        static MODE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+        *MODE.get_or_init(|| {
+            let mode = match std::env::var_os("MOCK_MCP_SKILLS_FILE") {
+                Some(path) => std::fs::read_to_string(path).unwrap_or_default(),
+                None => std::env::var("MOCK_MCP_SKILLS").unwrap_or_default(),
+            };
+            match mode.trim() {
+                "1" => Some(false),
+                "dir" => Some(true),
+                _ => None,
+            }
+        })
     }
 
     fn tag() -> String {

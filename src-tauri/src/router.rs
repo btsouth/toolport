@@ -2779,6 +2779,43 @@ impl Router {
             .collect()
     }
 
+    /// Visible servers whose extension declarations no connection in this
+    /// process has confirmed: unknown, or restored from an earlier process's
+    /// record and possibly stale.
+    pub fn servers_with_unconfirmed_extensions(&self, visible: impl Fn(&str) -> bool) -> Vec<String> {
+        self.servers
+            .iter()
+            .filter(|slot| visible(&slot.id))
+            // A server busy with a call is connected, so its declaration is
+            // live; only an idle placeholder can hold a restored one.
+            .filter(|slot| {
+                slot.inner
+                    .try_lock()
+                    .is_ok_and(|server| !server.extensions_confirmed())
+            })
+            .map(|slot| slot.id.clone())
+            .collect()
+    }
+
+    /// Start every visible server advertised from a restored declaration, in
+    /// the background, so its live declaration replaces the record as soon
+    /// as it connects. A server that cannot connect keeps the record and is
+    /// retried on the supervisor's usual backoff.
+    pub fn revalidate_restored_extensions(&self, visible: impl Fn(&str) -> bool) {
+        for slot in &self.servers {
+            if !visible(&slot.id) {
+                continue;
+            }
+            let restored = slot
+                .inner
+                .try_lock()
+                .is_ok_and(|server| server.extensions_known() && !server.extensions_confirmed());
+            if restored {
+                slot.start(true);
+            }
+        }
+    }
+
     /// Subscription ownership stays with the gateway table across replacements.
     pub fn set_subscription_use(&self, id: &str, used: Arc<dyn Fn() -> bool + Send + Sync>) {
         if let Some(slot) = self.by_id.get(id).map(|&index| &self.servers[index]) {

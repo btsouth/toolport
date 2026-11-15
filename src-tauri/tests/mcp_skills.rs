@@ -85,6 +85,16 @@ impl Gateway {
         configure: impl FnOnce(&mut Registry),
         profile: Option<&str>,
     ) -> Self {
+        Self::start_with_env(dir, servers, configure, profile, &[])
+    }
+
+    fn start_with_env(
+        dir: PathBuf,
+        servers: Vec<Server>,
+        configure: impl FnOnce(&mut Registry),
+        profile: Option<&str>,
+        env: &[(&str, &str)],
+    ) -> Self {
         let mock = env!("CARGO_BIN_EXE_mock-mcp-server");
         let mut reg = Registry::default();
         for server in &servers {
@@ -121,6 +131,7 @@ impl Gateway {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
+        command.envs(env.iter().copied());
         if let Some(profile) = profile {
             command.env("TOOLPORT_PROFILE", profile);
         }
@@ -818,9 +829,16 @@ fn slow_plain_server(id: &'static str, delay_file: &std::path::Path) -> Server {
 }
 
 /// Run a gateway until its server catalog cache records `server`'s extension
-/// declarations, then stop it and keep the data directory.
+/// declarations, then stop it, and the shared daemon behind it, keeping the
+/// data directory. The next start is then a real cold start.
 fn seed_extension_cache(dir: &std::path::Path, servers: Vec<Server>, server: &str) {
-    let mut first = Gateway::start_in(dir.to_path_buf(), servers, |_| {}, None);
+    let mut first = Gateway::start_with_env(
+        dir.to_path_buf(),
+        servers,
+        |_| {},
+        None,
+        &[("TOOLPORT_DAEMON_IDLE_GRACE_MS", "300")],
+    );
     first.keep_dir = true;
     first.warm();
     let cache = dir.join("tool-cache.servers.json");
@@ -834,6 +852,26 @@ fn seed_extension_cache(dir: &std::path::Path, servers: Vec<Server>, server: &st
             break;
         }
         assert!(Instant::now() < deadline, "no extension cache for {server}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    drop(first);
+    wait_for_daemon_exit(dir);
+}
+
+/// Wait until no daemon descriptor is left in `dir`: an idle daemon removes
+/// its own when it exits.
+fn wait_for_daemon_exit(dir: &std::path::Path) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let running = || {
+        std::fs::read_dir(dir).is_ok_and(|entries| {
+            entries.flatten().any(|entry| {
+                let name = entry.file_name().to_string_lossy().to_string();
+                name.starts_with("daemon-") && name.ends_with(".json")
+            })
+        })
+    };
+    while running() {
+        assert!(Instant::now() < deadline, "the seeding daemon never exited");
         std::thread::sleep(Duration::from_millis(50));
     }
 }
@@ -905,32 +943,211 @@ fn a_server_that_never_connects_does_not_hold_the_handshake() {
 fn a_fleet_without_extensions_answers_the_handshake_as_before() {
     let dir = scratch_dir();
     let delay = dir.join("delay");
-    {
-        let mut first = Gateway::start_in(
-            dir.clone(),
-            vec![slow_plain_server("gamma", &delay)],
-            |_| {},
-            None,
-        );
-        first.keep_dir = true;
-        first.warm();
-        let cache = dir.join("tool-cache.servers.json");
-        let deadline = Instant::now() + Duration::from_secs(20);
-        while !std::fs::read(&cache)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-            .is_some_and(|cache| cache["servers"]["gamma"]["extensions"].is_object())
-        {
-            assert!(Instant::now() < deadline, "no extension cache for gamma");
-            std::thread::sleep(Duration::from_millis(50));
-        }
-    }
-    std::fs::write(&delay, "6000").unwrap();
+    seed_extension_cache(&dir, vec![slow_plain_server("gamma", &delay)], "gamma");
+    std::fs::write(&delay, "3000").unwrap();
     let mut gateway =
         Gateway::start_in(dir, vec![slow_plain_server("gamma", &delay)], |_| {}, None);
     let (extensions, took) = handshake_extensions(&mut gateway);
     assert!(took < Duration::from_millis(1_500), "{took:?}");
     assert!(extensions.is_null(), "{extensions}");
+    // The recorded declaration is provisional until gamma reconnects, then
+    // discovery settles.
     let discovered = gateway.modern("server/discover", json!({}));
-    assert_eq!(discovered["result"]["ttlMs"], 300_000, "{discovered}");
+    assert!(
+        ttl(&discovered) <= conduit_lib::mcp_skills::PARTIAL_LISTING_TTL_MS,
+        "{discovered}"
+    );
+    let (settled, _) = discover_until(&mut gateway, |d| ttl(d) == 300_000);
+    assert!(!advertises_skills(&settled), "{settled}");
+}
+
+/// A modern server that declares MCP Skills when `mode_file` says `1`, and
+/// is slowed at start by `delay_file`. Neither file is part of its launch
+/// spec, so changing them keeps the server's catalog cache valid.
+fn switchable_skills_server(
+    id: &'static str,
+    mode_file: &std::path::Path,
+    delay_file: &std::path::Path,
+) -> Server {
+    let mut server = plain_server(id);
+    server.env.extend([
+        ("MOCK_MCP_SKILLS_FILE", mode_file.display().to_string()),
+        ("MOCK_MCP_SKILLS_TAG", id.to_string()),
+        (
+            "MOCK_MCP_START_DELAY_FILE",
+            delay_file.display().to_string(),
+        ),
+    ]);
+    server
+}
+
+fn cached_extensions(dir: &std::path::Path, server: &str) -> Value {
+    std::fs::read(dir.join("tool-cache.servers.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .map(|cache| cache["servers"][server]["extensions"].clone())
+        .unwrap_or(Value::Null)
+}
+
+/// Discover until `done` holds, returning the answer and how long it took.
+fn discover_until(gateway: &mut Gateway, done: impl Fn(&Value) -> bool) -> (Value, Duration) {
+    let started = Instant::now();
+    loop {
+        let discovered = gateway.modern("server/discover", json!({}));
+        if done(&discovered) {
+            return (discovered, started.elapsed());
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "never settled: {discovered}"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+fn advertises_skills(discovered: &Value) -> bool {
+    discovered["result"]["capabilities"]["extensions"]
+        .get(SKILLS)
+        .is_some()
+}
+
+fn ttl(discovered: &Value) -> u64 {
+    discovered["result"]["ttlMs"].as_u64().unwrap()
+}
+
+#[test]
+fn a_restored_declaration_is_revalidated_when_the_server_gained_skills() {
+    let dir = scratch_dir();
+    let (mode, delay) = (dir.join("mode"), dir.join("delay"));
+    seed_extension_cache(
+        &dir,
+        vec![switchable_skills_server("alpha", &mode, &delay)],
+        "alpha",
+    );
+    assert_eq!(cached_extensions(&dir, "alpha"), json!({}));
+    // Skills are switched on without touching the launch spec, and the next
+    // start takes a while.
+    std::fs::write(&mode, "1").unwrap();
+    std::fs::write(&delay, "1500").unwrap();
+    let mut gateway = Gateway::start_in(
+        dir.clone(),
+        vec![switchable_skills_server("alpha", &mode, &delay)],
+        |_| {},
+        None,
+    );
+    // Answered from the restored declaration at once, and marked provisional.
+    let started = Instant::now();
+    let first = gateway.modern("server/discover", json!({}));
+    assert!(
+        started.elapsed() < Duration::from_millis(1_500),
+        "{:?}",
+        started.elapsed()
+    );
+    assert!(!advertises_skills(&first), "{first}");
+    assert!(
+        ttl(&first) <= conduit_lib::mcp_skills::PARTIAL_LISTING_TTL_MS,
+        "{first}"
+    );
+    // Once alpha connects, discovery shows what it declares and settles.
+    let (settled, took) =
+        discover_until(&mut gateway, |d| advertises_skills(d) && ttl(d) == 300_000);
+    assert!(
+        took < Duration::from_secs(8),
+        "unconfirmed for {took:?}: {settled}"
+    );
+    let listed = gateway.modern("skills/list", json!({}));
+    assert!(
+        !listed["result"]["skills"].as_array().unwrap().is_empty(),
+        "{listed}"
+    );
+    // The cache now holds the live declaration for the next process.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while cached_extensions(&dir, "alpha").get(SKILLS).is_none() {
+        assert!(
+            Instant::now() < deadline,
+            "{}",
+            cached_extensions(&dir, "alpha")
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn a_restored_declaration_is_revalidated_when_the_server_lost_skills() {
+    let dir = scratch_dir();
+    let (mode, delay) = (dir.join("mode"), dir.join("delay"));
+    std::fs::write(&mode, "1").unwrap();
+    seed_extension_cache(
+        &dir,
+        vec![switchable_skills_server("alpha", &mode, &delay)],
+        "alpha",
+    );
+    assert!(cached_extensions(&dir, "alpha").get(SKILLS).is_some());
+    std::fs::write(&mode, "0").unwrap();
+    std::fs::write(&delay, "1500").unwrap();
+    let mut gateway = Gateway::start_in(
+        dir.clone(),
+        vec![switchable_skills_server("alpha", &mode, &delay)],
+        |_| {},
+        None,
+    );
+    // A handshake session is answered at once from the restored declaration
+    // and keeps it: capabilities are fixed for a handshake session.
+    let (extensions, took) = handshake_extensions(&mut gateway);
+    assert!(took < Duration::from_millis(1_500), "{took:?}");
+    assert_eq!(extensions[SKILLS], json!({}), "{extensions}");
+    let first = gateway.modern("server/discover", json!({}));
+    assert!(advertises_skills(&first), "{first}");
+    assert!(
+        ttl(&first) <= conduit_lib::mcp_skills::PARTIAL_LISTING_TTL_MS,
+        "{first}"
+    );
+    let (settled, took) =
+        discover_until(&mut gateway, |d| !advertises_skills(d) && ttl(d) == 300_000);
+    assert!(
+        took < Duration::from_secs(8),
+        "unconfirmed for {took:?}: {settled}"
+    );
+    // What the handshake session was promised now answers as an empty
+    // catalog rather than an unknown method.
+    let listed = gateway.request("skills/list", json!({}));
+    assert_eq!(listed["result"]["skills"], json!([]), "{listed}");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while cached_extensions(&dir, "alpha") != json!({}) {
+        assert!(
+            Instant::now() < deadline,
+            "{}",
+            cached_extensions(&dir, "alpha")
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn a_restored_declaration_stays_while_the_server_cannot_connect() {
+    let dir = scratch_dir();
+    let (mode, delay) = (dir.join("mode"), dir.join("delay"));
+    std::fs::write(&mode, "1").unwrap();
+    seed_extension_cache(
+        &dir,
+        vec![switchable_skills_server("alpha", &mode, &delay)],
+        "alpha",
+    );
+    std::fs::write(&delay, "60000").unwrap();
+    let mut gateway = Gateway::start_in(
+        dir.clone(),
+        vec![switchable_skills_server("alpha", &mode, &delay)],
+        |_| {},
+        None,
+    );
+    for _ in 0..3 {
+        let discovered = gateway.modern("server/discover", json!({}));
+        assert!(advertises_skills(&discovered), "{discovered}");
+        assert!(
+            ttl(&discovered) <= conduit_lib::mcp_skills::PARTIAL_LISTING_TTL_MS,
+            "{discovered}"
+        );
+        std::thread::sleep(Duration::from_millis(1_000));
+    }
+    assert!(cached_extensions(&dir, "alpha").get(SKILLS).is_some());
 }
