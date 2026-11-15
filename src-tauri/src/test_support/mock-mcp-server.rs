@@ -64,6 +64,8 @@
 //!   `MOCK_MCP_SKILLS_PAGED=1` returns one skill per `skills/list` page. It also
 //!   answers `completion/complete` and, on a `grow` call, announces
 //!   `notifications/resources/updated` for every subscribed `skill://` URI.
+//!   `MOCK_MCP_SKILLS_LIST_DELAY_MS=<ms>` holds every `skills/list` answer that
+//!   long, so a test can cancel one in flight.
 //!   `MOCK_MCP_SKILLS_FILE=<path>` reads the mode from that file at start
 //!   instead (no file: off), so a test can switch skills on or off between
 //!   starts without changing the server's launch spec.
@@ -514,6 +516,12 @@ mod skills {
         let catalog = catalog();
         Some(match method {
             "skills/list" => {
+                if let Some(ms) = std::env::var("MOCK_MCP_SKILLS_LIST_DELAY_MS")
+                    .ok()
+                    .and_then(|ms| ms.parse().ok())
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(ms));
+                }
                 let entries: Vec<Value> = catalog.iter().map(entry).collect();
                 if std::env::var("MOCK_MCP_SKILLS_PAGED").as_deref() == Ok("1") {
                     let page: usize = params

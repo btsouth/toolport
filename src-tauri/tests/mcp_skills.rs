@@ -1153,6 +1153,56 @@ fn a_restored_declaration_stays_while_the_server_cannot_connect() {
 }
 
 #[test]
+fn cancelling_a_skills_list_page_cancels_the_downstream_request() {
+    let mut server = skills_server("alpha", "1");
+    server.env.extend([
+        ("MOCK_MCP_CONCURRENT", "1".to_string()),
+        ("MOCK_MCP_SKILLS_LIST_DELAY_MS", "8000".to_string()),
+    ]);
+    let mut gateway = Gateway::start(vec![server], |_| {}, None);
+    gateway.handshake();
+    gateway
+        .send(&json!({ "jsonrpc": "2.0", "id": "list-1", "method": "skills/list", "params": {} }));
+    let downstream = |gateway: &Gateway, method: &str| {
+        gateway
+            .transcript("alpha")
+            .into_iter()
+            .filter(|message| message["method"] == method)
+            .collect::<Vec<_>>()
+    };
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let asked = loop {
+        if let Some(asked) = downstream(&gateway, "skills/list").pop() {
+            break asked;
+        }
+        assert!(Instant::now() < deadline, "skills/list never reached alpha");
+        std::thread::sleep(Duration::from_millis(25));
+    };
+    let started = Instant::now();
+    gateway.send(&json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/cancelled",
+        "params": { "requestId": "list-1", "reason": "user cancelled" }
+    }));
+    // alpha is told to stop its request while it is still working on it.
+    loop {
+        let cancelled = downstream(&gateway, "notifications/cancelled");
+        if cancelled
+            .iter()
+            .any(|note| note["params"]["requestId"] == asked["id"])
+        {
+            break;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "alpha was not told: {:?}",
+            gateway.transcript_methods("alpha")
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+#[test]
 fn a_listing_cursor_from_before_a_restart_asks_to_restart_the_listing() {
     let dir = scratch_dir();
     let mut server = skills_server("alpha", "1");
