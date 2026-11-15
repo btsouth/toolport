@@ -1929,9 +1929,12 @@ fn skill_less_server() -> Script {
     })
 }
 
+/// A named server and the script that builds it.
+type NamedScript = (&'static str, fn() -> Script);
+
 /// gamma (ordinary, may declare), alpha (ordinary owner of its own notes,
 /// may declare), plus the `others`.
-fn ordinary_fleet(others: &[(&'static str, fn() -> Script)], declaring: &[&str]) -> Fleet {
+fn ordinary_fleet(others: &[NamedScript], declaring: &[&str]) -> Fleet {
     let mut servers: Vec<(&'static str, bool, Script)> = vec![
         ("gamma", false, ordinary_owner("gamma", &[ORDINARY_DOC, ORDINARY_BROKEN])),
         ("alpha", false, ordinary_owner("alpha", &[ORDINARY_OWN])),
@@ -1956,7 +1959,7 @@ fn an_offline_skills_server_never_blocks_a_listed_resource() {
 
 #[test]
 fn listed_resources_read_and_subscribe_exactly_as_without_the_extension() {
-    let others: [(&'static str, fn() -> Script); 2] =
+    let others: [NamedScript; 2] =
         [("offline", offline_server), ("plain", skill_less_server)];
     let addresses = [ORDINARY_DOC, ORDINARY_TEMPLATED, ORDINARY_BROKEN, ORDINARY_OWN];
     // What each address does with nobody declaring the extension: the
