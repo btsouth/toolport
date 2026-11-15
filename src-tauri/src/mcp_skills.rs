@@ -501,29 +501,6 @@ impl SkillsKnowledge {
             }
         })
     }
-
-    /// The servers whose known skills list `uri` (as a skill or a manifest
-    /// file), from listings and earlier answers.
-    pub fn servers_listing(&self, uri: &str) -> Vec<String> {
-        let mut servers = self
-            .servers
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let now = Instant::now();
-        let mut out: Vec<String> = servers
-            .iter_mut()
-            .filter(|(_, knowledge)| {
-                knowledge.skills.values().any(|(entry, expiry)| {
-                    *expiry > now
-                        && (entry.get("uri").and_then(Value::as_str) == Some(uri)
-                            || manifest(entry).is_some_and(|files| files.contains(&uri)))
-                })
-            })
-            .map(|(server, _)| server.clone())
-            .collect();
-        out.sort();
-        out
-    }
 }
 
 /// The file addresses of an entry's array manifest. `None` for `"dynamic"`.

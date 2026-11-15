@@ -523,29 +523,14 @@ impl SkillsRequest<'_> {
                     prefixed: true,
                 })
             });
-        // Ordinary reads of other schemes must not pay for probes, or wait on
-        // every server: only a declaring server that already claims the
-        // address (its listed row or template, or a known skill) is asked.
-        let ask_all = prefixed.is_some() || is_skill_scheme(uri) || kind != Kind::File;
-        let ask: Vec<(String, Value)> = if ask_all {
-            router.mcp_skills_servers(|server| in_scope(server, self.allowed))
-        } else {
-            let mut claimants = router.mcp_skills_knowledge().servers_listing(uri);
-            if let Some(owner) = router.resource_server(uri) {
-                if !claimants.iter().any(|server| server == owner) {
-                    claimants.push(owner.to_string());
-                }
-            }
-            claimants
-                .into_iter()
-                .filter(|server| in_scope(server, self.allowed))
-                .filter_map(|server| {
-                    router
-                        .server_extension_settings(&server, mcp_skills::EXTENSION)
-                        .map(|settings| (server, settings))
-                })
-                .collect()
-        };
+        // Every scheme resolves the same way: each in-scope server that
+        // declares the extension is asked, from what is known where that is
+        // enough and its own answers where it is not. Knowing one server
+        // serves an address is evidence it is there, never that it is alone.
+        let ask = router.mcp_skills_servers(|server| in_scope(server, self.allowed));
+        if prefixed.is_none() && ask.is_empty() {
+            return Resolution::Nothing;
+        }
         let answers = self.answers(&ask, uri, kind);
         let mut owners: Vec<Origin> = Vec::new();
         let mut silent: Vec<String> = Vec::new();
@@ -562,8 +547,13 @@ impl SkillsRequest<'_> {
                 Answer::Absent => {}
             }
         }
+        // No skills origin serves or might serve the original address: it is
+        // an ordinary resource, and the ordinary rules decide who owns it.
+        if prefixed.is_none() && owners.is_empty() && silent.is_empty() {
+            return Resolution::Nothing;
+        }
         // A listed resource row shows a server serves the address too.
-        if kind != Kind::Skill && (ask_all || !owners.is_empty()) {
+        if kind != Kind::Skill {
             for server in router.server_ids() {
                 if in_scope(&server, self.allowed)
                     && !owners.iter().any(|owner| owner.server == server)
