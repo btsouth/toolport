@@ -1780,3 +1780,78 @@ fn a_busy_registry_delays_updates_but_never_lets_a_revoked_client_have_one() {
     assert!(gateway.updates_within(&a, Duration::from_millis(300)).is_empty());
 }
 
+impl ScopedGateway {
+    /// Mint a session for daemon adapter `client_id`, launched in `root`, as
+    /// an adapter's initialize would.
+    fn adapter_session(&self, client_id: &str, root: Option<&str>) -> (String, Option<HashSet<String>>) {
+        let reg = self.state.registry.lock().unwrap().clone();
+        let (allowed, caller) = resolve_adapter_caller(&reg, client_id, None, root);
+        let Ok(sid) = mint_mcp_session(&self.state, Some(&caller.session_owner)) else {
+            panic!("mint a session for adapter {client_id}");
+        };
+        let session = self.state.mcp_sessions.lock().unwrap().get(&sid).cloned().unwrap();
+        *session.client_root.lock().unwrap() = root.map(str::to_string);
+        *session.adapter_launch.lock().unwrap() = AdapterLaunch {
+            profile: None,
+            root: root.map(str::to_string),
+        };
+        (sid, allowed)
+    }
+
+    fn profile_id(&self, client: &str) -> String {
+        let reg = self.state.registry.lock().unwrap();
+        reg.http_clients.iter().find(|entry| entry.id == client).unwrap().profile.clone()
+    }
+
+    fn holds(&self, (sid, _): &(String, Option<HashSet<String>>), uri: &str) -> bool {
+        self.state.resource_subs.lock().unwrap().holds(sid, uri)
+    }
+}
+
+#[test]
+fn moving_an_adapter_to_another_profile_revokes_its_subscriptions() {
+    let fleet = shared_skill_fleet();
+    // Profiles "a" (alpha only) and "b" (beta only).
+    let gateway = ScopedGateway::new(&fleet, &[("a", &["alpha"]), ("b", &["beta"])]);
+    let (a, b) = (gateway.profile_id("a"), gateway.profile_id("b"));
+    {
+        let mut reg = gateway.state.registry.lock().unwrap();
+        reg.set_client_scope("cursor", Some(&a));
+        reg.set_folder_profiles(vec![registry::FolderProfile {
+            path: "/work/alpha".into(),
+            profile: a.clone(),
+            unknown_fields: Default::default(),
+        }]);
+    }
+    // cursor is scoped to alpha by its client scope, windsurf by its folder.
+    let cursor = gateway.adapter_session("cursor", None);
+    let windsurf = gateway.adapter_session("windsurf", Some("/work/alpha"));
+    for session in [&cursor, &windsurf] {
+        let reply = gateway.subscription("resources/subscribe", session, SHARED_SKILL);
+        assert!(reply.get("error").is_none(), "{reply}");
+    }
+    gateway.update("alpha", SHARED_SKILL);
+    assert_eq!(gateway.updates(&cursor), vec![SHARED_SKILL]);
+    assert_eq!(gateway.updates(&windsurf), vec![SHARED_SKILL]);
+
+    // Both lose alpha: cursor's scope moves to b, and /work/alpha now maps to b.
+    {
+        let mut reg = gateway.state.registry.lock().unwrap();
+        reg.set_client_scope("cursor", Some(&b));
+        reg.set_folder_profiles(vec![registry::FolderProfile {
+            path: "/work/alpha".into(),
+            profile: b.clone(),
+            unknown_fields: Default::default(),
+        }]);
+    }
+    gateway.update("alpha", SHARED_SKILL);
+    assert!(gateway.updates(&cursor).is_empty(), "a reassigned adapter kept alpha's updates");
+    assert!(gateway.updates(&windsurf).is_empty(), "a remapped folder kept alpha's updates");
+
+    gateway.watcher_reloads();
+    assert!(!gateway.holds(&cursor, SHARED_SKILL), "the reassigned adapter still holds alpha");
+    assert!(!gateway.holds(&windsurf, SHARED_SKILL), "the remapped folder still holds alpha");
+    let unsubscribe = format!("resources/unsubscribe {SHARED_SKILL}");
+    assert_eq!(count(&fleet.log("alpha"), &unsubscribe), 1, "nobody left holds alpha's origin");
+}
+

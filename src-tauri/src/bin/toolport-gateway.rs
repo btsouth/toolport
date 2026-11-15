@@ -154,6 +154,8 @@ struct ActiveRequestContext {
     mcp_session: Option<String>,
     /// Authenticated root on a sessionless modern daemon adapter request.
     adapter_root: Option<String>,
+    /// Launch profile a daemon adapter asserted on this request.
+    adapter_launch_profile: Option<String>,
     /// Transport carrying the originating request. Progress and notifications
     /// must never infer this from process topology in a multi-client daemon.
     upstream_transport: UpstreamTransport,
@@ -178,6 +180,7 @@ thread_local! {
             upstream_capabilities: None,
             mcp_session: None,
             adapter_root: None,
+            adapter_launch_profile: None,
             upstream_transport: UpstreamTransport::Unknown,
             connection_profile: None,
             connection_identity: None,
@@ -334,6 +337,26 @@ impl Drop for AdapterRootGuard {
     fn drop(&mut self) {
         ACTIVE_REQUEST_CONTEXT.with(|cell| {
             cell.borrow_mut().adapter_root = self.0.take();
+        });
+    }
+}
+
+struct AdapterLaunchProfileGuard(Option<String>);
+
+impl AdapterLaunchProfileGuard {
+    fn enter(profile: Option<String>) -> Self {
+        Self(
+            ACTIVE_REQUEST_CONTEXT.with(|cell| {
+                std::mem::replace(&mut cell.borrow_mut().adapter_launch_profile, profile)
+            }),
+        )
+    }
+}
+
+impl Drop for AdapterLaunchProfileGuard {
+    fn drop(&mut self) {
+        ACTIVE_REQUEST_CONTEXT.with(|cell| {
+            cell.borrow_mut().adapter_launch_profile = self.0.take();
         });
     }
 }
@@ -10419,12 +10442,37 @@ fn session_admits(reg: &Registry, session: &SessionState, server: &str) -> bool 
             .find(|entry| entry.id == client)
             .is_some_and(|client| client.profile.trim().is_empty() || enabled(&client.profile));
     }
-    if owner.identity.starts_with("adapter:") {
-        if let Some(profile) = owner.profile.as_deref() {
-            return enabled(profile);
-        }
+    if let Some(client_id) = owner.identity.strip_prefix("adapter:") {
+        return enabled(&adapter_current_profile(reg, session, client_id));
     }
     true
+}
+
+/// The launch context an adapter session's profile resolves from.
+#[derive(Clone, Debug, Default)]
+struct AdapterLaunch {
+    profile: Option<String>,
+    root: Option<String>,
+}
+
+/// The profile that governs adapter `client_id`'s session under the current
+/// registry, resolved exactly as its next request would be: from the root
+/// the session now reports (or the one it started with), the client's
+/// current scope, and its launch profile.
+fn adapter_current_profile(reg: &Registry, session: &SessionState, client_id: &str) -> String {
+    let launch = session
+        .adapter_launch
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    let root = session
+        .client_root
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+        .or(launch.root);
+    effective_profile(reg, Some(client_id), &launch.profile, root.as_deref())
+        .unwrap_or_else(|| reg.default_access_id())
 }
 
 /// Write one `notifications/resources/updated` for `uri` to the sessions in
@@ -14951,10 +14999,19 @@ fn register_modern_subscription(
     if transport == ModernSubscriptionTransport::Http
         && owner.is_some_and(|owner| owner.identity.starts_with("adapter:"))
     {
+        let root = state.active_adapter_root();
         *session
             .client_root
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = state.active_adapter_root();
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = root.clone();
+        *session
+            .adapter_launch
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = AdapterLaunch {
+            profile: ACTIVE_REQUEST_CONTEXT
+                .with(|cell| cell.borrow().adapter_launch_profile.clone()),
+            root,
+        };
     }
     if transport == ModernSubscriptionTransport::Stdio {
         if let Some(observed) = state.stdio_upstream.observation() {
@@ -15174,6 +15231,11 @@ struct SessionState {
     /// The daemon's cwd can belong to a different client process.
     client_cwd: Mutex<Option<String>>,
     client_root_override: Mutex<Option<String>>,
+    /// What an adapter session's effective profile resolves from besides its
+    /// root: the launch profile it asserted and the root it started with.
+    /// Delivery and cleanup resolve the adapter's current profile from these
+    /// and the registry, never from the profile captured at minting.
+    adapter_launch: Mutex<AdapterLaunch>,
     root_refreshing: AtomicBool,
     root_refreshed: AtomicBool,
     /// The stdio client's progress hand-off, created on first use: one writer
@@ -15261,6 +15323,7 @@ impl SessionState {
             client_root: Arc::new(Mutex::new(None)),
             client_cwd: Mutex::new(None),
             client_root_override: Mutex::new(None),
+            adapter_launch: Mutex::new(AdapterLaunch::default()),
             root_refreshing: AtomicBool::new(false),
             root_refreshed: AtomicBool::new(false),
             stdio_progress: OnceLock::new(),
@@ -18590,6 +18653,9 @@ struct McpHttpRequestHeaders<'a> {
     adapter_cwd: Option<&'a str>,
     adapter_root_override: Option<&'a str>,
     adapter_resolved_root: Option<&'a str>,
+    /// The launch profile the adapter asserted (`CONDUIT_PROFILE`), the
+    /// fallback its effective profile resolves through.
+    adapter_profile: Option<&'a str>,
     protocol_version: Option<&'a str>,
     method: Option<&'a str>,
     name: Option<&'a str>,
@@ -18962,6 +19028,8 @@ fn handle_mcp_http(
         .then(|| headers.adapter_resolved_root.map(str::to_string))
         .flatten(),
     );
+    let _adapter_launch_profile =
+        AdapterLaunchProfileGuard::enter(headers.adapter_profile.map(str::to_string));
     match method {
         // GET (listen stream) and DELETE (session teardown) were removed in
         // 2026-07-28. Their transport header is the era boundary because neither
@@ -19200,6 +19268,13 @@ fn handle_mcp_http(
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner) =
                             headers.adapter_resolved_root.map(str::to_string);
+                        *session
+                            .adapter_launch
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) = AdapterLaunch {
+                            profile: headers.adapter_profile.map(str::to_string),
+                            root: headers.adapter_resolved_root.map(str::to_string),
+                        };
                         session.root_refreshed.store(false, Ordering::SeqCst);
                     }
                 }
@@ -22135,6 +22210,11 @@ fn handle_connection(
                             },
                             adapter_resolved_root: if private_daemon_bearer && valid_adapter_claim {
                                 adapter_root
+                            } else {
+                                None
+                            },
+                            adapter_profile: if private_daemon_bearer && valid_adapter_claim {
+                                adapter_profile.as_deref()
                             } else {
                                 None
                             },
@@ -33364,6 +33444,7 @@ mod tests {
             adapter_cwd: None,
             adapter_root_override: None,
             adapter_resolved_root: None,
+            adapter_profile: None,
             protocol_version: Some(MODERN_PROTOCOL_VERSION),
             method: Some(method),
             name,
@@ -38475,6 +38556,7 @@ mod tests {
             upstream_capabilities: Some(Arc::new(json!({ "elicitation": {}, "roots": {} }))),
             mcp_session: None,
             adapter_root: Some("/work/app".to_string()),
+            adapter_launch_profile: None,
             upstream_transport: UpstreamTransport::Http,
             connection_profile: Some("default".to_string()),
             connection_identity: Some(identity.to_string()),
