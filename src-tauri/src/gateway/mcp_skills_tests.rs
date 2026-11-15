@@ -1716,3 +1716,19 @@ fn a_pinned_skill_file_with_personal_data_is_delivered_exact_and_reported() {
     assert!(!std::fs::read_to_string(dir.join("security.jsonl")).unwrap_or_default().contains("skill_file_pii_unmasked"));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn an_other_scheme_skill_file_subscribes_by_its_original_address() {
+    let fleet = other_scheme_fleet();
+    let gateway = ScopedGateway::new(&fleet, &[("all", &["alpha", "beta"])]);
+    let all = gateway.session("all");
+    let reply = gateway.subscription("resources/subscribe", &all, OTHER_DYNAMIC_FILE);
+    assert!(reply.get("error").is_none(), "{reply}");
+    assert_eq!(count(&fleet.log("alpha"), &format!("resources/subscribe {OTHER_DYNAMIC_FILE}")), 1);
+    assert_eq!(count(&fleet.log("beta"), &format!("resources/subscribe {OTHER_DYNAMIC_FILE}")), 0);
+    gateway.update("alpha", OTHER_DYNAMIC_FILE);
+    assert_eq!(gateway.updates(&all), vec![OTHER_DYNAMIC_FILE]);
+    // An address both serve is ambiguous to subscribe to, as to read.
+    let reply = gateway.subscription("resources/subscribe", &all, OTHER_LISTED_FILE);
+    assert_eq!(candidates(&reply).len(), 2, "{reply}");
+}

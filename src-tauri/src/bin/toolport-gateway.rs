@@ -10799,13 +10799,10 @@ fn handle_resource_subscription(
             "Toolport: resources subscription requires params.uri",
         ));
     }
-    // A skills address resolves exactly as a skills read does: one origin in
-    // scope, its own address downstream, ambiguity refused.
-    let skills_origin = if !conduit_lib::mcp_skills::is_skill_scheme(uri) {
-        // Every skills gateway address is `skill://`; another scheme keeps the
-        // ordinary resource rules.
-        Ok(None)
-    } else {
+    // A skills address, in any scheme, resolves exactly as a skills read does:
+    // one origin in scope, its own address downstream, ambiguity refused. An
+    // address no skills origin serves keeps the ordinary resource rules.
+    let skills_origin = {
         let reg = state
             .registry
             .lock()
