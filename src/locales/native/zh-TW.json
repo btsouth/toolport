@@ -35,6 +35,8 @@
   "A gateway started with TOOLPORT_CODE_MODE=1 can keep scripts available even when this setting is off.": "通過 TOOLPORT_CODE_MODE=1 啟動的閘道，即使關閉此設定，也可能繼續提供指令碼功能。",
   "A previously known tool definition changed": "先前已知的工具定義已更改",
   "A security finding was recorded": "已記錄一項安全發現",
+  "Toolport refused a skill file": "Toolport 拒絕了一個技能檔案",
+  "A skill file was delivered with personal data unmasked": "已在未遮蔽個人資料的情況下傳送技能檔案",
   "A supervised, authenticated local endpoint for clients that cannot launch an MCP process.": "受 Toolport 管理並要求身份驗證的本機端點，適用於無法啟動 MCP 程序的用戶端。",
   "A synced change was blocked.": "一項同步的變更已被攔截。",
   "A tool result matched prompt-injection patterns.": "工具結果匹配了提示注入模式。",

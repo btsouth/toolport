@@ -880,6 +880,8 @@
   "Sync conflict": "Sync conflict",
   "Synced": "Synced",
   "synced change blocked": "synced change blocked",
+  "skill file refused": "skill file refused",
+  "unmasked personal data": "unmasked personal data",
   "Team is ${monthly}/month (or ${annual}/year) for your whole team, up to {people} people, then ${seatMonthly}/month per additional person (or ${seatAnnual}/year on annual billing), and adds access control, rate limits, and audit. Same price hosted or self-hosted.": "Team is ${monthly}/month (or ${annual}/year) for your whole team, up to {people} people, then ${seatMonthly}/month per additional person (or ${seatAnnual}/year on annual billing), and adds access control, rate limits, and audit. Same price hosted or self-hosted.",
   "Team server URL must start with https://.": "Team server URL must start with https://.",
   "Team server URL must use https:// unless it is loopback HTTP for local development.": "Team server URL must use https:// unless it is loopback HTTP for local development.",

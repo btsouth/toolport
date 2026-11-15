@@ -1553,3 +1553,131 @@ fn ownership_probing_is_bounded_on_a_deep_address_across_many_servers() {
         );
     }
 }
+
+use sha2::{Digest as _, Sha256};
+
+const PERSONAL: &str = "Write to help@example.com for access.";
+
+/// alpha serves `skill://pinned` (a manifest with real digests) and the
+/// dynamic `skill://dyn`; every file's text carries an email address.
+fn personal_data_fleet() -> Fleet {
+    let digest = format!("sha256:{:x}", Sha256::digest(PERSONAL.as_bytes()));
+    let pinned_files = ["skill://pinned/SKILL.md", "skill://pinned/notes.md"];
+    let pinned = json!({
+        "uri": "skill://pinned/SKILL.md",
+        "frontmatter": { "name": "pinned", "description": "p" },
+        "resources": pinned_files
+            .iter()
+            .map(|uri| json!({ "uri": uri, "digest": digest, "size": PERSONAL.len() }))
+            .collect::<Vec<_>>()
+    });
+    let dynamic = json!({
+        "uri": "skill://dyn/SKILL.md",
+        "frontmatter": { "name": "dyn", "description": "d" },
+        "resources": "dynamic"
+    });
+    let alpha: Script = Arc::new(move |method, params| {
+        let uri = params["uri"].as_str().unwrap_or("");
+        match method {
+            "skills/list" => Ok(json!({ "skills": [pinned, dynamic] })),
+            "skills/get" if uri == "skill://pinned/SKILL.md" => Ok(json!({ "skill": pinned })),
+            "skills/get" if uri == "skill://dyn/SKILL.md" => Ok(json!({ "skill": dynamic })),
+            "resources/read" if pinned_files.contains(&uri) || uri.starts_with("skill://dyn/") => Ok(json!({
+                "contents": [{ "uri": uri, "mimeType": "text/markdown", "text": PERSONAL }]
+            })),
+            _ => Err(invalid("unknown")),
+        }
+    });
+    Fleet::new(vec![("alpha", false, alpha)])
+}
+
+impl Fleet {
+    /// `send_with`, keeping the data directory so a test can read what the
+    /// request recorded there. The caller removes it.
+    fn send_keeping(&self, reg: &Registry, method: &str, params: Value) -> (Value, std::path::PathBuf) {
+        let _lock = registry::data_dir_test_lock();
+        let dir = std::env::temp_dir().join(format!("toolport-mcp-skills-{}", new_correlation_id()));
+        let _data = registry::DataDirOverride::set(&dir);
+        let host = dispatch_host(false);
+        let response = handle_request(
+            &host,
+            &skills_req(1, method, params),
+            reg,
+            &self.router,
+            &[],
+            true,
+            None,
+            &SearchGuard::default(),
+            None,
+            None,
+        )
+        .unwrap();
+        (response, dir)
+    }
+}
+
+fn masking_on() -> Registry {
+    Registry {
+        pii_redaction: true,
+        ..Registry::default()
+    }
+}
+
+#[test]
+fn a_dynamic_skills_generated_files_get_pii_masking() {
+    let fleet = personal_data_fleet();
+    let read = fleet.send_with(&masking_on(), None, "resources/read", json!({ "uri": "skill://dyn/data/today.md" }));
+    let text = read["result"]["contents"][0]["text"].as_str().unwrap_or_else(|| panic!("{read}"));
+    assert!(!text.contains("help@example.com"), "{read}");
+    assert_eq!(read["result"]["contents"][0]["uri"], "skill://alpha/dyn/data/today.md", "{read}");
+    // The dynamic skill's own SKILL.md stays exact: hosts compare its
+    // frontmatter field by field with the entry.
+    let skill = fleet.send_with(&masking_on(), None, "resources/read", json!({ "uri": "skill://dyn/SKILL.md" }));
+    assert_eq!(skill["result"]["contents"][0]["text"], PERSONAL, "{skill}");
+}
+
+#[test]
+fn a_pinned_skill_file_with_personal_data_is_delivered_exact_and_reported() {
+    let fleet = personal_data_fleet();
+    let listing = fleet.send_with(&masking_on(), None, "skills/list", json!({}));
+    let manifest = listing["result"]["skills"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|skill| skill["uri"] == "skill://alpha/pinned/SKILL.md")
+        .unwrap_or_else(|| panic!("{listing}"))["resources"]
+        .clone();
+    for uri in ["skill://alpha/pinned/notes.md", "skill://pinned/notes.md"] {
+        let (read, dir) = fleet.send_keeping(&masking_on(), "resources/read", json!({ "uri": uri }));
+        let text = read["result"]["contents"][0]["text"].as_str().unwrap_or_else(|| panic!("{read}"));
+        // Byte for byte, so the published digest and size still verify.
+        assert_eq!(text, PERSONAL, "{read}");
+        let listed = manifest
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|file| file["uri"] == "skill://alpha/pinned/notes.md")
+            .unwrap();
+        assert_eq!(listed["digest"], format!("sha256:{:x}", Sha256::digest(text.as_bytes())));
+        assert_eq!(listed["size"], text.len());
+        // The result and the security log both say personal data went out unmasked.
+        let screening = &read["result"]["_meta"]["app.toolport/screening"]["pii"];
+        assert_eq!(screening["masked"], false, "{read}");
+        assert!(screening["detected"].as_u64().is_some_and(|count| count >= 1), "{read}");
+        let log = std::fs::read_to_string(dir.join("security.jsonl")).unwrap_or_default();
+        let event = log
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .find(|event| event["type"] == "skill_file_pii_unmasked")
+            .unwrap_or_else(|| panic!("no event in {log:?}"));
+        assert_eq!(event["server"], "alpha");
+        let detail = event["detail"].as_str().unwrap();
+        assert!(detail.starts_with("skill://pinned/notes.md: 1 "), "{detail}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    // With masking off nothing is reported.
+    let (read, dir) = fleet.send_keeping(&Registry::default(), "resources/read", json!({ "uri": "skill://pinned/notes.md" }));
+    assert!(read["result"]["_meta"].get("app.toolport/screening").is_none(), "{read}");
+    assert!(!std::fs::read_to_string(dir.join("security.jsonl")).unwrap_or_default().contains("skill_file_pii_unmasked"));
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -124,6 +124,18 @@ function eventBadge(e: SecurityEvent): { label: string; cls: string } {
       cls,
     };
   }
+  if (e.type === "skill_file_refused") {
+    return {
+      label: tr("skill file refused"),
+      cls: "bg-destructive/15 text-destructive",
+    };
+  }
+  if (e.type === "skill_file_pii_unmasked") {
+    return {
+      label: tr("unmasked personal data"),
+      cls,
+    };
+  }
   if (e.change === "changed") {
     return { label: tr("changed"), cls: "bg-muted text-muted-foreground" };
   }

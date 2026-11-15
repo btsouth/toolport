@@ -5586,6 +5586,10 @@ fn security_event_kind(event: &serde_json::Value) -> &'static str {
         }
         Some("tool_drift") => crate::i18n::msg("A previously known tool definition changed"),
         Some("sync_change_refused") => crate::i18n::msg("Toolport blocked a synced change"),
+        Some("skill_file_refused") => crate::i18n::msg("Toolport refused a skill file"),
+        Some("skill_file_pii_unmasked") => {
+            crate::i18n::msg("A skill file was delivered with personal data unmasked")
+        }
         _ => crate::i18n::msg("A security finding was recorded"),
     }
 }
@@ -5864,6 +5868,8 @@ fn security_notice_card(
     let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     let kind = match event.get("type").and_then(serde_json::Value::as_str) {
         Some("sync_change_refused") => crate::i18n::tr("synced change blocked").to_string(),
+        Some("skill_file_refused") => crate::i18n::tr("skill file refused").to_string(),
+        Some("skill_file_pii_unmasked") => crate::i18n::tr("unmasked personal data").to_string(),
         Some("tool_drift") => crate::i18n::tr("Tool changed").to_string(),
         other => other.unwrap_or("security_event").replace('_', " "),
     };
@@ -5872,7 +5878,10 @@ fn security_notice_card(
     badge.set_valign(gtk::Align::Center);
     badge.set_halign(gtk::Align::Start);
     badge.add_css_class(
-        if event["blocked"] == true || event["type"] == "result_injection_blocked" {
+        if event["blocked"] == true
+            || event["type"] == "result_injection_blocked"
+            || event["type"] == "skill_file_refused"
+        {
             "error"
         } else {
             "review"

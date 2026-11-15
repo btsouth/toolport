@@ -4640,6 +4640,23 @@ pub fn record_skill_file_refusal(server: &str, file: &str, reason: &str) {
     }));
 }
 
+/// A skill file carrying personal data was delivered unmasked although PII
+/// masking is on: its skill's manifest digest pins those exact bytes, so
+/// masking would break the skill. Names the file and how many values.
+pub fn record_skill_file_pii(server: &str, file: &str, count: usize) {
+    record_event(&json!({
+        "ts": epoch_millis(),
+        "type": "skill_file_pii_unmasked",
+        "server": server,
+        "tool": "",
+        "change": "result",
+        "detail": format!(
+            "{file}: {count} personal data value(s) delivered unmasked; the skill's digest pins these bytes"
+        ),
+        "severity": SEV_WARN,
+    }));
+}
+
 fn record_definition_change(event: &Value, path: &Path) -> Result<(), String> {
     let _lock = crate::registry::lock_at(path)?;
     let content = match std::fs::read_to_string(path) {

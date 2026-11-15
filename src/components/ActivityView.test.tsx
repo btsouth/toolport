@@ -353,6 +353,36 @@ describe("ActivityView trust-state loading", () => {
     ).toBeInTheDocument();
   });
 
+  it("names skill file findings instead of calling them new tools", async () => {
+    getSecurityEvents.mockResolvedValue([
+      {
+        ts: 1700000000000,
+        type: "skill_file_pii_unmasked",
+        server: "docs",
+        tool: "",
+        change: "result",
+        detail: "skill://docs/notes.md: 1 personal data value(s) delivered unmasked",
+        severity: "warn" as const,
+      },
+      {
+        ts: 1700000000001,
+        type: "skill_file_refused",
+        server: "docs",
+        tool: "",
+        change: "result",
+        detail: "skill://docs/evil.md: content defense blocked it",
+        severity: "high" as const,
+      },
+    ]);
+
+    render(<ActivityView refreshKey={0} registry={null} />);
+    await act(async () => {});
+
+    expect(screen.getByText("unmasked personal data")).toBeInTheDocument();
+    expect(screen.getByText("skill file refused")).toBeInTheDocument();
+    expect(screen.queryByText("new tool")).not.toBeInTheDocument();
+  });
+
   it("does not restore cleared calls when the post-clear refetch fails", async () => {
     const { toast } = await import("sonner");
     clearActivityLogs.mockResolvedValue(undefined);

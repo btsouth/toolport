@@ -35,6 +35,8 @@
   "A gateway started with TOOLPORT_CODE_MODE=1 can keep scripts available even when this setting is off.": "TOOLPORT_CODE_MODE=1로 시작된 게이트웨이는 이 설정이 꺼져 있어도 스크립트를 계속 사용할 수 있습니다.",
   "A previously known tool definition changed": "이전에 알려진 도구 정의가 변경되었습니다.",
   "A security finding was recorded": "보안 발견 항목이 기록되었습니다.",
+  "Toolport refused a skill file": "Toolport가 스킬 파일을 거부했습니다",
+  "A skill file was delivered with personal data unmasked": "개인 데이터를 마스킹하지 않은 채 스킬 파일을 전달했습니다",
   "A supervised, authenticated local endpoint for clients that cannot launch an MCP process.": "MCP 프로세스를 시작할 수 없는 클라이언트를 위한 감독되고 인증된 로컬 엔드포인트입니다.",
   "A synced change was blocked.": "동기화된 변경사항이 차단되었습니다.",
   "A tool result matched prompt-injection patterns.": "도구 결과는 프롬프트 삽입 패턴과 일치했습니다.",

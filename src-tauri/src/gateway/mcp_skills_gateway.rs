@@ -894,16 +894,21 @@ fn read_directory(request: SkillsRequest<'_>) -> Value {
 /// in-scope origin serves. `None` when no such origin is known, so the
 /// ordinary resource path (with its own scope guard) handles it.
 ///
-/// A skill file (an address a declaring server's skill lists, or that a
-/// dynamic skill owns, in any scheme) is delivered verbatim, byte for byte,
-/// so the digest and size its listing published stay true and the skill
-/// loads. Skill files are server-published instructions, not user data, so
-/// PII pseudonymization is not applied. Toolport-voice neutralization and
-/// content defense run only as detectors on a copy: the read is refused (with
-/// an audit entry) when the file forges Toolport's own voice or content
-/// defense would block it. Altered bytes are never returned. Anything else at
-/// such an address is an ordinary resource of its origin and gets the
-/// ordinary defenses, read from that origin itself.
+/// A skill file whose bytes the skill's entry pins (its `SKILL.md`, or a
+/// manifest file listed with a `digest`) is delivered verbatim, byte for
+/// byte, so the digest and size its listing published stay true and the
+/// skill loads. PII masking cannot rewrite those bytes, so it runs as a
+/// detector: when masking is on and the file carries personal data, the
+/// read records a security event naming the server, the file and the count,
+/// and the result says so under `_meta["app.toolport/screening"]`.
+/// Toolport-voice neutralization and content defense also run as detectors
+/// on a copy: the read is refused (with an audit entry) when the file forges
+/// Toolport's own voice or content defense would block it. Altered bytes are
+/// never returned.
+///
+/// A dynamic skill's supporting files have no digest to keep true, so they
+/// get the same PII masking and content defense as any resource from that
+/// server, as does anything else at such an address.
 pub(super) fn read_skill_file(request: SkillsRequest<'_>) -> Option<Value> {
     let uri = request.uri()?.to_string();
     let origin = match request.resolve_address(&uri, Kind::File) {
@@ -911,17 +916,62 @@ pub(super) fn read_skill_file(request: SkillsRequest<'_>) -> Option<Value> {
         Resolution::Nothing => return None,
         Resolution::Ambiguous(response) => return Some(response),
     };
-    let skill_file = !origin.settings.is_null()
-        && request.answer(
+    let file = if origin.settings.is_null() {
+        None
+    } else {
+        request.skill_file(&origin)
+    };
+    Some(match file {
+        Some(SkillFile::Pinned) => read_verbatim(&request, &uri, origin),
+        Some(SkillFile::Generated) => read_ordinary(&request, origin, true),
+        None => {
+            let expose = origin.prefixed;
+            read_ordinary(&request, origin, expose)
+        }
+    })
+}
+
+/// What kind of skill file an origin's address is.
+enum SkillFile {
+    /// The skill's `SKILL.md`, or a manifest file with a `digest`: the entry
+    /// pins these exact bytes.
+    Pinned,
+    /// A file a dynamic skill generates, or a manifest file without a digest.
+    Generated,
+}
+
+impl SkillsRequest<'_> {
+    /// Whether `origin` is a skill file, and which kind, from the entry of
+    /// the nearest skill that owns it.
+    fn skill_file(&self, origin: &Origin) -> Option<SkillFile> {
+        if self.answer(
             &origin.server,
             &origin.settings,
             &origin.original,
             Kind::File,
-        ) == Answer::Serves;
-    if skill_file {
-        Some(read_verbatim(&request, &uri, origin))
-    } else {
-        Some(read_ordinary(&request, origin))
+        ) != Answer::Serves
+        {
+            return None;
+        }
+        let knowledge = self.router.mcp_skills_knowledge();
+        let pinned = mcp_skills::owning_skills(&origin.original, Kind::File)
+            .into_iter()
+            .find_map(
+                |skill_md| match knowledge.lookup(&origin.server, &skill_md) {
+                    Known::Skill(entry) => Some(
+                        skill_md == origin.original
+                            || mcp_skills::lists_with_digest(&entry, &origin.original),
+                    ),
+                    _ => None,
+                },
+            );
+        // An entry that expired since the answer gets the defenses: nothing
+        // pins the bytes any more.
+        Some(if pinned == Some(true) {
+            SkillFile::Pinned
+        } else {
+            SkillFile::Generated
+        })
     }
 }
 
@@ -949,8 +999,27 @@ fn read_verbatim(request: &SkillsRequest<'_>, uri: &str, origin: Origin) -> Valu
             ),
         );
     }
+    let personal = personal_data_in(request.reg, &server, &result);
     integrity::label_untrusted_result(&server, &mut result);
     mcp_skills::expose_read_result(&server, &mut result, raw);
+    if personal > 0 {
+        integrity::record_skill_file_pii(&server, &original, personal);
+        if let Some(object) = result.as_object_mut() {
+            let meta = object.entry("_meta").or_insert_with(|| json!({}));
+            if let Some(meta) = meta.as_object_mut() {
+                meta.insert(
+                    "app.toolport/screening".to_string(),
+                    json!({
+                        "pii": {
+                            "detected": personal,
+                            "masked": false,
+                            "reason": "skill file pinned by its digest, delivered byte for byte"
+                        }
+                    }),
+                );
+            }
+        }
+    }
     let hint = CacheHint::from_result(&result);
     success(
         id,
@@ -958,15 +1027,28 @@ fn read_verbatim(request: &SkillsRequest<'_>, uri: &str, origin: Origin) -> Valu
     )
 }
 
-/// An ordinary resource at a skills-namespace address, read from its origin
-/// with the ordinary defenses. Its block addresses keep the form the client
-/// used: the gateway form for a gateway address, the original otherwise.
-fn read_ordinary(request: &SkillsRequest<'_>, origin: Origin) -> Value {
+/// How many personal data values PII masking would have replaced in a
+/// pinned skill file, when masking is on. Counted on a copy with a throwaway
+/// map, so the session's pseudonyms are untouched.
+fn personal_data_in(reg: &Registry, server: &str, result: &Value) -> usize {
+    if !reg.pii_redaction_effective() {
+        return 0;
+    }
+    let mut probe = result.clone();
+    let mut map = pii::SessionMap::new();
+    pii::pseudonymize_result(&mut map, &pii_origin_id(server), &mut probe).replaced
+}
+
+/// A resource at a skills-namespace address read from its origin with the
+/// ordinary defenses: an ordinary resource, or a generated skill file. Its
+/// block addresses take the gateway form when `expose` is set (a gateway
+/// address, or a skill file, whose listing used that form) and stay the
+/// original otherwise.
+fn read_ordinary(request: &SkillsRequest<'_>, origin: Origin, expose: bool) -> Value {
     let Origin {
         server,
         original,
         raw,
-        prefixed,
         ..
     } = origin;
     let id = request.id.clone();
@@ -1005,7 +1087,7 @@ fn read_ordinary(request: &SkillsRequest<'_>, origin: Origin) -> Value {
     ) {
         return error(id, -32602, &message);
     }
-    if prefixed {
+    if expose {
         mcp_skills::expose_read_result(&server, &mut result, raw);
     }
     let hint = CacheHint::from_result(&result);

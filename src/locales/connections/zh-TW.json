@@ -880,6 +880,8 @@
   "Sync conflict": "同步衝突",
   "Synced": "已同步",
   "synced change blocked": "同步更改被阻止",
+  "skill file refused": "已拒絕技能檔案",
+  "unmasked personal data": "未遮蔽的個人資料",
   "Team is ${monthly}/month (or ${annual}/year) for your whole team, up to {people} people, then ${seatMonthly}/month per additional person (or ${seatAnnual}/year on annual billing), and adds access control, rate limits, and audit. Same price hosted or self-hosted.": "Team 套餐面向整個團隊，每月 ${monthly} 或每年 ${annual}，包含最多 {people} 人；額外成員每人每月 ${seatMonthly}，或按年計費每人每年 ${seatAnnual}。包含存取控制、請求頻率限制和審計功能。託管和自行託管價格相同。",
   "Team server URL must start with https://.": "團隊伺服器 URL 必須以 https:// 開頭。",
   "Team server URL must use https:// unless it is loopback HTTP for local development.": "團隊伺服器 URL 必須使用 https://，用於本機開發的迴路 HTTP 除外。",

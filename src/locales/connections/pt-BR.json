@@ -880,6 +880,8 @@
   "Sync conflict": "Conflito de sincronização",
   "Synced": "Sincronizado",
   "synced change blocked": "alteração sincronizada bloqueada",
+  "skill file refused": "arquivo de habilidade recusado",
+  "unmasked personal data": "dados pessoais sem ocultação",
   "Team is ${monthly}/month (or ${annual}/year) for your whole team, up to {people} people, then ${seatMonthly}/month per additional person (or ${seatAnnual}/year on annual billing), and adds access control, rate limits, and audit. Same price hosted or self-hosted.": "O plano Team custa ${monthly}/mês (ou ${annual}/ano) para toda a equipe, até {people} pessoas, depois ${seatMonthly}/mês por pessoa adicional (ou ${seatAnnual}/ano no faturamento anual) e adiciona controle de acesso, limites de requisições e auditoria. Mesmo preço hospedado ou auto-hospedado.",
   "Team server URL must start with https://.": "A URL do servidor da equipe deve começar com https://.",
   "Team server URL must use https:// unless it is loopback HTTP for local development.": "A URL do servidor da equipe deve usar https://, exceto HTTP de loopback para desenvolvimento local.",

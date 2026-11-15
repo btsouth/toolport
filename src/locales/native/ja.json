@@ -35,6 +35,8 @@
   "A gateway started with TOOLPORT_CODE_MODE=1 can keep scripts available even when this setting is off.": "TOOLPORT_CODE_MODE=1 で開始された ゲートウェイ は、この設定がオフの場合でもスクリプトを利用可能な状態に保つことができます。",
   "A previously known tool definition changed": "以前に知られていたツール定義が変更されました",
   "A security finding was recorded": "セキュリティに関する調査結果が記録されました",
+  "Toolport refused a skill file": "Toolport がスキルファイルを拒否しました",
+  "A skill file was delivered with personal data unmasked": "個人データをマスクしないままスキルファイルを配信しました",
   "A supervised, authenticated local endpoint for clients that cannot launch an MCP process.": "MCP プロセスを起動できないクライアントのための、監視され認証されたローカル エンドポイント。",
   "A synced change was blocked.": "同期された変更がブロックされました。",
   "A tool result matched prompt-injection patterns.": "ツールの結果はプロンプト挿入パターンと一致しました。",

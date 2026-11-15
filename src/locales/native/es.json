@@ -35,6 +35,8 @@
   "A gateway started with TOOLPORT_CODE_MODE=1 can keep scripts available even when this setting is off.": "Un gateway iniciado con TOOLPORT_CODE_MODE=1 puede mantener los scripts disponibles incluso cuando esta configuración está desactivada.",
   "A previously known tool definition changed": "Una definición de herramienta previamente conocida cambió",
   "A security finding was recorded": "Se registró un hallazgo de seguridad.",
+  "Toolport refused a skill file": "Toolport rechazó un archivo de habilidad",
+  "A skill file was delivered with personal data unmasked": "Se entregó un archivo de habilidad sin ocultar datos personales",
   "A supervised, authenticated local endpoint for clients that cannot launch an MCP process.": "Un punto final local autenticado y supervisado para clientes que no pueden iniciar un proceso MCP.",
   "A synced change was blocked.": "Se bloqueó un cambio sincronizado.",
   "A tool result matched prompt-injection patterns.": "El resultado de una herramienta coincidió con patrones de inyección de prompts.",

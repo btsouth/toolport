@@ -751,6 +751,20 @@ fn manifest(entry: &Value) -> Option<Vec<&str>> {
         })
 }
 
+/// Whether an entry's array manifest lists `uri` with a `digest`, so the
+/// entry pins that file's bytes.
+pub fn lists_with_digest(entry: &Value, uri: &str) -> bool {
+    entry
+        .get("resources")
+        .and_then(Value::as_array)
+        .is_some_and(|files| {
+            files.iter().any(|file| {
+                file.get("uri").and_then(Value::as_str) == Some(uri)
+                    && file.get("digest").and_then(Value::as_str).is_some()
+            })
+        })
+}
+
 fn is_dynamic(entry: &Value) -> bool {
     entry.get("resources").and_then(Value::as_str) == Some("dynamic")
 }
