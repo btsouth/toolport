@@ -8299,6 +8299,10 @@ pub struct DownstreamServer {
     /// aggregated verbatim for modern upstream discovery; legacy extension
     /// negotiation is initialize-scoped and cannot safely be bridged here.
     caps_extensions: serde_json::Map<String, Value>,
+    /// Whether `caps_extensions` is the server's real declaration: set by a
+    /// connection, or restored from the last connection's on-disk record. A
+    /// never-connected placeholder without that record does not know yet.
+    extensions_known: bool,
     /// The protocol era this connection settled on at handshake (SOU-445).
     era: Era,
     /// Modern Streamable HTTP can mirror schema-annotated tool arguments into
@@ -8579,6 +8583,7 @@ impl DownstreamServer {
             caps_prompts,
             caps_completions,
             caps_extensions,
+            extensions_known: true,
             era,
             modern_http,
             modern_resource_subscriptions: std::collections::HashSet::new(),
@@ -8609,6 +8614,7 @@ impl DownstreamServer {
             caps_prompts: false,
             caps_completions: false,
             caps_extensions: serde_json::Map::new(),
+            extensions_known: false,
             era: Era::Legacy {
                 version: PROTOCOL_VERSION.to_string(),
             },
@@ -8616,6 +8622,22 @@ impl DownstreamServer {
             modern_resource_subscriptions: HashSet::new(),
             call_timeout: STDIO_READ_TIMEOUT,
             server_handler: None,
+        }
+    }
+
+    /// Whether this server's extension declarations are known (see
+    /// `extensions_known`).
+    pub fn extensions_known(&self) -> bool {
+        self.extensions_known
+    }
+
+    /// Restore the extension declarations the last connection recorded, for a
+    /// placeholder that has not connected yet. A real connection's
+    /// declarations always win, so this never overwrites one.
+    pub fn restore_extensions(&mut self, extensions: serde_json::Map<String, Value>) {
+        if !self.extensions_known {
+            self.caps_extensions = extensions;
+            self.extensions_known = true;
         }
     }
 
@@ -10332,6 +10354,7 @@ mod tests {
             caps_prompts: false,
             caps_completions: false,
             caps_extensions: serde_json::Map::new(),
+            extensions_known: true,
             era: super::Era::Legacy {
                 version: super::PROTOCOL_VERSION.to_string(),
             },
@@ -10371,6 +10394,7 @@ mod tests {
             caps_prompts: false,
             caps_completions: false,
             caps_extensions: serde_json::Map::new(),
+            extensions_known: true,
             era: super::Era::Legacy {
                 version: super::PROTOCOL_VERSION.to_string(),
             },
@@ -10416,6 +10440,7 @@ mod tests {
             caps_prompts: false,
             caps_completions: false,
             caps_extensions: serde_json::Map::new(),
+            extensions_known: true,
             era: super::Era::Legacy {
                 version: super::PROTOCOL_VERSION.to_string(),
             },
@@ -10458,6 +10483,7 @@ mod tests {
             caps_prompts: false,
             caps_completions: false,
             caps_extensions: serde_json::Map::new(),
+            extensions_known: true,
             era: super::Era::Legacy {
                 version: super::PROTOCOL_VERSION.to_string(),
             },
@@ -10500,6 +10526,7 @@ mod tests {
             caps_prompts: true,
             caps_completions: false,
             caps_extensions: serde_json::Map::new(),
+            extensions_known: true,
             era: super::Era::Legacy {
                 version: super::PROTOCOL_VERSION.to_string(),
             },
@@ -10548,6 +10575,7 @@ mod tests {
             caps_prompts: false,
             caps_completions: false,
             caps_extensions: serde_json::Map::new(),
+            extensions_known: true,
             era: super::Era::Legacy {
                 version: super::PROTOCOL_VERSION.to_string(),
             },

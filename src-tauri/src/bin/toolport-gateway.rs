@@ -7905,12 +7905,24 @@ fn handle_request_with_cancel(
         // it, and it is also the stdio backward-compatibility probe a dual-era
         // client uses to decide which era Toolport speaks.
         "server/discover" => {
+            // While a server in scope has not reported its extension
+            // declarations, the advertised set may still grow, so ask the
+            // client to discover again soon rather than in five minutes.
+            let settled = router
+                .servers_with_unknown_extensions(|server| {
+                    allowed.is_none_or(|scope| server_in_allowed_scope(server, scope))
+                })
+                .is_empty();
             let mut result = json!({
                 "supportedVersions": SUPPORTED_UPSTREAM_VERSIONS,
                 "capabilities": gateway_capabilities(host, router, allowed, reg, mode),
                 // server/discover is a cacheable operation. The list results grow
                 // these fields in SOU-454.
-                "ttlMs": 300_000,
+                "ttlMs": if settled {
+                    300_000
+                } else {
+                    conduit_lib::mcp_skills::PARTIAL_LISTING_TTL_MS
+                },
                 // Toolport's advertised capabilities depend on the requesting
                 // client's scope and profile, so a shared intermediary must not
                 // reuse one client's answer for another.
@@ -9402,6 +9414,7 @@ fn build_router_incremental(
         }
         let id = server.id.clone();
         let tools = cached_server_tools(&raw_catalogs, &id, &spec);
+        let extensions = cached_server_extensions(&raw_catalogs, &id, &spec);
         let dirty = Arc::clone(dirty);
         let handler = Arc::clone(&server_handler);
         let root = root.map(str::to_string);
@@ -9423,6 +9436,9 @@ fn build_router_incremental(
             Ok(ds)
         });
         router.add_supervised(id.clone(), tools, connect, reconnect_backoff(), spec);
+        if let Some(extensions) = extensions {
+            router.restore_extensions(&id, extensions);
+        }
         if let Some(table) = &resource_subs {
             keep_subscribed_server_warm(&router, &id, Arc::clone(table));
         }
@@ -11974,6 +11990,26 @@ fn cached_server_tools(catalogs: &HashMap<String, Value>, id: &str, spec: &Value
         .unwrap_or_default()
 }
 
+/// The extension declarations `id`'s last connection recorded, when the cache
+/// entry matches its launch spec (the same invalidation as its tools). `None`
+/// for a new server, a changed spec, or a cache written before declarations
+/// were recorded: then they are unknown until the server connects.
+fn cached_server_extensions(
+    catalogs: &HashMap<String, Value>,
+    id: &str,
+    spec: &Value,
+) -> Option<serde_json::Map<String, Value>> {
+    catalogs
+        .get(id)
+        .filter(|entry| {
+            entry["spec"] == catalog_cache_digest(spec)
+                || entry["spec"] == registry::sha256_hex(&spec.to_string())
+        })
+        .and_then(|entry| entry.get("extensions"))
+        .and_then(Value::as_object)
+        .cloned()
+}
+
 fn save_server_catalogs(router: &Router, profile: Option<&str>) {
     save_server_catalogs_for_launches(router, profile, &[]);
 }
@@ -11986,6 +12022,10 @@ fn save_server_catalogs_for_launches(router: &Router, profile: Option<&str>, key
     struct ServerCatalog {
         spec: String,
         tools: SerializedTools,
+        /// The server's extension declarations, once known, so the next
+        /// process can advertise relayed extensions before it reconnects.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        extensions: Option<serde_json::Map<String, Value>>,
     }
     #[derive(serde::Serialize)]
     struct Cache {
@@ -11995,10 +12035,14 @@ fn save_server_catalogs_for_launches(router: &Router, profile: Option<&str>, key
     let Some(catalogs) = router.raw_catalogs() else {
         return;
     };
+    let Some(mut extensions) = router.known_extensions() else {
+        return;
+    };
     let raw = {
         let servers = catalogs
             .into_iter()
             .map(|(id, tools)| {
+                let extensions = extensions.remove(&id);
                 let spec = keys
                     .iter()
                     .find(|key| key.server == id)
@@ -12006,7 +12050,14 @@ fn save_server_catalogs_for_launches(router: &Router, profile: Option<&str>, key
                     .unwrap_or_else(|| {
                         catalog_cache_digest(router.launch_spec(&id).unwrap_or(&Value::Null))
                     });
-                (id, ServerCatalog { spec, tools })
+                (
+                    id,
+                    ServerCatalog {
+                        spec,
+                        tools,
+                        extensions,
+                    },
+                )
             })
             .collect();
         serde_json::to_string(&Cache {
@@ -13850,11 +13901,10 @@ impl HostState {
             });
             let root_scope = format!("root:{}", registry::sha256_hex(root));
             let launch_spec = effective_server_spec(&server, Some(root), reg.secrets_generation);
-            let cached = cached_server_tools(
-                &load_server_catalogs(Some(&root_scope)),
-                &server.id,
-                &launch_spec,
-            );
+            let root_catalogs = load_server_catalogs(Some(&root_scope));
+            let cached = cached_server_tools(&root_catalogs, &server.id, &launch_spec);
+            let cached_extensions =
+                cached_server_extensions(&root_catalogs, &server.id, &launch_spec);
             let spec = server.clone();
             let root = root.to_string();
             let subs = Arc::clone(&subscriptions);
@@ -13899,6 +13949,9 @@ impl HostState {
                     reconnect_backoff(),
                     Value::Null,
                 );
+                if let Some(extensions) = cached_extensions {
+                    view.restore_extensions(&server.id, extensions);
+                }
                 view
             };
             keep_subscribed_server_warm(&launch_view, &server.id, Arc::clone(&subscriptions));
@@ -14355,6 +14408,10 @@ struct ClientUpstreamCaps {
     sampling: bool,
     elicitation_form: bool,
     elicitation_url: bool,
+    /// This handshake session was told MCP Skills is available. Its
+    /// capabilities are fixed for the session, so the skills methods keep
+    /// answering even if every declaring server later goes away.
+    skills_promised: bool,
 }
 
 impl GatewayState {
@@ -16699,6 +16756,87 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+/// How long capability negotiation (`initialize`, `server/discover`) waits
+/// for in-scope servers whose extension declarations are not known yet: none
+/// recorded on disk (first run, a new server, a changed launch spec) and no
+/// connection in this process. Servers are asked in parallel and the wait
+/// ends as soon as each has connected or failed. Two seconds is the bound a
+/// cold server already gets to delay a first resource or prompt list
+/// ([`FIRST_CATALOG_WAIT`]); with a cold `tools/list` wait of up to eight
+/// seconds after it, a client's startup still fits Codex's ten-second
+/// startup timeout. Servers with a recorded declaration are advertised from
+/// it at once, so a warm start never waits.
+const EXTENSION_DISCOVERY_WAIT: Duration = FIRST_CATALOG_WAIT;
+
+/// Wait (bounded by [`EXTENSION_DISCOVERY_WAIT`]) until every visible server's
+/// extension declarations are known, starting the ones that have not
+/// connected.
+fn wait_for_extension_declarations(
+    state: &GatewayState,
+    allowed: Option<&std::collections::HashSet<String>>,
+) {
+    let deadline = Instant::now() + EXTENSION_DISCOVERY_WAIT;
+    let visible = |id: &str| allowed.is_none_or(|scope| server_in_allowed_scope(id, scope));
+    // Servers join the router in the first build; until then none is known.
+    while !state.ready.load(Ordering::SeqCst) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let mut started = false;
+    loop {
+        let live = state
+            .router
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let unknown = live.servers_with_unknown_extensions(visible);
+        if unknown.is_empty() {
+            return;
+        }
+        let waiting = |id: &str| unknown.iter().any(|server| server == id);
+        if !started {
+            live.demand_servers(waiting);
+            started = true;
+        }
+        if Instant::now() >= deadline
+            || !live.any_discovering(waiting) && !live.any_publishing_first_catalog(waiting)
+        {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+/// Run `f` on the handshake facts of the session this request belongs to:
+/// the HTTP session, or the stdio client. `None` when there is no session
+/// record (a modern HTTP request is self-contained).
+fn with_session_upstream<T>(
+    state: &GatewayState,
+    f: impl FnOnce(&mut ClientUpstreamCaps) -> T,
+) -> Option<T> {
+    if state.http {
+        let session = active_mcp_session().and_then(|sid| {
+            state
+                .mcp_sessions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&sid)
+                .cloned()
+        })?;
+        let mut caps = session
+            .client_upstream
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Some(f(&mut caps))
+    } else {
+        let mut caps = state
+            .stdio_upstream
+            .client_upstream
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Some(f(&mut caps))
+    }
+}
+
 /// One request in, one response out: wait for a cold cache / live router when
 /// the method needs it, self-heal an empty router on a call, then dispatch.
 /// Shared by the stdio loop and the HTTP server so they can't diverge.
@@ -17027,6 +17165,25 @@ fn process_request_wire_inner(
             .clone()
     };
     let _label = ClientLabelGuard::enter(session_label);
+
+    if matches!(method, "initialize" | "server/discover") {
+        wait_for_extension_declarations(state, allowed);
+    }
+    if method == "initialize" {
+        let promised = {
+            let router = state
+                .router
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            mcp_skills_gateway::advertised_on_initialize(req, &router, allowed)
+        };
+        with_session_upstream(state, |caps| caps.skills_promised = promised);
+    }
+    let _skills_promise = mcp_skills_gateway::PromiseGuard::enter(
+        upstream_declared_version(req) != Some(MODERN_PROTOCOL_VERSION)
+            && with_session_upstream(state, |caps| caps.skills_promised).unwrap_or(false),
+    );
 
     let wait = match method {
         "tools/list" if discovery == DiscoveryMode::Full => true,
@@ -27213,6 +27370,7 @@ mod tests {
             sampling: true,
             elicitation_form: false,
             elicitation_url: false,
+            skills_promised: false,
         };
         assert!(client_supports_server_rpc(&caps, "roots/list"));
         assert!(client_supports_server_rpc(&caps, "sampling/createMessage"));

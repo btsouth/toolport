@@ -2735,6 +2735,50 @@ impl Router {
             .collect()
     }
 
+    /// Each server's extension declarations, for the servers whose
+    /// declarations are known (a connection reported them, or they were
+    /// restored from disk). `None` when a server is busy, as with
+    /// [`Router::raw_catalogs`].
+    pub fn known_extensions(&self) -> Option<HashMap<String, serde_json::Map<String, Value>>> {
+        let mut out = HashMap::new();
+        for slot in &self.servers {
+            let server = slot.inner.try_lock().ok()?;
+            if server.extensions_known() {
+                out.insert(slot.id.clone(), server.extensions().clone());
+            }
+        }
+        Some(out)
+    }
+
+    /// Restore `id`'s last recorded extension declarations while it has not
+    /// connected, so capability negotiation can answer before it does.
+    pub fn restore_extensions(&self, id: &str, extensions: serde_json::Map<String, Value>) {
+        if let Some(&index) = self.by_id.get(id) {
+            self.servers[index]
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .restore_extensions(extensions);
+        }
+    }
+
+    /// Visible servers whose extension declarations are not known yet: never
+    /// connected in this process and not recorded by an earlier one.
+    pub fn servers_with_unknown_extensions(&self, visible: impl Fn(&str) -> bool) -> Vec<String> {
+        self.servers
+            .iter()
+            .filter(|slot| visible(&slot.id))
+            .filter(|slot| {
+                !slot
+                    .inner
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .extensions_known()
+            })
+            .map(|slot| slot.id.clone())
+            .collect()
+    }
+
     /// Subscription ownership stays with the gateway table across replacements.
     pub fn set_subscription_use(&self, id: &str, used: Arc<dyn Fn() -> bool + Send + Sync>) {
         if let Some(slot) = self.by_id.get(id).map(|&index| &self.servers[index]) {

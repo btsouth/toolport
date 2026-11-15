@@ -80,6 +80,39 @@ pub(super) fn advertise_on_initialize(
     }
 }
 
+/// Whether the `initialize` answer for `req` advertises MCP Skills.
+pub(super) fn advertised_on_initialize(
+    req: &Value,
+    router: &Router,
+    allowed: Option<&HashSet<String>>,
+) -> bool {
+    req.pointer("/params/capabilities/extensions")
+        .is_some_and(Value::is_object)
+        && declaration(router, allowed).is_some()
+}
+
+thread_local! {
+    static PROMISED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Marks a request from a handshake session that was told MCP Skills is
+/// available. Handshake capabilities cannot change mid-session, so if every
+/// declaring server later goes away the methods still answer (an empty,
+/// short-lived listing; unknown addresses) instead of method-not-found.
+pub(super) struct PromiseGuard(bool);
+
+impl PromiseGuard {
+    pub(super) fn enter(promised: bool) -> Self {
+        Self(PROMISED.with(|cell| cell.replace(promised)))
+    }
+}
+
+impl Drop for PromiseGuard {
+    fn drop(&mut self) {
+        PROMISED.with(|cell| cell.set(self.0));
+    }
+}
+
 /// The server's MCP Skills settings, starting it first if it is a lazy server
 /// that has not connected yet.
 fn skills_settings(router: &Router, server: &str) -> Option<Value> {
@@ -575,6 +608,19 @@ impl SkillsRequest<'_> {
 /// `skills/list`, `skills/get` and `resources/directory/read`.
 pub(super) fn handle(method: &str, request: SkillsRequest<'_>) -> Value {
     if declaration(request.router, request.allowed).is_none() {
+        if PROMISED.with(std::cell::Cell::get) {
+            return match method {
+                "skills/list" => success(
+                    request.id,
+                    cacheable_for_upstream(
+                        json!({ "skills": [] }),
+                        mcp_skills::merged_listing_hint(None, true),
+                        request.cache_scoped,
+                    ),
+                ),
+                _ => not_served(request.id.clone(), request.uri().unwrap_or("")),
+            };
+        }
         return error(request.id, -32601, &format!("Method not found: {method}"));
     }
     match method {

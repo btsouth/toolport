@@ -41,6 +41,9 @@
 //!   holding a listener or a pool, so a test can see whether it was orphaned.
 //! - `MOCK_MCP_START_DELAY_MS=<ms>` — the process stays silent this long before
 //!   it reads its first request, modeling a server that is slow to come up.
+//!   `MOCK_MCP_START_DELAY_FILE=<path>` reads the delay from that file at start
+//!   instead (no file: no delay), so a test can slow a later start without
+//!   changing the server's launch spec.
 //! - `MOCK_MCP_GARBAGE_STDOUT_MS=<ms>` — emit a non-JSON line to stdout this
 //!   often (a server that logs to stdout, which MCP forbids), so the gateway's
 //!   framing has to tolerate it.
@@ -164,7 +167,10 @@ impl Config {
                 .map(std::time::Duration::from_millis),
             start_delay: std::env::var("MOCK_MCP_START_DELAY_MS")
                 .ok()
-
+                .or_else(|| {
+                    std::env::var_os("MOCK_MCP_START_DELAY_FILE")
+                        .and_then(|path| std::fs::read_to_string(path).ok())
+                })
                 .or_else(|| {
                     std::env::args()
                         .find_map(|arg| arg.strip_prefix("--start-delay-ms=").map(str::to_string))

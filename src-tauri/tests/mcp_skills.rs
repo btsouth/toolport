@@ -788,3 +788,132 @@ fn completions_decode_and_rewrite_skill_addresses() {
     assert_eq!(asked[0]["params"]["ref"]["uri"], "skill://x/references/{file}");
     assert!(requests_for(&gateway.transcript("alpha"), "completion/complete").is_empty());
 }
+
+/// A modern skills server whose start is slowed by `delay_file` when present.
+fn slow_skills_server(id: &'static str, delay_file: &std::path::Path) -> Server {
+    let mut server = skills_server(id, "1");
+    server.env.push((
+        "MOCK_MCP_START_DELAY_FILE",
+        delay_file.display().to_string(),
+    ));
+    server
+}
+
+fn slow_plain_server(id: &'static str, delay_file: &std::path::Path) -> Server {
+    let mut server = plain_server(id);
+    server.env.push((
+        "MOCK_MCP_START_DELAY_FILE",
+        delay_file.display().to_string(),
+    ));
+    server
+}
+
+/// Run a gateway until its server catalog cache records `server`'s extension
+/// declarations, then stop it and keep the data directory.
+fn seed_extension_cache(dir: &std::path::Path, servers: Vec<Server>, server: &str) {
+    let mut first = Gateway::start_in(dir.to_path_buf(), servers, |_| {}, None);
+    first.keep_dir = true;
+    first.warm();
+    let cache = dir.join("tool-cache.servers.json");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let recorded = std::fs::read(&cache)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+            .is_some_and(|cache| cache["servers"][server]["extensions"].is_object());
+        if recorded {
+            break;
+        }
+        assert!(Instant::now() < deadline, "no extension cache for {server}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn handshake_extensions(gateway: &mut Gateway) -> (Value, Duration) {
+    let started = Instant::now();
+    let init = gateway.handshake();
+    (
+        init["result"]["capabilities"]["extensions"].clone(),
+        started.elapsed(),
+    )
+}
+
+#[test]
+fn a_cold_start_with_a_cached_declaration_advertises_skills_at_once() {
+    let dir = scratch_dir();
+    let delay = dir.join("delay");
+    seed_extension_cache(&dir, vec![slow_skills_server("alpha", &delay)], "alpha");
+    // The next start is slow; the handshake must not wait for it.
+    std::fs::write(&delay, "6000").unwrap();
+    let mut gateway = Gateway::start_in(dir, vec![slow_skills_server("alpha", &delay)], |_| {}, None);
+    let (extensions, took) = handshake_extensions(&mut gateway);
+    assert_eq!(extensions[SKILLS], json!({}), "{extensions}");
+    assert!(took < Duration::from_millis(1_500), "{took:?}");
+    let discovered = gateway.modern("server/discover", json!({}));
+    assert_eq!(
+        discovered["result"]["capabilities"]["extensions"][SKILLS],
+        json!({}),
+        "{discovered}"
+    );
+}
+
+#[test]
+fn a_cold_start_without_a_cache_waits_for_discovery_and_advertises() {
+    let dir = scratch_dir();
+    let delay = dir.join("delay");
+    std::fs::write(&delay, "700").unwrap();
+    let mut gateway = Gateway::start_in(dir, vec![slow_skills_server("alpha", &delay)], |_| {}, None);
+    let (extensions, took) = handshake_extensions(&mut gateway);
+    assert_eq!(extensions[SKILLS], json!({}), "after {took:?}: {extensions}");
+}
+
+#[test]
+fn a_server_that_never_connects_does_not_hold_the_handshake() {
+    let dir = scratch_dir();
+    let delay = dir.join("delay");
+    std::fs::write(&delay, "30000").unwrap();
+    let mut gateway = Gateway::start_in(dir, vec![slow_skills_server("alpha", &delay)], |_| {}, None);
+    let (extensions, took) = handshake_extensions(&mut gateway);
+    assert!(took < Duration::from_millis(3_500), "{took:?}");
+    assert!(extensions.get(SKILLS).is_none(), "{extensions}");
+    // A modern client is told to discover again soon.
+    let discovered = gateway.modern("server/discover", json!({}));
+    let ttl = discovered["result"]["ttlMs"].as_u64().unwrap();
+    assert!(
+        ttl <= conduit_lib::mcp_skills::PARTIAL_LISTING_TTL_MS,
+        "a discovery that may still change must not be cached long: {discovered}"
+    );
+}
+
+#[test]
+fn a_fleet_without_extensions_answers_the_handshake_as_before() {
+    let dir = scratch_dir();
+    let delay = dir.join("delay");
+    {
+        let mut first = Gateway::start_in(
+            dir.clone(),
+            vec![slow_plain_server("gamma", &delay)],
+            |_| {},
+            None,
+        );
+        first.keep_dir = true;
+        first.warm();
+        let cache = dir.join("tool-cache.servers.json");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !std::fs::read(&cache)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+            .is_some_and(|cache| cache["servers"]["gamma"]["extensions"].is_object())
+        {
+            assert!(Instant::now() < deadline, "no extension cache for gamma");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+    std::fs::write(&delay, "6000").unwrap();
+    let mut gateway = Gateway::start_in(dir, vec![slow_plain_server("gamma", &delay)], |_| {}, None);
+    let (extensions, took) = handshake_extensions(&mut gateway);
+    assert!(took < Duration::from_millis(1_500), "{took:?}");
+    assert!(extensions.is_null(), "{extensions}");
+    let discovered = gateway.modern("server/discover", json!({}));
+    assert_eq!(discovered["result"]["ttlMs"], 300_000, "{discovered}");
+}
