@@ -705,7 +705,12 @@ fn a_partial_listing_never_proves_a_server_does_not_serve_an_address() {
 
 #[test]
 fn uniqueness_probes_run_concurrently() {
+    // When each server's probe started and finished, so the test measures the
+    // probes themselves rather than time spent waiting for the shared test
+    // data-directory lock.
+    let spans: Arc<Mutex<Vec<(Instant, Instant)>>> = Arc::new(Mutex::new(Vec::new()));
     let slow = |name: &'static str| -> (&'static str, bool, Script) {
+        let spans = Arc::clone(&spans);
         (
             name,
             false,
@@ -714,7 +719,9 @@ fn uniqueness_probes_run_concurrently() {
                 match method {
                     "skills/list" => Ok(json!({ "skills": [] })),
                     "skills/get" => {
+                        let started = Instant::now();
                         std::thread::sleep(Duration::from_millis(400));
+                        spans.lock().unwrap().push((started, Instant::now()));
                         if name == "a" && uri == "skill://only-a/SKILL.md" {
                             Ok(json!({ "skill": skill_entry(uri, "only-a", &[uri]) }))
                         } else {
@@ -727,12 +734,14 @@ fn uniqueness_probes_run_concurrently() {
         )
     };
     let fleet = Fleet::new(vec![slow("a"), slow("b"), slow("c"), slow("d")]);
-    let started = Instant::now();
     let got = fleet.send(None, "skills/get", json!({ "uri": "skill://only-a/SKILL.md" }));
     assert_eq!(got["result"]["skill"]["uri"], "skill://a/only-a/SKILL.md", "{got}");
     // Four servers at 400 ms each, plus the final get on a: well under the
     // 2 s a sequential walk would take.
-    assert!(started.elapsed() < Duration::from_millis(1_500), "{:?}", started.elapsed());
+    let spans = spans.lock().unwrap();
+    let first = spans.iter().map(|(start, _)| *start).min().unwrap();
+    let last = spans.iter().map(|(_, end)| *end).max().unwrap();
+    assert!(last - first < Duration::from_millis(1_500), "{:?}", last - first);
 }
 
 #[test]
