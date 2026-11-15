@@ -581,7 +581,6 @@ fn list_skills(request: SkillsRequest<'_>) -> Value {
     let mut skills = Vec::new();
     let mut hints = Vec::new();
     let mut partial = false;
-    let mut other_scheme: HashSet<String> = HashSet::new();
     for (server, _) in &servers {
         let walked = mcp_skills::walk_skill_pages(|cursor| {
             let params = cursor.map_or_else(|| json!({}), |cursor| json!({ "cursor": cursor }));
@@ -599,16 +598,8 @@ fn list_skills(request: SkillsRequest<'_>) -> Value {
         knowledge.record_listing(server, &walked.skills, &walked.hint);
         hints.push(walked.hint);
         for mut entry in walked.skills {
-            let uri = entry.get("uri").and_then(Value::as_str).unwrap_or("");
-            // Another scheme is not namespaced, so the same URI from two servers
-            // would be one identity. Keep the first server's, as resources do.
-            if !uri.starts_with(mcp_skills::SKILL_SCHEME) && !other_scheme.insert(uri.to_string()) {
-                eprintln!(
-                    "toolport: MCP Skills URI collision on '{}': keeping the first server's entry, refusing '{server}'",
-                    integrity::sanitize_wrapper_label(uri)
-                );
-                continue;
-            }
+            // Every scheme is namespaced under its server, so the same address
+            // from two servers stays two skills.
             mcp_skills::expose_skill_entry(server, &mut entry);
             skills.push(entry);
         }

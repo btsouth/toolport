@@ -706,3 +706,52 @@ fn uniqueness_probes_run_concurrently() {
     // 2 s a sequential walk would take.
     assert!(started.elapsed() < Duration::from_millis(1_500), "{:?}", started.elapsed());
 }
+
+#[test]
+fn the_same_other_scheme_skill_from_two_servers_keeps_both_origins() {
+    let serve = |name: &'static str| -> (&'static str, bool, Script) {
+        (
+            name,
+            false,
+            Arc::new(move |method, params| {
+                let skill = "github://shared/x/SKILL.md";
+                match method {
+                    "skills/list" => Ok(json!({ "skills": [skill_entry(skill, "x", &[skill])] })),
+                    "resources/read" if params["uri"] == skill => Ok(file_text(name, skill)),
+                    _ => Err(invalid("unknown")),
+                }
+            }),
+        )
+    };
+    let fleet = Fleet::new(vec![serve("alpha"), serve("beta")]);
+    let listing = fleet.send(None, "skills/list", json!({}));
+    let mut uris: Vec<String> = Vec::new();
+    let mut listing = listing;
+    loop {
+        for skill in listing["result"]["skills"].as_array().unwrap() {
+            uris.push(skill["uri"].as_str().unwrap().to_string());
+        }
+        let cursor = listing["result"]["nextCursor"].clone();
+        if cursor.is_null() {
+            break;
+        }
+        listing = fleet.send(None, "skills/list", json!({ "cursor": cursor }));
+    }
+    assert_eq!(
+        uris,
+        vec![
+            "skill://alpha.raw/github://shared/x/SKILL.md",
+            "skill://beta.raw/github://shared/x/SKILL.md"
+        ]
+    );
+    for (uri, server) in uris.iter().zip(["alpha", "beta"]) {
+        let read = fleet.send(None, "resources/read", json!({ "uri": uri }));
+        assert_eq!(
+            read["result"]["contents"][0]["text"],
+            format!("github://shared/x/SKILL.md from {server}")
+        );
+    }
+    // The original address names two origins, so it is never guessed.
+    let read = fleet.send(None, "resources/read", json!({ "uri": "github://shared/x/SKILL.md" }));
+    assert_eq!(candidates(&read), uris, "{read}");
+}

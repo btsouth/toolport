@@ -430,9 +430,9 @@ impl SkillsKnowledge {
         let ttl = ttl_of(hint);
         self.with(server, |knowledge, now| {
             knowledge.listing_ttl = ttl;
-            let Some(ttl) = ttl else {
-                return;
-            };
+            // A page without a TTL is stale at once; it still shows, for the
+            // short fallback window, which skills the server just named.
+            let ttl = ttl.unwrap_or(DEFAULT_KNOWLEDGE_TTL);
             for entry in entries {
                 if let Some(uri) = entry.get("uri").and_then(Value::as_str) {
                     knowledge.absent.remove(uri);
