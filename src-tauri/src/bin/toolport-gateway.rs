@@ -7961,23 +7961,18 @@ fn handle_request_with_cancel(
             // While a server in scope has not confirmed its extension
             // declarations in this process (unknown, or restored from the
             // last run's record and possibly stale), the advertised set may
-            // still change, so ask the client to discover again soon rather
-            // than in five minutes.
-            let settled = router
-                .servers_with_unconfirmed_extensions(|server| {
-                    allowed.is_none_or(|scope| server_in_allowed_scope(server, scope))
-                })
-                .is_empty();
+            // still change, so ask the client to discover again sooner than
+            // in five minutes: after 5 seconds at first, backing off while
+            // the server stays as it is.
+            let unconfirmed_ttl = router.unconfirmed_discovery_ttl(|server| {
+                allowed.is_none_or(|scope| server_in_allowed_scope(server, scope))
+            });
             let mut result = json!({
                 "supportedVersions": SUPPORTED_UPSTREAM_VERSIONS,
                 "capabilities": gateway_capabilities(host, router, allowed, reg, mode),
                 // server/discover is a cacheable operation. The list results grow
                 // these fields in SOU-454.
-                "ttlMs": if settled {
-                    300_000
-                } else {
-                    conduit_lib::mcp_skills::PARTIAL_LISTING_TTL_MS
-                },
+                "ttlMs": unconfirmed_ttl.map_or(300_000, |ttl| ttl.as_millis() as u64),
                 // Toolport's advertised capabilities depend on the requesting
                 // client's scope and profile, so a shared intermediary must not
                 // reuse one client's answer for another.

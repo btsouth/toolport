@@ -2038,6 +2038,67 @@ fn a_listed_resource_another_server_serves_as_a_skill_file_names_both() {
     assert!(read["error"]["data"].get("unverified").is_none_or(|unverified| unverified == &json!([])), "{read}");
 }
 
+#[test]
+fn an_ordinary_read_never_waits_on_another_servers_call() {
+    let slow = "test://beta/slow";
+    let doc = "test://alpha/doc";
+    let alpha: Script = Arc::new(move |method, params| match method {
+        "resources/list" => Ok(json!({ "resources": [{ "uri": doc, "name": "doc" }] })),
+        "resources/read" if params["uri"] == doc => Ok(file_text("alpha", doc)),
+        _ => Err(invalid("unknown")),
+    });
+    let beta: Script = Arc::new(move |method, params| match method {
+        "resources/list" => Ok(json!({ "resources": [{ "uri": slow, "name": "slow" }] })),
+        "resources/read" if params["uri"] == slow => {
+            std::thread::sleep(Duration::from_millis(750));
+            Ok(file_text("beta", slow))
+        }
+        _ => Err(invalid("unknown")),
+    });
+    // Nobody declares the extension.
+    let fleet = Fleet::declaring(vec![("alpha", false, alpha), ("beta", false, beta)], &[]);
+    let _lock = registry::data_dir_test_lock();
+    let dir = std::env::temp_dir().join(format!("toolport-mcp-skills-{}", new_correlation_id()));
+    let _data = registry::DataDirOverride::set(&dir);
+    let read = |uri: &str| {
+        let host = dispatch_host(false);
+        handle_request(
+            &host,
+            &skills_req(1, "resources/read", json!({ "uri": uri })),
+            &Registry::default(),
+            &fleet.router,
+            &[],
+            true,
+            None,
+            &SearchGuard::default(),
+            None,
+            None,
+        )
+        .unwrap()
+    };
+    let read_doc = || {
+        let started = Instant::now();
+        let reply = read(doc);
+        assert_eq!(reply["result"]["contents"][0]["text"], format!("{doc} from alpha"), "{reply}");
+        started.elapsed()
+    };
+    let alone = read_doc();
+    let beside = std::thread::scope(|scope| {
+        let reading = scope.spawn(|| read(slow));
+        // beta's read now holds beta's connection.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while count(&fleet.log("beta"), &format!("resources/read {slow}")) == 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let beside = read_doc();
+        assert!(reading.join().unwrap().get("result").is_some());
+        beside
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    eprintln!("ordinary read alone {alone:?}, beside a 750 ms call {beside:?}");
+    assert!(beside < Duration::from_millis(250), "alpha's read waited {beside:?} on beta's call");
+}
+
 /// alpha's `skill://pin` lists one file per way a digest can be right or
 /// wrong. Every file holds `PERSONAL`; reading `good.md` also returns a
 /// second block for an unrelated address.

@@ -14,7 +14,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
@@ -743,12 +743,57 @@ struct ServerSlot {
     /// Set when a rebuild replaced or removed this supervisor. It finishes
     /// active calls but never starts again, and its waiters fail fast.
     retired: AtomicBool,
+    /// The extensions the current connection declares (or that were restored
+    /// for it), copied out whenever the connection changes, so finding the
+    /// servers that declare one never waits behind a call holding `inner`.
+    declared: RwLock<Declared>,
+    /// Since when this server's declarations have been unconfirmed in their
+    /// current state, which spaces out how often clients are asked to
+    /// discover again.
+    unconfirmed_since: Mutex<Option<(UnconfirmedState, Instant)>>,
 }
+
+/// A server's extension declarations as last copied from its connection.
+#[derive(Clone, Default)]
+struct Declared {
+    extensions: Arc<serde_json::Map<String, Value>>,
+    /// Reported by a connection or restored from the last one's record.
+    known: bool,
+    /// Reported by a live connection in this process.
+    confirmed: bool,
+}
+
+impl Declared {
+    fn of(server: &DownstreamServer) -> Self {
+        Declared {
+            extensions: Arc::new(server.extensions().clone()),
+            known: server.extensions_known(),
+            confirmed: server.extensions_confirmed(),
+        }
+    }
+}
+
+/// What, about a server with unconfirmed declarations, counts as a change
+/// that makes rediscovery urgent again.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct UnconfirmedState {
+    generation: u64,
+    known: bool,
+    ever_ready: bool,
+}
+
+/// The shortest and longest `ttlMs` discovery asks for while a server's
+/// declarations are unconfirmed: 5 seconds, doubling while nothing about
+/// the server changes, up to the settled five minutes.
+pub const UNCONFIRMED_DISCOVERY_TTL: (Duration, Duration) =
+    (Duration::from_secs(5), Duration::from_secs(300));
 
 impl ServerSlot {
     fn new(id: String, server: DownstreamServer, reconnect: Option<Reconnect>) -> Self {
         ServerSlot {
             id,
+            declared: RwLock::new(Declared::of(&server)),
+            unconfirmed_since: Mutex::new(None),
             inner: Mutex::new(server),
             tool_revision: AtomicU64::new(0),
             definitions: Mutex::default(),
@@ -763,6 +808,62 @@ impl ServerSlot {
             supervisor: None,
             retired: AtomicBool::new(false),
         }
+    }
+
+    /// Copy `server`'s declarations out. Called, with `inner` held, by every
+    /// change of connection or of what it declares.
+    fn record_extensions(&self, server: &DownstreamServer) {
+        *self
+            .declared
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Declared::of(server);
+    }
+
+    /// The current connection's declarations, without locking it.
+    fn declared(&self) -> Declared {
+        self.declared
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    fn declared_extensions(&self) -> Arc<serde_json::Map<String, Value>> {
+        self.declared().extensions
+    }
+
+    /// How long a client may go before discovering again while this
+    /// server's declarations are unconfirmed: 5 seconds when that state is
+    /// new, doubling as it persists unchanged, up to five minutes. `None`
+    /// once they are confirmed.
+    fn unconfirmed_discovery_ttl(&self, now: Instant) -> Option<Duration> {
+        let declared = self.declared();
+        let mut since = self
+            .unconfirmed_since
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if declared.confirmed {
+            *since = None;
+            return None;
+        }
+        let state = UnconfirmedState {
+            generation: self.generation.load(Ordering::Acquire),
+            known: declared.known,
+            ever_ready: self.catalog_complete(),
+        };
+        let started = match *since {
+            Some((seen, started)) if seen == state => started,
+            _ => {
+                *since = Some((state, now));
+                now
+            }
+        };
+        let age = now.saturating_duration_since(started);
+        let (shortest, longest) = UNCONFIRMED_DISCOVERY_TTL;
+        let mut ttl = shortest;
+        while ttl <= age && ttl < longest {
+            ttl = ttl.saturating_mul(2);
+        }
+        Some(ttl.min(longest))
     }
 
     /// Whether nothing shows a live multiplexed connection is still working:
@@ -930,7 +1031,18 @@ impl ServerSlot {
         self.start_at(demand, Instant::now())
     }
 
+    /// Start a server only to confirm what it declares: a stopped server
+    /// starts at once, one in backoff only when its backoff is over. Unlike
+    /// a client's demand, this never cuts a backoff short.
+    fn revalidate(self: &Arc<Self>) -> bool {
+        self.start_with(true, true, Instant::now())
+    }
+
     fn start_at(self: &Arc<Self>, demand: bool, now: Instant) -> bool {
+        self.start_with(demand, false, now)
+    }
+
+    fn start_with(self: &Arc<Self>, demand: bool, keep_backoff: bool, now: Instant) -> bool {
         let Some(supervisor) = &self.supervisor else {
             return false;
         };
@@ -949,6 +1061,7 @@ impl ServerSlot {
                             && !state.ever_ready)
                         && (now >= state.next_attempt
                             || demand
+                                && !keep_backoff
                                 && now.saturating_duration_since(state.last_attempt)
                                     >= Duration::from_secs(15)))
             {
@@ -2754,11 +2867,13 @@ impl Router {
     /// connected, so capability negotiation can answer before it does.
     pub fn restore_extensions(&self, id: &str, extensions: serde_json::Map<String, Value>) {
         if let Some(&index) = self.by_id.get(id) {
-            self.servers[index]
+            let slot = &self.servers[index];
+            let mut server = slot
                 .inner
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .restore_extensions(extensions);
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            server.restore_extensions(extensions);
+            slot.record_extensions(&server);
         }
     }
 
@@ -2779,39 +2894,33 @@ impl Router {
             .collect()
     }
 
-    /// Visible servers whose extension declarations no connection in this
-    /// process has confirmed: unknown, or restored from an earlier process's
-    /// record and possibly stale.
-    pub fn servers_with_unconfirmed_extensions(&self, visible: impl Fn(&str) -> bool) -> Vec<String> {
+    /// The `ttlMs` discovery should carry while a visible server's
+    /// declarations are unconfirmed: the shortest of their backoffs (see
+    /// [`UNCONFIRMED_DISCOVERY_TTL`]). `None` when every one is confirmed.
+    pub fn unconfirmed_discovery_ttl(&self, visible: impl Fn(&str) -> bool) -> Option<Duration> {
+        let now = Instant::now();
         self.servers
             .iter()
             .filter(|slot| visible(&slot.id))
-            // A server busy with a call is connected, so its declaration is
-            // live; only an idle placeholder can hold a restored one.
-            .filter(|slot| {
-                slot.inner
-                    .try_lock()
-                    .is_ok_and(|server| !server.extensions_confirmed())
-            })
-            .map(|slot| slot.id.clone())
-            .collect()
+            .filter_map(|slot| slot.unconfirmed_discovery_ttl(now))
+            .min()
     }
 
     /// Start every visible server advertised from a restored declaration, in
     /// the background, so its live declaration replaces the record as soon
-    /// as it connects. A server that cannot connect keeps the record and is
-    /// retried on the supervisor's usual backoff.
+    /// as it connects. Only a server policy allows is started, the way any
+    /// call would be, and never sooner than its supervisor's backoff allows:
+    /// a server that cannot connect keeps the record and is retried on that
+    /// schedule.
     pub fn revalidate_restored_extensions(&self, visible: impl Fn(&str) -> bool) {
         for slot in &self.servers {
-            if !visible(&slot.id) {
-                continue;
-            }
-            let restored = slot
-                .inner
-                .try_lock()
-                .is_ok_and(|server| server.extensions_known() && !server.extensions_confirmed());
-            if restored {
-                slot.start(true);
+            let declared = slot.declared();
+            if visible(&slot.id)
+                && declared.known
+                && !declared.confirmed
+                && self.authorize(DispatchTarget::Server(&slot.id)).is_ok()
+            {
+                slot.revalidate();
             }
         }
     }
@@ -3099,10 +3208,13 @@ impl Router {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 if let Some(server) = state.ready.take() {
-                    *slot
+                    let mut inner = slot
                         .inner
                         .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner) = server;
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    *inner = server;
+                    slot.record_extensions(&inner);
+                    drop(inner);
                     state.publishing = true;
                     state.last_use = Instant::now();
                     slot.generation.fetch_add(1, Ordering::AcqRel);
@@ -3237,10 +3349,14 @@ impl Router {
         let mut view = self.clone();
         let id = server.id.clone();
         let slot = ServerSlot::supervised(id.clone(), Vec::new(), connect, backoff);
-        *slot
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = server;
+        {
+            let mut inner = slot
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *inner = server;
+            slot.record_extensions(&inner);
+        }
         {
             let mut state = slot
                 .supervisor
@@ -3536,10 +3652,7 @@ impl Router {
     pub fn server_extension_settings(&self, server_id: &str, identifier: &str) -> Option<Value> {
         let &index = self.by_id.get(server_id)?;
         self.servers[index]
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .extensions()
+            .declared_extensions()
             .get(identifier)
             .cloned()
     }
@@ -3554,12 +3667,7 @@ impl Router {
             .iter()
             .filter(|slot| include_server(&slot.id))
             .filter_map(|slot| {
-                let server = slot
-                    .inner
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                server
-                    .extensions()
+                slot.declared_extensions()
                     .get(crate::mcp_skills::EXTENSION)
                     .map(|settings| (slot.id.clone(), settings.clone()))
             })
@@ -4583,6 +4691,7 @@ impl Router {
                     return None;
                 }
                 *server = fresh;
+                slot.record_extensions(&server);
                 drop(server);
                 slot.generation.fetch_add(1, Ordering::AcqRel);
                 slot.tool_revision.fetch_add(1, Ordering::AcqRel);
@@ -10743,6 +10852,98 @@ for line in sys.stdin:
         router.maintain_supervisors();
         assert!(router.pending_statuses().is_empty());
         assert_eq!(slot.handle_calls.load(Ordering::Acquire), 0);
+    }
+
+    fn restored_skills(router: &Router) {
+        let mut declared = serde_json::Map::new();
+        declared.insert(crate::mcp_skills::EXTENSION.to_string(), json!({}));
+        router.restore_extensions("s", declared);
+    }
+
+    #[test]
+    fn revalidating_a_restored_declaration_never_starts_a_server_policy_turned_off() {
+        let _data = crate::registry::DataDirTestEnv::new("r3-revalidate-respects-policy");
+        let calls = Arc::new(AtomicU64::new(0));
+        let mut router = supervised_fixture(flaky_connect("s", 0, Arc::clone(&calls)));
+        restored_skills(&router);
+        router.policy.servers = Some(HashSet::new());
+        router.revalidate_restored_extensions(|_| true);
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "a turned-off server was started"
+        );
+        router.policy.servers = None;
+        router.revalidate_restored_extensions(|_| true);
+        assert!(wait_until(|| calls.load(Ordering::SeqCst) == 1));
+    }
+
+    #[test]
+    fn revalidating_a_restored_declaration_keeps_the_supervisors_backoff() {
+        let _data = crate::registry::DataDirTestEnv::new("r3-revalidate-keeps-backoff");
+        let calls = Arc::new(AtomicU64::new(0));
+        let router = supervised_fixture(flaky_connect("s", usize::MAX, Arc::clone(&calls)));
+        let slot = Arc::clone(&router.servers[0]);
+        slot.supervisor.as_ref().unwrap().lock().unwrap().backoff = ReconnectBackoff {
+            base: Duration::from_secs(300),
+            cap: Duration::from_secs(300),
+        };
+        restored_skills(&router);
+        // Stopped: revalidation starts it at once.
+        router.revalidate_restored_extensions(|_| true);
+        assert!(wait_until(|| slot.status().unwrap().failures == 1));
+        // The failed attempt was 20 seconds ago and the next is minutes away.
+        // A client's demand may cut that short; revalidation must not.
+        {
+            let mut state = slot.supervisor.as_ref().unwrap().lock().unwrap();
+            state.last_attempt = Instant::now() - Duration::from_secs(20);
+            state.next_attempt = Instant::now() + Duration::from_secs(280);
+        }
+        router.revalidate_restored_extensions(|_| true);
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "revalidation cut the backoff short"
+        );
+        // Once the backoff is over it retries.
+        slot.supervisor
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .next_attempt = Instant::now();
+        router.revalidate_restored_extensions(|_| true);
+        assert!(wait_until(|| calls.load(Ordering::SeqCst) == 2));
+    }
+
+    #[test]
+    fn discovery_ttl_backs_off_while_a_server_stays_unconfirmed_and_resets_on_change() {
+        let router = supervised_fixture(Arc::new(|| Ok(mock_server("s"))));
+        let slot = Arc::clone(&router.servers[0]);
+        restored_skills(&router);
+        let start = Instant::now();
+        let ttl = |after: u64| slot.unconfirmed_discovery_ttl(start + Duration::from_secs(after));
+        let seconds = |after| ttl(after).map(|ttl| ttl.as_secs());
+        assert_eq!(seconds(0), Some(5));
+        assert_eq!(seconds(4), Some(5));
+        assert_eq!(seconds(5), Some(10));
+        assert_eq!(seconds(12), Some(20));
+        assert_eq!(seconds(100), Some(160));
+        assert_eq!(seconds(10_000), Some(300));
+        // A new connection is a change: back to 5 seconds from then.
+        slot.generation.fetch_add(1, Ordering::AcqRel);
+        assert_eq!(seconds(10_001), Some(5));
+        assert_eq!(seconds(10_007), Some(10));
+        // Confirmed declarations need no early rediscovery.
+        slot.record_extensions(&mock_server("s"));
+        assert_eq!(ttl(10_008), None);
+        assert_eq!(
+            router.unconfirmed_discovery_ttl(|_| true),
+            None,
+            "a live connection's declarations are confirmed"
+        );
     }
 
     #[test]
