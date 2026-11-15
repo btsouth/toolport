@@ -3595,13 +3595,16 @@ impl Router {
             mrtr.is_some_and(|request| !request.is_empty()),
             ReplayPolicy::ReadOnly,
             SlotAccess::Shared,
-            |server| {
-                match server.mcp_skills_request(method, params.clone(), cancel.clone(), meta, mrtr)
-                {
-                    Ok(result) => Ok(Ok(result)),
-                    Err(TransportError::Rpc(error)) => Ok(Err(error)),
-                    Err(error) => Err(error),
-                }
+            |server| match server.mcp_skills_request(
+                method,
+                params.clone(),
+                cancel.clone(),
+                meta,
+                mrtr,
+            ) {
+                Ok(result) => Ok(Ok(result)),
+                Err(TransportError::Rpc(error)) => Ok(Err(error)),
+                Err(error) => Err(error),
             },
         )
     }
@@ -4944,7 +4947,11 @@ impl Router {
 
     /// Subscribe on a specific downstream server id with the address it uses,
     /// for an address the caller already resolved to one origin.
-    pub fn subscribe_resource_on_server(&self, server_id: &str, uri: &str) -> Result<Value, String> {
+    pub fn subscribe_resource_on_server(
+        &self,
+        server_id: &str,
+        uri: &str,
+    ) -> Result<Value, String> {
         let slot = self.authorized_slot(server_id)?;
         self.call_with_retry(
             &slot,

@@ -1207,7 +1207,9 @@ impl ResourceSubscriptionTable {
         let mut uris: Vec<String> = self
             .uri_owner
             .iter()
-            .filter(|(uri, owner)| owner.as_str() == producer && self.downstream_of(uri) == downstream)
+            .filter(|(uri, owner)| {
+                owner.as_str() == producer && self.downstream_of(uri) == downstream
+            })
             .map(|(uri, _)| uri.clone())
             .collect();
         uris.sort();
@@ -1241,8 +1243,7 @@ impl ResourceSubscriptionTable {
                 let downstream = self.downstream_of(uri);
                 let owner = self.uri_owner.remove(uri);
                 self.forget_downstream(uri);
-                return owner
-                    .filter(|owner| !self.shares_downstream(uri, owner, &downstream));
+                return owner.filter(|owner| !self.shares_downstream(uri, owner, &downstream));
             }
         }
         None
@@ -1297,7 +1298,9 @@ impl ResourceSubscriptionTable {
         let uris: Vec<String> = self
             .uri_owner
             .iter()
-            .filter(|(uri, uri_owner)| uri_owner.as_str() == owner && self.downstream_of(uri) == downstream)
+            .filter(|(uri, uri_owner)| {
+                uri_owner.as_str() == owner && self.downstream_of(uri) == downstream
+            })
             .map(|(uri, _)| uri.clone())
             .collect();
         for uri in uris {
@@ -8703,7 +8706,13 @@ fn handle_request_with_cancel(
                 Ok(mut result) => {
                     let owner = router.resource_server(uri);
                     if let Err(msg) = defend_resource_result(
-                        router, reg, client, allowed, owner, uri, &mut result,
+                        router,
+                        reg,
+                        client,
+                        allowed,
+                        owner,
+                        uri,
+                        &mut result,
                     ) {
                         return Some(error(id, -32602, &msg));
                     }
@@ -10699,7 +10708,11 @@ fn handle_resource_subscription(
     }
     // A skills address resolves exactly as a skills read does: one origin in
     // scope, its own address downstream, ambiguity refused.
-    let skills_origin = {
+    let skills_origin = if !conduit_lib::mcp_skills::is_skill_scheme(uri) {
+        // Every skills gateway address is `skill://`; another scheme keeps the
+        // ordinary resource rules.
+        Ok(None)
+    } else {
         let reg = state
             .registry
             .lock()

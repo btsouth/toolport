@@ -443,9 +443,15 @@ impl SkillsRequest<'_> {
         if kind == Kind::Directory && mcp_skills::declares_directory_read(settings) {
             let served = match knowledge.directory(server, uri) {
                 Some(served) => served,
-                None => match self.probe(server, "resources/directory/read", json!({ "uri": uri })) {
+                None => match self.probe(server, "resources/directory/read", json!({ "uri": uri }))
+                {
                     Ok(Ok(result)) => {
-                        knowledge.record_directory(server, uri, true, &CacheHint::from_result(&result));
+                        knowledge.record_directory(
+                            server,
+                            uri,
+                            true,
+                            &CacheHint::from_result(&result),
+                        );
                         true
                     }
                     Ok(Err(_)) => {
@@ -517,22 +523,29 @@ impl SkillsRequest<'_> {
                     prefixed: true,
                 })
             });
-        let declaring = router.mcp_skills_servers(|server| in_scope(server, self.allowed));
-        // Ordinary reads of other schemes must not pay for probes: only a
-        // server that already claims the address (a listed row or template,
-        // or a known skill) is asked about it.
+        // Ordinary reads of other schemes must not pay for probes, or wait on
+        // every server: only a declaring server that already claims the
+        // address (its listed row or template, or a known skill) is asked.
         let ask_all = prefixed.is_some() || is_skill_scheme(uri) || kind != Kind::File;
-        let listing = router.mcp_skills_knowledge().servers_listing(uri);
-        let resource_owner = router.resource_server(uri);
-        let ask: Vec<(String, Value)> = declaring
-            .iter()
-            .filter(|(server, _)| {
-                ask_all
-                    || resource_owner == Some(server.as_str())
-                    || listing.contains(server)
-            })
-            .cloned()
-            .collect();
+        let ask: Vec<(String, Value)> = if ask_all {
+            router.mcp_skills_servers(|server| in_scope(server, self.allowed))
+        } else {
+            let mut claimants = router.mcp_skills_knowledge().servers_listing(uri);
+            if let Some(owner) = router.resource_server(uri) {
+                if !claimants.iter().any(|server| server == owner) {
+                    claimants.push(owner.to_string());
+                }
+            }
+            claimants
+                .into_iter()
+                .filter(|server| in_scope(server, self.allowed))
+                .filter_map(|server| {
+                    router
+                        .server_extension_settings(&server, mcp_skills::EXTENSION)
+                        .map(|settings| (server, settings))
+                })
+                .collect()
+        };
         let answers = self.answers(&ask, uri, kind);
         let mut owners: Vec<Origin> = Vec::new();
         let mut silent: Vec<String> = Vec::new();
@@ -570,8 +583,7 @@ impl SkillsRequest<'_> {
         match (prefixed, owners.len()) {
             (Some(origin), 0) => Resolution::One(origin),
             (Some(origin), _) => {
-                let mut candidates =
-                    vec![mcp_skills::raw_uri(&origin.server, &origin.original)];
+                let mut candidates = vec![mcp_skills::raw_uri(&origin.server, &origin.original)];
                 candidates.extend(owners.iter().map(address));
                 Resolution::Ambiguous(ambiguous(self.id.clone(), &candidates, &[]))
             }
@@ -775,7 +787,10 @@ fn list_skills(request: SkillsRequest<'_>) -> Value {
             }
         });
     }
-    success(id, cacheable_for_upstream(result, hint, request.cache_scoped))
+    success(
+        id,
+        cacheable_for_upstream(result, hint, request.cache_scoped),
+    )
 }
 
 fn get_skill(request: SkillsRequest<'_>) -> Value {
@@ -797,10 +812,12 @@ fn get_skill(request: SkillsRequest<'_>) -> Value {
             };
             let hint = CacheHint::from_result(&result);
             if skill.get("uri") == Some(&json!(original)) {
-                request
-                    .router
-                    .mcp_skills_knowledge()
-                    .record_get(&server, &original, Some(&skill), &hint);
+                request.router.mcp_skills_knowledge().record_get(
+                    &server,
+                    &original,
+                    Some(&skill),
+                    &hint,
+                );
             }
             mcp_skills::expose_skill_entry_in(&server, &mut skill, raw);
             success(
@@ -880,8 +897,12 @@ pub(super) fn read_skill_file(request: SkillsRequest<'_>) -> Option<Value> {
         Resolution::Ambiguous(response) => return Some(response),
     };
     let skill_file = !origin.settings.is_null()
-        && request.answer(&origin.server, &origin.settings, &origin.original, Kind::File)
-            == Answer::Serves;
+        && request.answer(
+            &origin.server,
+            &origin.settings,
+            &origin.original,
+            Kind::File,
+        ) == Answer::Serves;
     if skill_file {
         Some(read_verbatim(&request, &uri, origin))
     } else {
@@ -916,7 +937,10 @@ fn read_verbatim(request: &SkillsRequest<'_>, uri: &str, origin: Origin) -> Valu
     integrity::label_untrusted_result(&server, &mut result);
     mcp_skills::expose_read_result(&server, &mut result, raw);
     let hint = CacheHint::from_result(&result);
-    success(id, cacheable_for_upstream(result, hint, request.cache_scoped))
+    success(
+        id,
+        cacheable_for_upstream(result, hint, request.cache_scoped),
+    )
 }
 
 /// An ordinary resource at a skills-namespace address, read from its origin
@@ -970,7 +994,10 @@ fn read_ordinary(request: &SkillsRequest<'_>, origin: Origin) -> Value {
         mcp_skills::expose_read_result(&server, &mut result, raw);
     }
     let hint = CacheHint::from_result(&result);
-    success(id, cacheable_for_upstream(result, hint, request.cache_scoped))
+    success(
+        id,
+        cacheable_for_upstream(result, hint, request.cache_scoped),
+    )
 }
 
 /// Why a skill file read must be refused, if it must. Runs the detectors on a
@@ -1062,7 +1089,11 @@ pub(super) fn completion_target(
         if let Some((server, original)) = &prefixed {
             candidates.push(mcp_skills::raw_uri(server, original));
         }
-        candidates.extend(literal.iter().map(|server| mcp_skills::expose_uri(server, uri)));
+        candidates.extend(
+            literal
+                .iter()
+                .map(|server| mcp_skills::expose_uri(server, uri)),
+        );
         Err(format!(
             "several servers publish this address; use one of: {}",
             candidates

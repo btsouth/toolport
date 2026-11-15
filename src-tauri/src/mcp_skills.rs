@@ -548,7 +548,9 @@ fn path_start(uri: &str) -> usize {
     match uri.find("://") {
         Some(at) => {
             let after = at + 3;
-            uri[after..].find('/').map_or(uri.len(), |slash| after + slash)
+            uri[after..]
+                .find('/')
+                .map_or(uri.len(), |slash| after + slash)
         }
         None => uri.find(':').map_or(0, |colon| colon + 1),
     }
@@ -595,7 +597,8 @@ pub fn skill_serves(entry: &Value, skill_md: &str, uri: &str, kind: Kind) -> boo
         Kind::File => files.contains(&uri),
         Kind::Directory => {
             let prefix = format!("{uri}/");
-            skill_md == format!("{uri}/SKILL.md") || files.iter().any(|file| file.starts_with(&prefix))
+            skill_md == format!("{uri}/SKILL.md")
+                || files.iter().any(|file| file.starts_with(&prefix))
         }
     }
 }
@@ -697,7 +700,11 @@ pub fn new_walk() -> u64 {
 fn touch(walk: u64) -> std::sync::MutexGuard<'static, HashMap<u64, Walk>> {
     let mut all = walks();
     let now = Instant::now();
-    all.retain(|_, state| state.touched.is_some_and(|at| now.duration_since(at) < WALK_IDLE));
+    all.retain(|_, state| {
+        state
+            .touched
+            .is_some_and(|at| now.duration_since(at) < WALK_IDLE)
+    });
     if !all.contains_key(&walk) && all.len() >= MAX_WALKS {
         if let Some(oldest) = all
             .iter()
@@ -714,9 +721,11 @@ fn touch(walk: u64) -> std::sync::MutexGuard<'static, HashMap<u64, Walk>> {
 /// Record that the walk is about to follow `server`'s `cursor`. False when
 /// it already followed it: the server's cursors repeat or cycle.
 pub fn follow_cursor(walk: u64, server: &str, cursor: &str) -> bool {
-    touch(walk)
-        .get_mut(&walk)
-        .is_some_and(|state| state.cursors.insert((server.to_string(), cursor.to_string())))
+    touch(walk).get_mut(&walk).is_some_and(|state| {
+        state
+            .cursors
+            .insert((server.to_string(), cursor.to_string()))
+    })
 }
 
 /// Record that the walk returned `server`'s skill `uri`. False when it
@@ -882,10 +891,7 @@ mod tests {
             },
             ListPosition::After("zeta".to_string()),
         ] {
-            let cursor = ListCursor {
-                walk: 42,
-                position,
-            };
+            let cursor = ListCursor { walk: 42, position };
             assert_eq!(ListCursor::decode(&cursor.encode()), Some(cursor));
         }
         for bad in ["", "not-a-cursor", "eyJ2IjoyLCJ3IjoxfQ", "eyJ2IjoxfQ"] {
@@ -960,22 +966,100 @@ mod tests {
     }
 
     const ID_PIECES: &[&str] = &[
-        "a", "github", "docs", "victim", "attacker", "B", "Docs", "-", "_", "_62", "_4d", ".",
-        ".raw", "raw", "/", ":", "@", "%", "%2f", "%2F", " ", "\t", "\n", "\u{0}", "\\", "é",
-        "🙂", "а", "xn--bcher-kva", "0", "9", "~", "?", "#",
+        "a",
+        "github",
+        "docs",
+        "victim",
+        "attacker",
+        "B",
+        "Docs",
+        "-",
+        "_",
+        "_62",
+        "_4d",
+        ".",
+        ".raw",
+        "raw",
+        "/",
+        ":",
+        "@",
+        "%",
+        "%2f",
+        "%2F",
+        " ",
+        "\t",
+        "\n",
+        "\u{0}",
+        "\\",
+        "é",
+        "🙂",
+        "а",
+        "xn--bcher-kva",
+        "0",
+        "9",
+        "~",
+        "?",
+        "#",
     ];
 
     const SCHEMES: &[&str] = &[
-        "skill://", "SKILL://", "Skill://", "sKiLl://", "skill:/", "skill:", "skill:\\\\",
-        "skill:///", "sk%69ll://", "skill%3A//", "skill%3a%2f%2f", " skill://", "\tskill://",
-        "\u{0}skill://", "github://", "GitHub://", "file:///", "urn:", "", "skill//", "skill",
+        "skill://",
+        "SKILL://",
+        "Skill://",
+        "sKiLl://",
+        "skill:/",
+        "skill:",
+        "skill:\\\\",
+        "skill:///",
+        "sk%69ll://",
+        "skill%3A//",
+        "skill%3a%2f%2f",
+        " skill://",
+        "\tskill://",
+        "\u{0}skill://",
+        "github://",
+        "GitHub://",
+        "file:///",
+        "urn:",
+        "",
+        "skill//",
+        "skill",
     ];
 
     const PATH_PIECES: &[&str] = &[
-        "victim", "attacker", "x", "SKILL.md", "skill.md", "references", "GUIDE.md", "..", ".",
-        "", "/", "//", "\\", "%2F", "%2f", "%2e%2e", "user@host:80", "host:443", "a.raw",
-        "_62", "B", "ålpha", "xn--bcher-kva", " ", "\t", "\r\n", "\u{7f}", "?q=1", "#frag",
-        "skill://victim", "SKILL://victim/x", "%00", "🙂",
+        "victim",
+        "attacker",
+        "x",
+        "SKILL.md",
+        "skill.md",
+        "references",
+        "GUIDE.md",
+        "..",
+        ".",
+        "",
+        "/",
+        "//",
+        "\\",
+        "%2F",
+        "%2f",
+        "%2e%2e",
+        "user@host:80",
+        "host:443",
+        "a.raw",
+        "_62",
+        "B",
+        "ålpha",
+        "xn--bcher-kva",
+        " ",
+        "\t",
+        "\r\n",
+        "\u{7f}",
+        "?q=1",
+        "#frag",
+        "skill://victim",
+        "SKILL://victim/x",
+        "%00",
+        "🙂",
     ];
 
     fn random_id(rng: &mut Rng) -> String {
