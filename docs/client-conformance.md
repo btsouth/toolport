@@ -77,30 +77,66 @@ own SKILL.md files.
   how those versions negotiate extensions. `skills/list`, `skills/get` and
   `resources/directory/read` are answered on every version. Servers that declare it
   over a handshake connection are relayed too.
-- Skill identity is the pair of server and URI. Every `skill://` URI from a
-  declaring server is exposed as `skill://<server>/<original authority and path>`
-  in skill entries, `resources/list`, `resources/templates/list`, directory reads and
-  read results. Characters outside `a-z`, `0-9` and `-` in the server id are written
-  as `_` plus two hex digits, so `My_Server` becomes `_4dy_5f_53erver`. The skill name
-  stays the last path segment, and relative links inside a skill resolve as before.
+- Capability negotiation does not race the first connect. Each server's extension
+  declarations are saved with its cached catalog (and dropped with it when the
+  server's launch settings change), so a restart advertises them at once. A server
+  with nothing saved yet (first run, a new server) gets up to 2 seconds, in
+  parallel with the others in scope, before `initialize` or `server/discover`
+  answers; a server that is slower or never connects does not hold it longer.
+  While a server's declarations are still unknown, `server/discover` carries a
+  5 second `ttlMs` so a modern client discovers again soon. A handshake session
+  cannot be told about a change: if the extension appears later it is still
+  served to a client that asks, and if it was advertised and every declaring
+  server goes away, `skills/list` answers an empty listing instead of method not
+  found.
+- Skill identity is the pair of server and URI. Every skill address from a
+  declaring server is exposed under that server in skill entries, manifests,
+  `resources/list`, `resources/templates/list`, directory reads, read results,
+  subscriptions, update notifications and completions. A `skill://` address
+  becomes `skill://<server>/<original authority and path>`; any other scheme or
+  spelling (`github://...`, `SKILL://...`, `skill:/x`) becomes
+  `skill://<server>.raw/<original address>`. Characters outside `a-z`, `0-9` and
+  `-` in the server id are written as `_` plus two hex digits, so `My_Server`
+  becomes `_4dy_5f_53erver`. The skill name stays the segment before `SKILL.md`,
+  and relative links inside a skill resolve as before.
 - The server is decoded from the URI on every request and checked against the
-  client's profile and token scope before anything is sent. A URI naming a server
-  outside the scope is answered as not found.
-- An unprefixed `skill://` URI, such as an absolute link inside a skill file, works
-  when exactly one server in scope serves it. When several do, the error lists the
-  prefixed URIs in `error.data.candidates`. Toolport never picks one.
-- Skill files are delivered byte for byte, so the published `digest` and `size`
-  match. PII masking does not apply to them. A read is refused only when the file
-  forges Toolport's own voice (text like `[Toolport: ...`) or block mode would block
-  it as a high-confidence injection. The error names the server, the file and the
-  reason, and the refusal is recorded in the security log. Frontmatter strings other
-  than `name` are neutralized in listings, and entries carry
-  `_meta["app.toolport/provenance"]`.
-- `skills/list` merges every server into one unpaginated listing. A server that
-  fails is skipped, and a partial listing caps `ttlMs` at 5 seconds.
-- Limits: skill URIs under other schemes are not namespaced, so the same such URI
-  from two servers keeps the first server's entry. Resource subscriptions and
-  completions use the original URIs.
+  client's profile and token scope before anything is sent. Only the canonical
+  form decodes: no uppercase, percent-encoding, userinfo, port or non-ASCII in the
+  server part. A URI naming a server outside the scope is answered as not found.
+- An address resolves only when exactly one origin (server and address) in scope
+  serves it. That covers original addresses, such as an absolute link inside a
+  skill file, and gateway addresses too: if a server literally serves
+  `skill://alpha/x/SKILL.md` and `alpha` is also a server, the address is
+  ambiguous. Toolport never picks one; the error lists an unambiguous address for
+  each origin in `error.data.candidates` (the `.raw` form names a server's own
+  address exactly), and requests made with a `.raw` address get results in that
+  form. Whether a server serves an address comes from the server: its listing
+  entries and its `skills/get` answer for each `SKILL.md` that could own the
+  address, so unlisted skills and the files of dynamic skills resolve. A partial
+  listing never counts as proof that a server lacks something. Servers are asked
+  concurrently under their usual timeouts and each answer is kept for the
+  server's TTL (5 seconds when it gives none). A server that cannot be reached
+  makes an original address ambiguous (`error.data.unverified`) but not a
+  gateway address.
+- Skill files, in any scheme, are delivered byte for byte, so the published
+  `digest` and `size` match. PII masking does not apply to them. A read is
+  refused only when the file forges Toolport's own voice (text like
+  `[Toolport: ...`) or block mode would block it as a high-confidence injection.
+  The error names the server, the file and the reason, and the refusal is
+  recorded in the security log. An ordinary resource at a skills address keeps
+  the usual masking and content defense. Frontmatter strings other than `name`
+  are neutralized in listings, and entries carry `_meta["app.toolport/provenance"]`.
+- `skills/list` is paginated: each page is at most one upstream page, and the
+  opaque `nextCursor` carries the server and its own cursor, so nothing is cut
+  off however large the fleet is. A server that fails is skipped, and a server
+  whose cursors repeat ends its listing with a logged warning; such a page lists
+  them in `_meta["app.toolport/partialListing"]` and caps `ttlMs` at 5 seconds.
+- Subscriptions (`resources/subscribe`, `resources/unsubscribe` and
+  `subscriptions/listen`) resolve skill addresses the same way and subscribe on
+  the origin with its own address; `notifications/resources/updated` comes back
+  under the address each client subscribed to. A completion on a gateway
+  template goes to its origin, and skill addresses in its values come back in
+  gateway form.
 
 ## Tool name budgets
 
