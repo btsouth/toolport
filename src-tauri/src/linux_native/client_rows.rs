@@ -454,6 +454,13 @@ pub(super) fn client_row(
             // The access menu and ⋮ stay side by side on one line.
             let menus = gtk::Box::new(gtk::Orientation::Horizontal, 8);
             let scope = client_scope_menu(client.clone(), page.clone());
+            // A joined client uses the carrier's access settings.
+            scope.set_sensitive(
+                !client
+                    .detected
+                    .as_ref()
+                    .is_some_and(|d| d.shared.as_ref().is_some_and(|shared| shared.joined)),
+            );
             menus.append(&scope);
             menus.append(&connected_client_actions_menu(client.clone(), page.clone()));
             controls.append(&menus);

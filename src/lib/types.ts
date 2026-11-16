@@ -71,6 +71,9 @@ export interface DetectedClient {
   unconfirmedServers?: McpServer[];
   /** Connection keys of `unconfirmedServers`, as review items carry them. */
   unconfirmedKeys?: string[];
+  /** One Toolport entry shared through one config file: `joined` uses the entry
+   * `with` names; otherwise `with` lists the clients that stay on it. */
+  shared?: { joined: boolean; with: string };
 }
 
 /** A T3 Code instance that uses a client row (src-tauri/src/clients/t3code.rs). */
@@ -135,6 +138,8 @@ export interface ClientSetupReview {
   gatewaySettings?: string[];
   /** Reading this review asked to unlock the keyring and the ask was dismissed. */
   keyringAsked?: boolean;
+  /** Set when this Connect uses another client's entry in a shared file. */
+  sharedNotice?: string;
 }
 
 export interface MigrateResult {

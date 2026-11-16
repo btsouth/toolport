@@ -639,11 +639,19 @@ async fn install_gateway(
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .client_managed_entries
             .clone();
+        let update = |change: &dyn Fn(&mut Registry)| {
+            write_registry(state.inner(), |registry| {
+                change(registry);
+                Ok(())
+            })
+            .map(|(registry, ())| registry)
+        };
         crate::registry_controller::connect_client_stdio_with(
             &client_id,
             profile.as_deref(),
             force.unwrap_or(false),
             &managed,
+            &update,
             |managed_entry| {
                 write_registry(state.inner(), |registry| {
                     Ok(crate::registry_controller::apply_client_stdio_update(
@@ -5939,6 +5947,7 @@ mod tests {
             error: None,
             claude_profile: None,
             t3_code: Vec::new(),
+            shared: None,
         }
     }
 
