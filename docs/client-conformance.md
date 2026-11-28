@@ -23,7 +23,7 @@ capabilities do not establish the model-session client's capabilities.
 
 Profiles with a captured `initialize` are replayed: Claude Code, Codex, Cursor,
 OpenCode, Gemini CLI, Qwen Code, Kilo Code, Hermes, Factory Droid, Grok Build,
-Continue, Kimi Code, Oh My Pi, Pi, Junie and the 2026-10-18 captures. Clients
+Continue, Kimi Code, Oh My Pi, Pi, Junie, CodeBuddy Code and the 2026-10-18 captures. Clients
 captured only through sessionless `server/discover` (Copilot CLI, Crush, Goose,
 Devin CLI, and Claude Code since 2.1.309) keep their record in `discover` and get
 the synthetic baseline. Health commands may only initialize or ping, so their

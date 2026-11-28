@@ -67,6 +67,7 @@ pub(super) fn is_client_path_key(key: &str) -> bool {
             | "PI_CONFIG_DIR"
             | "OMP_PROFILE"
             | "PI_PROFILE"
+            | "CODEBUDDY_CONFIG_DIR"
     )
 }
 

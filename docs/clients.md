@@ -41,6 +41,7 @@ below for you, so you never have to edit these by hand.
 | Command Code            | `~/.commandcode/mcp.json`                                                                                                                                                    | JSON (`mcpServers`)                |
 | WorkBuddy               | `~/.workbuddy/mcp.json`                                                                                                                                                      | JSON (`mcpServers`)                |
 | WorkBuddy AI            | `~/.workbuddy-ai/mcp.json`                                                                                                                                                   | JSON (`mcpServers`)                |
+| CodeBuddy Code          | `~/.codebuddy/.mcp.json` (or `~/.codebuddy/mcp.json`, `~/.codebuddy.json`, `CODEBUDDY_CONFIG_DIR`)                                                                           | JSONC (`mcpServers`)               |
 | Tabnine Agent           | `~/.tabnine/mcp_servers.json`                                                                                                                                                | JSON (`mcpServers`)                |
 | Tabnine CLI             | `~/.tabnine/agent/settings.json`                                                                                                                                             | JSON (`mcpServers`)                |
 | Zed                     | `~/.config/zed/settings.json`                                                                                                                                                | JSON (`context_servers`)           |
@@ -363,8 +364,23 @@ afterward. When the file existed before Connect and has not changed since,
 Disconnect puts it back byte for byte; edits you made in between are kept and
 merged.
 Toolport never creates either folder. Per-project `.workbuddy/mcp.json` files are
-left alone. WorkBuddy is a separate product from CodeBuddy Code, which reads
-`~/.codebuddy/.mcp.json`.
+left alone. WorkBuddy is a separate product from CodeBuddy Code, which Toolport
+lists as its own client (see below).
+
+### CodeBuddy Code setup
+
+CodeBuddy Code (the `codebuddy` CLI) keeps its user MCP servers under `mcpServers`
+in `~/.codebuddy/.mcp.json`, under `%USERPROFILE%` on Windows. When that file does
+not exist, CodeBuddy reads `~/.codebuddy/mcp.json` or else `~/.codebuddy.json`, and
+Toolport edits whichever of those you already have instead of starting a second
+file. `CODEBUDDY_CONFIG_DIR` moves all three into the folder it names. CodeBuddy
+Code is found when its folder or one of these files exists.
+
+The file may contain comments and trailing commas. Connect adds one `toolport`
+entry and keeps your comments, other servers and settings, including the
+per-project entries in `~/.codebuddy.json`; restart CodeBuddy afterward. When the
+file has not changed since Connect, Disconnect puts it back byte for byte.
+Project `.mcp.json` files are left alone.
 
 ### Tabnine Agent setup
 
