@@ -818,8 +818,23 @@ fn http_client_memory_failure_does_not_stop_other_clients_and_scope_stays_enforc
 }
 
 #[test]
-fn code_mode_default_is_hidden_and_refused_without_override() {
+fn code_mode_default_lists_and_executes_without_override() {
     let mut gateway = Gateway::configured_with_code_mode(|_, _| {}, None, false);
+    let listed = gateway.request("tools/list", json!({}));
+    assert!(listed["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|tool| tool["name"] == "toolport_run_script"));
+    let allowed = gateway.run(json!({"script": "return 42;"}));
+    assert_eq!(allowed["isError"], false, "{allowed}");
+    assert_eq!(allowed["structuredContent"]["result"], 42);
+}
+
+#[test]
+fn code_mode_opt_out_is_hidden_and_refused_without_override() {
+    let mut gateway =
+        Gateway::configured_with_code_mode(|reg, _| reg.code_mode = false, None, false);
     let listed = gateway.request("tools/list", json!({}));
     assert!(!listed["result"]["tools"]
         .as_array()

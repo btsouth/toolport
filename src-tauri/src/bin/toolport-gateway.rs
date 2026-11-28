@@ -15378,8 +15378,8 @@ impl HostState {
 
     /// The host's Code Mode switch (the `toolport_run_script` meta-tool in every mode).
     ///
-    /// Policy: off by default via the registry's `code_mode` field (Advanced Settings
-    /// switch, synced into this host's flag). Code mode runs agent-supplied JS and is not a
+    /// Policy: on by default via the registry's `code_mode` field (Advanced Settings
+    /// switch, synced into this host's flag; `"codeMode": false` opts out). Code mode runs agent-supplied JS and is not a
     /// security boundary; each host call still passes the same scope / human-approval gates
     /// as `toolport_call_tool`. `TOOLPORT_CODE_MODE=1` (or legacy `CONDUIT_CODE_MODE`) still
     /// force-enables for power users and tests.
@@ -31741,16 +31741,13 @@ mod tests {
     }
 
     #[test]
-    fn code_mode_defaults_off_and_preserves_explicit_v1_values() {
-        // Keep explicit v1 values until the v2 migration. Only absent values
-        // and newly created registries default off.
-        assert!(!Registry::default().code_mode);
+    fn code_mode_defaults_on_and_preserves_explicit_values() {
+        // Absent values and newly created registries default on; an explicit
+        // `"codeMode": false` opt-out always stays off.
+        assert!(Registry::default().code_mode);
         let minimal = r#"{"version":1,"servers":[],"profiles":[]}"#;
         let parsed: Registry = serde_json::from_str(minimal).unwrap();
-        assert!(
-            !parsed.code_mode,
-            "missing codeMode field should default false"
-        );
+        assert!(parsed.code_mode, "missing codeMode field should default true");
         let explicit_off: Registry =
             serde_json::from_str(r#"{"version":1,"servers":[],"profiles":[],"codeMode":false}"#)
                 .unwrap();
@@ -51293,8 +51290,12 @@ mod tests {
     #[test]
     fn discovery_surface_token_measurement() {
         let _env = DataDirTestEnv::new("discovery-token-cost");
+        // Measures the surface with Code Mode off, so the fixture opts out explicitly.
         let host = dispatch_host(false);
-        let reg = Registry::default();
+        let reg = Registry {
+            code_mode: false,
+            ..Registry::default()
+        };
         let router = Router::new();
         // A fixed small eager-client fixture. This is serialized MCP catalog cost,
         // not the prompt cost after a vendor's own deferral or caching.

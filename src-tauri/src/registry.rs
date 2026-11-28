@@ -1356,13 +1356,14 @@ pub struct Registry {
     pub legacy_lazy_discovery: bool,
     /// Server-side "code mode": advertise the `toolport_run_script` meta-tool so an
     /// agent can orchestrate many downstream tool calls in one sandboxed JS script (a single
-    /// round-trip). Off by default: each in-script call still hits the same
-    /// scope / approval gates as `toolport_call_tool`, and Settings is the kill switch.
+    /// round-trip). On by default: each in-script call still hits the same scope,
+    /// approval, content-defense and redaction gates as `toolport_call_tool`, and
+    /// Settings is the kill switch.
     /// Code mode is not a security boundary (agent-supplied JS). Shared/HTTP multi-tenant
     /// operators who do not want the surface can turn it off in Settings or set
     /// `"codeMode": false` in the registry. `TOOLPORT_CODE_MODE=1` (legacy
     /// `CONDUIT_CODE_MODE`) still force-enables regardless of the toggle.
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub code_mode: bool,
     /// Replace PII in tool results with stable pseudonyms before they reach the model,
     /// re-hydrating them on the way back out (SBS-346). OFF by default: it rewrites tool
@@ -1731,7 +1732,7 @@ impl Default for Registry {
             legacy_lazy_discovery: false,
             gateway_instructions: None,
             discovery_mode: None,
-            code_mode: false,
+            code_mode: true,
             block_on_injection: false,
             injection_block_exempt: HashMap::new(),
             live_inspect: false,

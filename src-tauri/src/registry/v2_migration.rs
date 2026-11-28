@@ -90,8 +90,7 @@ pub(super) fn migrate_v1_to_v2(
     if !kept.is_empty() {
         registry.insert("keptV1Safety".to_string(), Value::Object(kept));
     }
-    // Code Mode keeps the 1.x choice; 1.x had it on unless turned off. New
-    // installs start with it off.
+    // Code Mode keeps the 1.x choice; 1.x had it on unless turned off.
     let code_mode = registry
         .get("codeMode")
         .and_then(Value::as_bool)

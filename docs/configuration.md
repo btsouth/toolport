@@ -39,7 +39,8 @@ written automatically when you connect:
 - `TOOLPORT_GATEWAY_TOPOLOGY` - retired in 2.0. A `legacy` value is ignored and
   recorded once at gateway startup.
 - `TOOLPORT_CODE_MODE=1` - force-enable code mode (`toolport_run_script`) even if Settings
-  has it off. Code mode is **off by default**; opt in under Settings > Tools. Each
+  has it off. Code mode is **on by default**; turn it off under Settings > Tools or with
+  `"codeMode": false` in the registry. Each
   in-script tool call still respects profile scope and human approval; code mode is not a
   security boundary.
 
