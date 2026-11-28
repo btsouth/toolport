@@ -31747,7 +31747,10 @@ mod tests {
         assert!(Registry::default().code_mode);
         let minimal = r#"{"version":1,"servers":[],"profiles":[]}"#;
         let parsed: Registry = serde_json::from_str(minimal).unwrap();
-        assert!(parsed.code_mode, "missing codeMode field should default true");
+        assert!(
+            parsed.code_mode,
+            "missing codeMode field should default true"
+        );
         let explicit_off: Registry =
             serde_json::from_str(r#"{"version":1,"servers":[],"profiles":[],"codeMode":false}"#)
                 .unwrap();
