@@ -35,6 +35,20 @@ use serde_json::Value;
 
 /// Secrets shorter than this (in chars) are redacted only as a whole token.
 pub const SHORT_SECRET_CHARS: usize = 6;
+/// Values shorter than this (trimmed, in chars) are never redacted from logs:
+/// a 1 to 3 character value such as `PYTHONUTF8=1` would otherwise scrub every
+/// timestamp and loopback address. Four characters (a PIN) still are, as
+/// whole tokens. Backup redaction keeps its exact match at any length.
+pub const MIN_LOG_REDACT_CHARS: usize = 4;
+
+fn below_log_floor(value: &str) -> bool {
+    value.trim().chars().count() < MIN_LOG_REDACT_CHARS
+}
+
+/// `server/key` of registered values under [`MIN_LOG_REDACT_CHARS`], named
+/// (never shown) in the status notes.
+static BELOW_FLOOR: Mutex<std::collections::BTreeSet<String>> =
+    Mutex::new(std::collections::BTreeSet::new());
 /// Fewest digits a numeric secret needs before a JSON number equal to it is
 /// replaced (see [`Matcher::numeric_secret`]).
 pub const MIN_NUMERIC_SECRET_DIGITS: usize = 6;
@@ -2790,7 +2804,7 @@ pub fn register_whole(owner: &str, key: &str, value: &str) {
 }
 
 fn add(scope: &Scope, id: &str, name: &str, value: &str) -> bool {
-    if value.trim().is_empty() {
+    if value.trim().is_empty() || below_log_floor(value) {
         return false;
     }
     let triple = (id.to_string(), name.to_string(), value.to_string());
@@ -2836,6 +2850,16 @@ fn add(scope: &Scope, id: &str, name: &str, value: &str) -> bool {
 /// fields, and a URL registers its password and secret-named query values.
 pub fn register(owner: &str, key: &str, value: &str) {
     if value.trim().is_empty() {
+        return;
+    }
+    // Checked before any derived form (`Bearer <value>`, base64, hex, JSON).
+    if below_log_floor(value) {
+        if !owner.starts_with("__toolport_internal__") {
+            BELOW_FLOOR
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(format!("{owner}/{key}"));
+        }
         return;
     }
     let scope = scope_now();
@@ -4786,6 +4810,18 @@ pub fn status_notes() -> Vec<String> {
             short_numbers.join(", ")
         ));
     }
+    let tiny: Vec<String> = BELOW_FLOOR
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .cloned()
+        .collect();
+    if !tiny.is_empty() {
+        notes.push(format!(
+            "secret(s) shorter than {MIN_LOG_REDACT_CHARS} characters are not redacted in logs (they would match timestamps and addresses): {} (server/key). Use a longer value where the service allows it.",
+            tiny.join(", ")
+        ));
+    }
     if !short.is_empty() {
         notes.push(format!(
             "secret(s) shorter than {SHORT_SECRET_CHARS} characters are redacted only as whole words, so a copy run into other text may be logged: {} (server/key). Use a longer value where the service allows it.",
@@ -4822,6 +4858,10 @@ static SCRUBBED: std::sync::LazyLock<Mutex<std::collections::HashMap<Scope, usiz
 /// every other scrub of the directory. An error means a log may still hold the
 /// value; the caller keeps it recoverable until a later scrub succeeds.
 pub fn scrub_value_now(owner: &str, key: &str, value: &str) -> Result<(), String> {
+    // Never redacted, so there is nothing to scrub and nothing to retire.
+    if below_log_floor(value) {
+        return Ok(());
+    }
     register(owner, key, value);
     let Some(dir) = scrub_dir_now() else {
         return Ok(());
@@ -5225,6 +5265,34 @@ mod tests {
         assert_eq!(obj.len(), 3);
         assert!(obj.contains_key("[secret:KEY]") && obj.contains_key("[secret:KEY]#2"));
         assert!(!keyed.to_string().contains("abc123456"));
+    }
+
+    #[test]
+    fn values_under_four_characters_never_reach_log_redaction() {
+        let _lock = crate::registry::data_dir_test_lock();
+        let dir = std::env::temp_dir().join(format!("tp-floor-{}", std::process::id()));
+        let _data = crate::registry::DataDirOverride::set(&dir);
+        register("floor-srv", "PYTHONUTF8", "1");
+        register("floor-srv", "SHORT", " ab ");
+        register("floor-srv", "AUTH", "Bearer xy");
+        register("floor-srv", "PIN", "4821");
+        let line = "2026-11-28T04:04:1.050Z 127.0.0.1:50672 ab xy pin 4821 x48211";
+        let redacted = redact_log_text(line);
+        assert!(
+            redacted.contains("2026-11-28T04:04:1.050Z 127.0.0.1:50672 ab xy"),
+            "{redacted}"
+        );
+        assert!(!redacted.contains(" 4821 "), "{redacted}");
+        assert!(redacted.contains("x48211"), "{redacted}");
+        // Never redacted, so never kept for a later cleanup either.
+        assert_eq!(scrub_value_now("floor-srv", "PYTHONUTF8", "1"), Ok(()));
+        let notes = status_notes().join("\n");
+        assert!(notes.contains("floor-srv/PYTHONUTF8"), "{notes}");
+        assert!(
+            notes.contains("shorter than 4 characters are not redacted"),
+            "{notes}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

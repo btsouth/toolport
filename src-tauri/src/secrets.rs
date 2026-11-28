@@ -1635,6 +1635,46 @@ mod platform {
         result
     }
 
+    /// Every unlocked copy of one backup item, never prompting. Duplicate
+    /// items (two collections, an older race) are all returned instead of
+    /// failing as ambiguous; `Locked` only when none is readable.
+    #[cfg_attr(test, allow(dead_code))]
+    pub fn get_backup_secret_candidates(
+        server_id: &str,
+        key: &str,
+    ) -> Result<Vec<String>, super::BackupSecretError> {
+        use super::BackupSecretError as State;
+        if !BACKUP_BATCH.with(|slot| slot.borrow().is_some()) {
+            return with_backup_batch(|| get_backup_secret_candidates(server_id, key));
+        }
+        let account = account(server_id, key);
+        with_backup_service(|service| {
+            let entries = service
+                .search_items(std::collections::HashMap::from([
+                    ("service", SERVICE),
+                    ("username", account.as_str()),
+                ]))
+                .map_err(|error| classify(&error))?;
+            if entries.unlocked.is_empty() && !entries.locked.is_empty() {
+                return Err(State::Locked);
+            }
+            let mut values = Vec::new();
+            for item in &entries.unlocked {
+                backup_deadline()?;
+                let Ok(bytes) = item.get_secret() else {
+                    continue;
+                };
+                if let Some(text) = String::from_utf8(bytes)
+                    .ok()
+                    .and_then(|text| super::line_safe::decode(text).ok())
+                {
+                    values.push(text);
+                }
+            }
+            Ok(values)
+        })
+    }
+
     /// Re-store, encoded, each of the `damaged` items (found in an
     /// unencrypted keyring file) that is unlocked at its path and whose live
     /// value a key file line cannot carry: a line break breaks the whole
@@ -3068,6 +3108,8 @@ impl BackupSecretError {
             1326 => Self::AuthenticationFailed,
             1168 => Self::Missing,
             13 => Self::Corrupt,
+            // ERROR_NO_SUCH_LOGON_SESSION (SSH, S4U): may work later.
+            1312 => Self::Unavailable,
             _ => Self::Unavailable,
         }
     }
@@ -3089,6 +3131,62 @@ pub(crate) fn backup_secret_status(
             .map_err(|_| BackupSecretError::Unavailable);
     }
     platform::get_backup_secret_status(owner.as_str(), key)
+}
+
+/// Whether the headless `TOOLPORT_SECRET_KEY` file vault holds every secret.
+#[cfg_attr(test, allow(dead_code))]
+pub(crate) fn file_vault_active() -> bool {
+    file::active()
+}
+
+/// Every readable copy of a client backup vault item (its root key), never
+/// asking to unlock. Linux returns duplicate items instead of `Ambiguous`.
+#[cfg_attr(target_os = "windows", allow(dead_code))]
+pub(crate) fn backup_key_candidates(
+    server_id: &str,
+    key: &str,
+) -> Result<Vec<String>, BackupSecretError> {
+    if server_id == INTERNAL_SERVER_ID {
+        return Err(BackupSecretError::AccessDenied);
+    }
+    let owner = crate::local_auth::owner(server_id).map_err(|_| BackupSecretError::AccessDenied)?;
+    if locked_store::locked() {
+        return Err(BackupSecretError::Locked);
+    }
+    if file::active() {
+        return file::get_secret_result(owner.as_str(), key)
+            .map(|value| value.into_iter().collect())
+            .map_err(|_| BackupSecretError::Unavailable);
+    }
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+    {
+        platform::get_backup_secret_candidates(owner.as_str(), key)
+    }
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    {
+        platform::get_backup_secret_status(owner.as_str(), key)
+            .map(|value| value.into_iter().collect())
+    }
+}
+
+/// [`backup_key_candidates`] for a step the user asked for: the store may ask
+/// to unlock. Never registered for log redaction (it is no server secret).
+#[cfg_attr(target_os = "windows", allow(dead_code))]
+pub(crate) fn backup_key_read_prompting(
+    server_id: &str,
+    key: &str,
+) -> Result<Option<String>, String> {
+    if server_id == INTERNAL_SERVER_ID {
+        return Err("reserved Toolport secret namespace".to_string());
+    }
+    let owner = crate::local_auth::owner(server_id)?;
+    if locked_store::locked() {
+        return Err(locked_store::prompted(&owner, key));
+    }
+    if file::active() {
+        return file::get_secret_result(&owner, key);
+    }
+    platform::get_secret_result(&owner, key)
 }
 
 /// Start-up repair of Toolport items an older version stored raw in a way
@@ -3291,7 +3389,42 @@ fn retired_load() -> Vec<(String, String, String)> {
         .collect()
 }
 
+/// Most bytes the retired list may take in the store. On Windows a larger
+/// value becomes one Credential Manager entry per 1,000 characters, so an
+/// unbounded list would slowly fill the store (#1450).
+const RETIRED_BUDGET_BYTES: usize = 8_000;
+
+fn retired_json(entries: &[(String, String, String)]) -> String {
+    serde_json::Value::Array(
+        entries
+            .iter()
+            .map(|(server, key, value)| {
+                serde_json::json!({"server": server, "key": key, "value": value})
+            })
+            .collect(),
+    )
+    .to_string()
+}
+
+/// `entries` within [`RETIRED_BUDGET_BYTES`], dropping the oldest first, and
+/// how many were dropped. The newest entry is always kept.
+fn bounded_retired(entries: &[(String, String, String)]) -> (Vec<(String, String, String)>, usize) {
+    let mut start = 0;
+    while start + 1 < entries.len() && retired_json(&entries[start..]).len() > RETIRED_BUDGET_BYTES
+    {
+        start += 1;
+    }
+    (entries[start..].to_vec(), start)
+}
+
 fn retired_save(entries: &[(String, String, String)]) -> Result<(), String> {
+    let (entries, dropped) = bounded_retired(entries);
+    if dropped > 0 {
+        eprintln!(
+            "toolport: {dropped} oldest retired secret(s) dropped from the cleanup list to keep it bounded"
+        );
+    }
+    let entries = entries.as_slice();
     crate::secret_redact::RETIRED_PENDING
         .store(entries.len(), std::sync::atomic::Ordering::Relaxed);
     if entries.is_empty() {
@@ -3300,19 +3433,11 @@ fn retired_save(entries: &[(String, String, String)]) -> Result<(), String> {
             _ => Ok(()),
         };
     }
-    let list: Vec<serde_json::Value> = entries
-        .iter()
-        .map(|(server, key, value)| serde_json::json!({"server": server, "key": key, "value": value}))
-        .collect();
     #[cfg(test)]
     if tests::write_is_injected_failure(RETIRED_KEY) {
         return Err("injected secret persistence failure".into());
     }
-    write_stored(
-        INTERNAL_SERVER_ID,
-        RETIRED_KEY,
-        &serde_json::Value::Array(list).to_string(),
-    )
+    write_stored(INTERNAL_SERVER_ID, RETIRED_KEY, &retired_json(entries))
 }
 
 /// The cross-process lock every read-modify-write of the retired list holds,
@@ -4007,6 +4132,55 @@ pub(crate) mod tests {
         }
         let _restore = Restore(FAILED_WRITE.with(|failed| failed.replace(Some(key))));
         test()
+    }
+
+    #[test]
+    fn backup_key_reads_refuse_the_internal_namespace_and_a_locked_store() {
+        with_isolated_vault(|| {
+            assert_eq!(
+                backup_key_candidates(INTERNAL_SERVER_ID, "k"),
+                Err(BackupSecretError::AccessDenied)
+            );
+            assert!(backup_key_read_prompting(INTERNAL_SERVER_ID, "k").is_err());
+            set_backup_secret("client-backup-x", "k", "line").unwrap();
+            assert_eq!(
+                backup_key_candidates("client-backup-x", "k"),
+                Ok(vec!["line".to_string()])
+            );
+            assert_eq!(
+                backup_key_read_prompting("client-backup-x", "k"),
+                Ok(Some("line".to_string()))
+            );
+            let prompts = locked_store::prompts_during(|| {
+                assert_eq!(
+                    backup_key_candidates("client-backup-x", "k"),
+                    Err(BackupSecretError::Locked)
+                );
+                assert!(backup_key_read_prompting("client-backup-x", "k").is_err());
+            });
+            assert_eq!(
+                prompts.len(),
+                1,
+                "only the prompting read asks: {prompts:?}"
+            );
+        });
+    }
+
+    #[test]
+    fn the_retired_list_stays_within_its_budget_dropping_the_oldest() {
+        let entry = |n: usize| ("s".to_string(), format!("K{n}"), "v".repeat(500));
+        let entries: Vec<_> = (0..40).map(entry).collect();
+        let (kept, dropped) = bounded_retired(&entries);
+        assert!(super::retired_json(&kept).len() <= RETIRED_BUDGET_BYTES);
+        assert_eq!(kept.len() + dropped, 40);
+        assert!(dropped > 0);
+        assert_eq!(kept.last(), entries.last());
+        assert_eq!(kept.first(), entries.get(dropped));
+        let few: Vec<_> = (0..3).map(entry).collect();
+        assert_eq!(bounded_retired(&few), (few.clone(), 0));
+        // One entry over budget alone is still kept, so it can be scrubbed.
+        let huge = vec![("s".to_string(), "K".to_string(), "v".repeat(9_000))];
+        assert_eq!(bounded_retired(&huge), (huge.clone(), 0));
     }
 
     pub(crate) fn with_isolated_vault(test: impl FnOnce()) {
