@@ -1694,8 +1694,10 @@ fn codebuddy_path() -> Option<PathBuf> {
 
 fn codebuddy_path_for_home(home: &Path) -> PathBuf {
     let primary = home.join(".codebuddy").join(".mcp.json");
-    if primary.is_file() {
-        return primary;
+    match std::fs::symlink_metadata(&primary) {
+        Ok(_) => return primary,
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => return primary,
+        Err(_) => {}
     }
     for legacy in [
         home.join(".codebuddy").join("mcp.json"),
@@ -13072,6 +13074,25 @@ mod tests {
         std::env::temp_dir().join(format!("conduit-w-{}-{}.cfg", std::process::id(), label))
     }
 
+    struct TestTempDir(PathBuf);
+
+    impl Drop for TestTempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn unique_temp_dir(label: &str) -> TestTempDir {
+        let path = std::env::temp_dir().join(format!(
+            "conduit-codebuddy-{}-{}-{}",
+            std::process::id(),
+            epoch_millis(),
+            label
+        ));
+        std::fs::create_dir(&path).unwrap();
+        TestTempDir(path)
+    }
+
     /// Hermes resolves its home as `hermes_constants.get_hermes_home` does: the
     /// Windows build always reads `%LOCALAPPDATA%\hermes`, never `~\.hermes`, and
     /// `HERMES_HOME` / `HERMES_DATA_DIR_SUFFIX` move it on every OS.
@@ -17266,7 +17287,8 @@ command = "npx"
 
     #[test]
     fn codebuddy_prefers_modern_and_legacy_config_paths() {
-        let home = temp_path("codebuddy-paths");
+        let home_guard = unique_temp_dir("paths");
+        let home = home_guard.0.clone();
         std::fs::create_dir_all(home.join(".codebuddy")).unwrap();
         let primary = home.join(".codebuddy").join(".mcp.json");
         let legacy_dir = home.join(".codebuddy").join("mcp.json");
@@ -17277,9 +17299,13 @@ command = "npx"
         assert_eq!(codebuddy_path_for_home(&home), legacy_home);
         std::fs::write(&legacy_dir, "{}").unwrap();
         assert_eq!(codebuddy_path_for_home(&home), legacy_dir);
+        std::fs::remove_file(&legacy_dir).unwrap();
+        std::fs::create_dir(&primary).unwrap();
+        assert_eq!(codebuddy_path_for_home(&home), primary);
+        std::fs::remove_dir(&primary).unwrap();
         std::fs::write(&primary, "{}").unwrap();
         assert_eq!(codebuddy_path_for_home(&home), primary);
-        std::fs::remove_dir_all(home).ok();
+        drop(home_guard);
     }
 
     #[test]

@@ -287,7 +287,7 @@ fn run_inner<T>(
         )
         && !matches!(
             client_id.split('@').next().unwrap_or(client_id),
-            "vscode" | "zed" | "opencode" | "kilo-code" | "openclaw"
+            "vscode" | "zed" | "opencode" | "kilo-code" | "openclaw" | "codebuddy"
         )
         // A `.jsonc` file (Amp's `settings.jsonc`) is read with comments by its client.
         && path.extension().is_none_or(|ext| ext != "jsonc");
@@ -614,6 +614,32 @@ mod tests {
         .unwrap_err();
         assert!(error.contains("inside the Toolport data dir"));
         assert!(!outside.exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn codebuddy_connect_and_disconnect_accept_jsonc() {
+        let _lock = crate::registry::data_dir_test_lock();
+        let (dir, _data) = fixture();
+        let path = dir.join(".mcp.json");
+        let original = r#"{ // keep this comment
+  "mcpServers": {
+    "existing": {"command": "demo"},
+  },
+}"#;
+        std::fs::write(&path, original).unwrap();
+        let entry = super::super::gateway_entry(None, "codebuddy").unwrap();
+        run("codebuddy", &path, Format::JsonMcpServers, || {
+            super::super::edit_format(Format::JsonMcpServers, &path, Some(&entry), false)
+        })
+        .unwrap();
+        let connected = std::fs::read_to_string(&path).unwrap();
+        assert!(connected.contains("// keep this comment"));
+        assert!(connected.contains("\"toolport\""));
+        run("codebuddy", &path, Format::JsonMcpServers, || {
+            super::super::edit_format(Format::JsonMcpServers, &path, None, false)
+        })
+        .unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
         std::fs::remove_dir_all(dir).unwrap();
     }
     #[test]

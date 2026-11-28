@@ -58,6 +58,11 @@ pub(super) fn resolve_legacy_config_paths(
         // The Windows build always reads %LOCALAPPDATA%\hermes.
         ("hermes", Platform::Windows) => vec![home.join(".hermes").join("config.yaml")],
         ("amazon-q", _) => vec![amazon_q_dir(home).join("mcp.json")],
+        ("codebuddy", _) => vec![
+            home.join(".codebuddy").join(".mcp.json"),
+            home.join(".codebuddy").join("mcp.json"),
+            home.join(".codebuddy.json"),
+        ],
         ("lm-studio", _) => lm_studio_default_homes(home)
             .into_iter()
             .map(|dir| dir.join("mcp.json"))
