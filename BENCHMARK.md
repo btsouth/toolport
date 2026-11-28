@@ -113,7 +113,7 @@ between 707 and 1,207 tools, so Toolport's Auto now gives Claude Code Full up to
 - **Two modes**, same tasks, same model:
   - **flat**, every downstream tool exposed directly (`TOOLPORT_DISCOVERY=full`), as a client without its own tool search sees it.
   - **lazy**, Toolport advertises a small, fixed set of meta-tools and the agent searches and
-    calls on demand (`TOOLPORT_DISCOVERY=lazy`). With Code Mode off (the default) that is the
+    calls on demand (`TOOLPORT_DISCOVERY=lazy`). With Code Mode off (the default at the time) that is the
     four core tools: `toolport_status`, `toolport_search_tools`, `toolport_call_tool`, and
     `toolport_fetch_result`; enabling Code Mode adds `toolport_run_script`.
 - **Model:** GPT-5.5 (frontier, via the Vercel AI Gateway), so model capability is not the
