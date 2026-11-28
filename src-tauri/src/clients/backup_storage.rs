@@ -59,6 +59,10 @@ struct Envelope {
     /// in the OS keychain, released from there.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     legacy_generations: Vec<(String, usize)>,
+    /// Version 1: earlier version 2 generations at this path (a key that was
+    /// lost made this one fall back), released from the local vault.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    local_generations: Vec<(String, usize)>,
 }
 /// Version 1 keeps its payload in the OS keychain (or `secrets.enc`); version
 /// 2 in the local backup vault. Toolport 2.4.3 and older read only version 1
@@ -75,6 +79,8 @@ fn envelope(text: &str) -> Option<Envelope> {
     }
     Some(saved)
 }
+/// `(key, credential copy count)` per generation.
+type Generations = Vec<(String, usize)>;
 impl Envelope {
     fn local(&self) -> bool {
         self.toolport_backup_version == 2
@@ -109,6 +115,18 @@ impl Envelope {
     }
     fn payload_ok(&self, payload: &str) -> bool {
         self.authenticates(payload, &self.hash)
+    }
+    /// Every generation this envelope owns, current one included, as (in the
+    /// local vault, in the keychain).
+    fn stored_generations(&self) -> (Generations, Generations) {
+        let mut own = self.generations.clone();
+        own.push((self.key.clone(), self.references.len()));
+        let own: Vec<_> = merged_generations(own).into_iter().collect();
+        if self.local() {
+            (own, self.legacy_generations.clone())
+        } else {
+            (self.local_generations.clone(), own)
+        }
     }
 }
 
@@ -393,9 +411,8 @@ fn encode_with(
     let mut values = IMPORTS.with(|v| v.borrow().clone());
     values.extend(vaulted);
     // Earlier generations at this path, by the store they live in.
-    let mut prior_generations = Vec::new();
-    let mut prior_legacy = Vec::new();
-    let mut prior_local = false;
+    // (in the local vault, in the keychain)
+    let mut prior_stored = (Vec::new(), Vec::new());
     // Rewrites of an existing snapshot must retain its protection even outside
     // the original import transaction.
     if let Ok(previous) = std::fs::read_to_string(path) {
@@ -405,15 +422,7 @@ fn encode_with(
                 .and_then(|record| record["vaultRecovery"].as_str().and_then(envelope))
         });
         if let Some(previous) = prior {
-            prior_local = previous.local();
-            prior_generations = previous.generations.clone();
-            if !prior_generations
-                .iter()
-                .any(|(key, _)| key == &previous.key)
-            {
-                prior_generations.push((previous.key.clone(), previous.references.len()));
-            }
-            prior_legacy = previous.legacy_generations.clone();
+            prior_stored = previous.stored_generations();
             for (index, reference) in previous.references.iter().enumerate() {
                 let copy = format!("{}-credential-{index}", previous.key);
                 // Only a copy its recorded hash authenticates; another value
@@ -519,11 +528,12 @@ fn encode_with(
     } else {
         None
     };
-    let (generations, legacy_generations) = match (&local_key, prior_local) {
-        (Some(_), true) => (prior_generations, prior_legacy),
-        (Some(_), false) => (Vec::new(), prior_generations),
-        (None, true) => (prior_legacy, Vec::new()),
-        (None, false) => (prior_generations, Vec::new()),
+    // Each earlier generation stays listed under the store it lives in, so a
+    // release always finds it, whichever version this envelope is.
+    let (prior_local, prior_keychain) = prior_stored;
+    let (generations, legacy_generations, local_generations) = match &local_key {
+        Some(_) => (prior_local, prior_keychain, Vec::new()),
+        None => (prior_keychain, Vec::new(), prior_local),
     };
     let digest = |value: &str| -> Result<String, String> {
         match &local_key {
@@ -551,6 +561,7 @@ fn encode_with(
     let owned_before: std::collections::HashSet<String> = generations
         .iter()
         .chain(&legacy_generations)
+        .chain(&local_generations)
         .flat_map(|(name, count)| {
             std::iter::once(name.clone())
                 .chain((0..*count).map(move |index| format!("{name}-credential-{index}")))
@@ -609,6 +620,7 @@ fn encode_with(
         exact_eligible: None,
         key_id: local_key,
         legacy_generations,
+        local_generations,
     })
     .map_err(|e| e.to_string())
 }
@@ -881,22 +893,27 @@ fn verified_copy_payload(saved: &Envelope) -> Option<String> {
             .status(&format!("{}-credential-{index}", saved.key))
             .ok()
             .flatten();
+        // A value without its own hash (an older envelope, or one added
+        // while the key was away) is taken only because the whole rebuilt
+        // payload must still match the envelope's hash below.
+        let unhashed = saved.value_hashes.get(index).is_none_or(String::is_empty);
         let value = copy
             .filter(|value| {
                 saved
                     .value_hashes
                     .get(index)
-                    .is_none_or(|hash| saved.authenticates(value, hash))
+                    .is_none_or(|hash| hash.is_empty() || saved.authenticates(value, hash))
             })
             .or_else(|| {
                 backup_vault::status(&reference.server, &reference.key)
                     .ok()
                     .flatten()
                     .filter(|v| {
-                        saved
-                            .value_hashes
-                            .get(index)
-                            .is_some_and(|h| saved.authenticates(v, h))
+                        unhashed
+                            || saved
+                                .value_hashes
+                                .get(index)
+                                .is_some_and(|h| saved.authenticates(v, h))
                     })
             })?;
         payload = redact(&payload, &marker(saved, index), &value, 0);
@@ -1019,7 +1036,7 @@ fn release_text(path: &Path, text: &str, depth: usize, discard_all: bool) -> Res
     if depth > 8 {
         return Err("Client recovery metadata is nested too deeply".into());
     }
-    if let Some(mut saved) = envelope(text) {
+    if let Some(saved) = envelope(text) {
         let fallback = saved.fallback.clone();
         let Some(dir) = path.parent().and_then(Path::parent).and_then(Path::parent) else {
             return Ok(());
@@ -1030,14 +1047,12 @@ fn release_text(path: &Path, text: &str, depth: usize, discard_all: bool) -> Res
         if saved.account != install_account(dir) || !saved.key.starts_with(&prefix) {
             return Ok(());
         }
-        let local = saved.local();
-        let current = (saved.key.clone(), saved.references.len());
-        saved.generations.push(current);
-        let mut stores = vec![(local, merged_generations(saved.generations))];
-        if local {
-            // Version 1 generations at this path stay in the keychain.
-            stores.push((false, merged_generations(saved.legacy_generations)));
-        }
+        // Each generation is released from the store it lives in.
+        let (in_vault, in_keychain) = saved.stored_generations();
+        let stores = [
+            (true, merged_generations(in_vault)),
+            (false, merged_generations(in_keychain)),
+        ];
         for (local, generations) in stores {
             let delete = |name: &str| {
                 if local {
@@ -1375,6 +1390,12 @@ pub(crate) fn upgrade_legacy() -> Result<usize, String> {
             upgraded += 1;
         }
     }
+    // Still under the client config lock: records a lost key or a crash left
+    // that no backup file names.
+    let swept = sweep_orphaned_local_records(ORPHAN_MIN_AGE);
+    if swept > 0 {
+        eprintln!("toolport: removed {swept} orphaned local backup record(s)");
+    }
     Ok(upgraded)
 }
 
@@ -1496,6 +1517,7 @@ fn redact_in_place(
     // Envelopes without value hashes authenticate copies only together.
     let hashed = !saved.value_hashes.is_empty() || saved.references.is_empty();
     let mut value_hashes = saved.value_hashes.clone();
+    let mut copies = Vec::new();
     for (reference, value) in fresh {
         let mut index = references.len();
         while fallback.contains(&format!("TOOLPORT_MISSING_CREDENTIAL_{index}"))
@@ -1519,9 +1541,25 @@ fn redact_in_place(
         {
             return Err("Could not protect every credential occurrence in client recovery. Client config unchanged.".into());
         }
+        // A copy beside the others, so the payload can still be rebuilt
+        // exactly from copies (older envelopes authenticate them only all
+        // together). Best effort: the store may refuse it.
+        let copy = format!("{}-credential-{}", saved.key, references.len());
+        let stored = match &saved.key_id {
+            Some(id) if saved.local() => {
+                backup_vault::write_local(id, &saved.account, &copy, value)
+            }
+            Some(_) => Err("no key".into()),
+            None => backup_vault::write(&saved.account, &copy, value),
+        };
+        if stored.is_ok() {
+            copies.push(copy);
+        }
         references.push(reference.clone());
         markers.push(index);
         if hashed {
+            // Unknown with the key away: an empty hash, which only the whole
+            // rebuilt payload's hash can authenticate.
             value_hashes.push(saved.digest(value).unwrap_or_default());
         }
     }
@@ -1531,44 +1569,132 @@ fn redact_in_place(
     record["references"] = json(serde_json::to_value(&references))?;
     record["referenceMarkers"] = json(serde_json::to_value(&markers))?;
     record["valueHashes"] = json(serde_json::to_value(&value_hashes))?;
-    crate::registry::atomic_write(path, &wrapper_json(&record)?)
+    let written = crate::registry::atomic_write(path, &wrapper_json(&record)?);
+    if written.is_err() {
+        for copy in &copies {
+            let _ = if saved.local() {
+                backup_vault::delete_local(&saved.account, copy)
+            } else {
+                backup_vault::delete(&saved.account, copy, false)
+            };
+        }
+    }
+    written
 }
 
-/// The keychain names this install's backup files still use: every key,
-/// generation and credential copy of every version 1 envelope (and the
-/// version 1 generations a version 2 envelope carries), through fallbacks and
-/// nested `vaultRecovery` records, as [`release_text`] walks them.
-fn live_keychain_names(
-    text: &str,
-    depth: usize,
-    live: &mut std::collections::HashSet<String>,
-) -> Result<(), String> {
+/// What every backup file names, across both stores.
+#[derive(Default)]
+pub(crate) struct LiveNames {
+    /// Keychain entry names (`client-backup-<install>::<name>`'s `<name>`).
+    pub keychain: std::collections::HashSet<String>,
+    /// Local vault record file names.
+    pub records: std::collections::HashSet<String>,
+}
+
+fn collect_live(text: &str, depth: usize, live: &mut LiveNames) -> Result<(), String> {
     if depth > 8 {
         return Err("Client recovery metadata is nested too deeply".into());
     }
+    plain_backup(text)?;
     if let Some(saved) = envelope(text) {
-        let mut generations = if saved.local() {
-            saved.legacy_generations.clone()
-        } else {
-            let mut all = saved.generations.clone();
-            all.push((saved.key.clone(), saved.references.len()));
-            all
+        let (in_vault, in_keychain) = saved.stored_generations();
+        let names = |generations: Vec<(String, usize)>| {
+            merged_generations(generations)
+                .into_iter()
+                .flat_map(|(key, count)| {
+                    let copies: Vec<String> = (0..count)
+                        .map(|index| format!("{key}-credential-{index}"))
+                        .collect();
+                    copies.into_iter().chain(std::iter::once(key))
+                })
+                .collect::<Vec<_>>()
         };
-        generations.extend(saved.legacy_generations.iter().cloned());
-        for (key, count) in merged_generations(generations) {
-            for index in 0..count {
-                live.insert(format!("{key}-credential-{index}"));
-            }
-            live.insert(key);
-        }
-        live_keychain_names(&saved.fallback, depth + 1, live)?;
-    } else if let Ok(value) = serde_json::from_str::<serde_json::Value>(text) {
+        live.keychain.extend(names(in_keychain));
+        live.records.extend(
+            names(in_vault)
+                .iter()
+                .map(|name| backup_local::record_file(&saved.account, name)),
+        );
+        return collect_live(&saved.fallback, depth + 1, live);
+    }
+    // A wrapper this build cannot read may name entries it does not see.
+    if damaged_wrapper(text) && !text.trim().is_empty() {
+        return Err("A backup file is damaged or from a newer Toolport".into());
+    }
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(text) {
         if let Some(inner) = value["vaultRecovery"].as_str() {
-            live_keychain_names(inner, depth + 1, live)?;
+            collect_live(inner, depth + 1, live)?;
         }
     }
     Ok(())
 }
+
+/// Every regular file under `root`, in any folder and with any name
+/// (unknown clients, forgotten `client@location` folders); links are skipped.
+fn every_file_under(root: &Path) -> Result<Vec<PathBuf>, String> {
+    fn walk(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) -> Result<(), String> {
+        if depth > 8 {
+            return Err("The backups folder is nested too deeply".into());
+        }
+        for entry in std::fs::read_dir(dir).map_err(|e| e.to_string())? {
+            let path = entry.map_err(|e| e.to_string())?.path();
+            let meta = std::fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
+            if crate::purge::is_link(&meta) {
+                continue;
+            }
+            if meta.is_dir() {
+                walk(&path, depth + 1, out)?;
+            } else if meta.is_file() {
+                out.push(path);
+            }
+        }
+        Ok(())
+    }
+    let mut out = Vec::new();
+    walk(root, 0, &mut out)?;
+    Ok(out)
+}
+
+/// Every name any file under `backups/` uses. `Ok(None)`: there is no
+/// backups folder. An error when any file cannot be read or is a wrapper this
+/// build cannot parse, so nothing is ever swept on partial knowledge.
+fn live_names() -> Result<Option<LiveNames>, String> {
+    let root = crate::registry::conduit_dir()
+        .ok_or("no data directory")?
+        .join("backups");
+    match std::fs::symlink_metadata(&root) {
+        Ok(meta) if meta.is_dir() && !crate::purge::is_link(&meta) => {}
+        Ok(_) => return Err("The backups folder is not a folder".into()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.to_string()),
+    }
+    let mut live = LiveNames::default();
+    for path in every_file_under(&root)? {
+        let text = std::fs::read_to_string(&path)
+            .map_err(|e| format!("Could not read {}: {e}", path.display()))?;
+        collect_live(&text, 0, &mut live).map_err(|e| format!("{e} ({})", path.display()))?;
+    }
+    Ok(Some(live))
+}
+
+/// The local vault records a backup file still names.
+pub(crate) fn live_local_records() -> Result<std::collections::HashSet<String>, String> {
+    Ok(live_names()?.unwrap_or_default().records)
+}
+
+/// Records no backup file names, older than `min_age`. The caller holds the
+/// client config lock, so no backup file changes meanwhile.
+fn sweep_orphaned_local_records(min_age: std::time::Duration) -> usize {
+    match live_names() {
+        Ok(Some(live)) => backup_local::sweep_orphan_records(&live.records, min_age),
+        Ok(None) => backup_local::sweep_orphan_records(&Default::default(), min_age),
+        Err(_) => 0,
+    }
+}
+
+/// How old an unnamed record or keychain entry must be before a sweep takes
+/// it: a backup being written names its entries only once its file lands.
+pub(crate) const ORPHAN_MIN_AGE: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 
 /// The entries of `account` (`account::name`, each with whether it is old
 /// enough to sweep) that no backup file names: the only ones a sweep removes.
@@ -1592,8 +1718,8 @@ pub(crate) fn orphaned_backup_names(
 
 /// Sweep this install's keychain backup entries that no backup file names.
 /// Only `client-backup-<this install>` is touched, under the client config
-/// lock, and only when the backups folder exists and every backup file in it
-/// reads: anything unreadable stops the sweep. `remove` gets the account and
+/// lock, and only when the backups folder exists and every file under it
+/// reads and parses: anything unreadable or unknown stops the sweep. `remove` gets the account and
 /// the live names, and returns how many it removed.
 #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
 pub(crate) fn sweep_orphaned_keychain_backups(
@@ -1610,18 +1736,12 @@ pub(crate) fn sweep_orphaned_keychain_backups(
     else {
         return 0;
     };
-    let Ok(paths) = owned_backup_paths() else {
+    // Every file under backups/, whatever its folder or name: a forgotten
+    // location's or an unknown client's receipt still names live entries.
+    let Ok(Some(live)) = live_names() else {
         return 0;
     };
-    let mut live = std::collections::HashSet::new();
-    for path in paths {
-        let Ok(text) = std::fs::read_to_string(&path) else {
-            return 0;
-        };
-        if live_keychain_names(&text, 0, &mut live).is_err() {
-            return 0;
-        }
-    }
+    let live = live.keychain;
     remove(&install_account(&dir), &live)
 }
 

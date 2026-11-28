@@ -49,6 +49,14 @@ fn below_log_floor(value: &str) -> bool {
 /// (never shown) in the status notes.
 static BELOW_FLOOR: Mutex<std::collections::BTreeSet<String>> =
     Mutex::new(std::collections::BTreeSet::new());
+
+/// A secret was deleted: it is no longer named as an unredacted short value.
+pub fn forget_short_value(owner: &str, key: &str) {
+    BELOW_FLOOR
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(&format!("{owner}/{key}"));
+}
 /// Fewest digits a numeric secret needs before a JSON number equal to it is
 /// replaced (see [`Matcher::numeric_secret`]).
 pub const MIN_NUMERIC_SECRET_DIGITS: usize = 6;
@@ -2853,13 +2861,20 @@ pub fn register(owner: &str, key: &str, value: &str) {
         return;
     }
     // Checked before any derived form (`Bearer <value>`, base64, hex, JSON).
-    if below_log_floor(value) {
-        if !owner.starts_with("__toolport_internal__") {
-            BELOW_FLOOR
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(format!("{owner}/{key}"));
+    let short = below_log_floor(value);
+    {
+        let mut below = BELOW_FLOOR
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let id = format!("{owner}/{key}");
+        if short && !owner.starts_with("__toolport_internal__") {
+            below.insert(id);
+        } else {
+            // A value long enough now: no longer named as unredacted.
+            below.remove(&id);
         }
+    }
+    if short {
         return;
     }
     let scope = scope_now();
@@ -4758,6 +4773,10 @@ pub fn scrub_data_dir(dir: &Path) -> std::io::Result<usize> {
 /// counted by [`crate::secrets`].
 pub static RETIRED_PENDING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+/// Retired values the bounded cleanup list let go of before their log
+/// cleanup succeeded, in this process.
+pub static RETIRED_DROPPED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 /// Lines for `toolport_status` about redaction. A secret under
 /// [`SHORT_SECRET_CHARS`] characters is only matched as a whole token, so a
 /// copy of it inside a longer word would still be written; it is named (never
@@ -4826,6 +4845,12 @@ pub fn status_notes() -> Vec<String> {
         notes.push(format!(
             "secret(s) shorter than {SHORT_SECRET_CHARS} characters are redacted only as whole words, so a copy run into other text may be logged: {} (server/key). Use a longer value where the service allows it.",
             short.join(", ")
+        ));
+    }
+    let dropped = RETIRED_DROPPED.load(Ordering::Relaxed);
+    if dropped > 0 {
+        notes.push(format!(
+            "{dropped} replaced or deleted secret(s) left the bounded cleanup list before their log cleanup succeeded, so an older log may still hold them. Rotate them if that matters."
         ));
     }
     let retired = RETIRED_PENDING.load(Ordering::Relaxed);
@@ -5292,6 +5317,13 @@ mod tests {
             notes.contains("shorter than 4 characters are not redacted"),
             "{notes}"
         );
+        assert!(notes.contains("floor-srv/SHORT"), "{notes}");
+        // Updated to a longer value, or deleted: no longer named.
+        register("floor-srv", "SHORT", "abcd-long-enough");
+        forget_short_value("floor-srv", "PYTHONUTF8");
+        let notes = status_notes().join("\n");
+        assert!(!notes.contains("floor-srv/SHORT"), "{notes}");
+        assert!(!notes.contains("floor-srv/PYTHONUTF8"), "{notes}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

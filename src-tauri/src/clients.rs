@@ -6407,18 +6407,22 @@ pub(crate) mod attempt {
             let data = crate::registry::conduit_dir().ok_or("Could not resolve data dir")?;
             let _lock = crate::registry::lock_at(&data.join("client-config-mutation"))?;
             for path in self.created {
-                // Its vault entries go with it, so an undone try leaks none.
-                if let Err(error) = super::backup_storage::release(&path) {
-                    eprintln!(
-                        "toolport: entries of undone backup {} left for cleanup: {error}",
-                        path.display()
-                    );
-                }
+                // The file goes first, then the vault entries its text named:
+                // a file that cannot be removed keeps everything it refers to.
+                let text = std::fs::read_to_string(&path).ok();
                 match std::fs::remove_file(&path) {
                     Ok(()) => {}
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                     Err(error) => {
                         return Err(format!("Could not remove {}: {error}", path.display()))
+                    }
+                }
+                if let Some(text) = text {
+                    if let Err(error) = super::backup_storage::release_encoded(&path, &text) {
+                        eprintln!(
+                            "toolport: entries of undone backup {} left for cleanup: {error}",
+                            path.display()
+                        );
                     }
                 }
             }

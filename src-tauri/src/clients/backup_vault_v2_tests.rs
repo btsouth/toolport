@@ -419,8 +419,20 @@ fn the_keychain_root_key_is_one_line_under_the_install_backup_account() {
             assert!(account().starts_with(crate::secrets::BACKUP_ACCOUNT_PREFIX));
             forget_keys();
             assert_eq!(backup_local::writing_key().unwrap().as_deref(), Some(&*id));
-            // Records exist and the item is gone: no new key.
-            backup_local::seal(&id, &account(), "k", "v").unwrap();
+            // A backup file names records under this key and the item is
+            // gone: no new key.
+            let dir = crate::registry::conduit_dir()
+                .unwrap()
+                .join("backups/cursor");
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("1-mcp.json");
+            register("a", "API_KEY", SECRET);
+            std::fs::write(
+                &path,
+                encode(&path, &config(&[("API_KEY", SECRET)])).unwrap(),
+            )
+            .unwrap();
+            clear();
             crate::secrets::delete_backup_secret(&account(), backup_local::KEY_NAME).unwrap();
             forget_keys();
             assert_eq!(backup_local::writing_key(), Ok(None));
@@ -537,5 +549,177 @@ fn a_copy_that_fails_its_hash_counts_as_unreadable() {
         assert_eq!(decode(&healed).unwrap(), text);
         clear();
         reset_missing();
+    });
+}
+
+/// Receipts in folders the client inventory does not list (an unknown
+/// client, a forgotten `cursor@x` location) still name live entries: the
+/// sweep spares them, and a damaged or newer wrapper anywhere stops it.
+#[test]
+fn the_orphan_sweep_reads_every_folder_under_backups() {
+    crate::secrets::tests::with_isolated_vault(|| {
+        clear();
+        reset_missing();
+        let data = crate::registry::conduit_dir().unwrap();
+        let mut keys = Vec::new();
+        for folder in ["some-unknown-client", "cursor@x"] {
+            let dir = data.join("backups").join(folder);
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("1-anything.json");
+            register("a", "API_KEY", SECRET);
+            let encoded = encode(&path, &config(&[("API_KEY", SECRET)])).unwrap();
+            clear();
+            std::fs::write(&path, &encoded).unwrap();
+            keys.push(envelope(&encoded).unwrap().key);
+        }
+        let sweep = || {
+            let mut seen = None;
+            sweep_orphaned_keychain_backups(std::time::Duration::from_secs(1), |_, live| {
+                seen = Some(live.clone());
+                0
+            });
+            seen
+        };
+        let live = sweep().expect("swept");
+        for key in &keys {
+            assert!(live.contains(key), "{key}");
+            assert!(live.contains(&format!("{key}-credential-0")));
+            let entries = [(format!("{}::{key}", account()), true)];
+            assert!(orphaned_backup_names(&account(), &live, &entries).is_empty());
+        }
+        // A wrapper from a newer Toolport (or damaged): nothing is swept.
+        let odd = data.join("backups/elsewhere");
+        std::fs::create_dir_all(&odd).unwrap();
+        std::fs::write(
+            odd.join("x.json"),
+            "{\"toolportBackupVersion\":9,\"key\":\"k\"}",
+        )
+        .unwrap();
+        assert!(sweep().is_none());
+        std::fs::write(odd.join("x.json"), "{\"toolportBackupVer").unwrap();
+        assert!(sweep().is_none());
+        std::fs::remove_file(odd.join("x.json")).unwrap();
+        assert!(sweep().is_some());
+    });
+}
+
+/// Linux and macOS: after the key is lost, a backup that falls back to
+/// version 1 still lists the earlier version 2 records, so releasing it
+/// removes them; records nothing names are swept, and once no backup needs
+/// the old key a new one is made (the install is not kept on version 1).
+#[test]
+fn a_lost_key_never_leaks_records_or_pins_the_install_to_version_1() {
+    v2(|f| {
+        let text = config(&[("API_KEY", SECRET)]);
+        let path = f.dir.join("1-mcp.json");
+        register("a", "API_KEY", SECRET);
+        std::fs::write(&path, encode(&path, &text).unwrap()).unwrap();
+        let first = records();
+        assert_eq!(first.len(), 2);
+        f.keychain.items.borrow_mut().clear();
+        forget_keys();
+        // Rewritten at the same path with the key gone: version 1.
+        let rewritten = encode(&path, &format!("{text} ")).unwrap();
+        clear();
+        std::fs::write(&path, &rewritten).unwrap();
+        let saved = envelope(&rewritten).unwrap();
+        assert_eq!(saved.toolport_backup_version, 1);
+        assert!(!saved.local_generations.is_empty());
+        let live = live_local_records().unwrap();
+        assert!(first.iter().all(|name| live.contains(name)));
+        // Releasing the version 1 file removes the version 2 records too.
+        release(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert!(records().is_empty(), "{:?}", records());
+        // An unnamed record is swept; it does not block a new key.
+        let stray = crate::registry::conduit_dir()
+            .unwrap()
+            .join(backup_local::DIR_NAME)
+            .join(format!("{}.rec", "b".repeat(64)));
+        std::fs::write(&stray, "{}").unwrap();
+        assert!(!backup_local::records_exist());
+        assert_eq!(
+            sweep_orphaned_local_records(std::time::Duration::from_secs(3600)),
+            0
+        );
+        assert_eq!(sweep_orphaned_local_records(std::time::Duration::ZERO), 1);
+        let creates = f.keychain.creates.get();
+        register("a", "API_KEY", SECRET);
+        let next = encode(&path, &text).unwrap();
+        clear();
+        assert_eq!(envelope(&next).unwrap().toolport_backup_version, 2);
+        assert_eq!(f.keychain.creates.get(), creates + 1);
+    });
+}
+
+/// An older envelope without value hashes keeps exact recovery after a new
+/// value is redacted into it: the new value gets a copy beside the others.
+#[test]
+fn healing_a_legacy_envelope_keeps_its_exact_recovery() {
+    crate::secrets::tests::with_isolated_vault(|| {
+        clear();
+        reset_missing();
+        let dir = crate::registry::conduit_dir()
+            .unwrap()
+            .join("backups/cursor");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("1-mcp.json");
+        let text = config(&[("API_KEY", SECRET), ("OTHER_TOKEN", LATER)]);
+        register("a", "API_KEY", SECRET);
+        let mut value: serde_json::Value =
+            serde_json::from_str(&encode(&path, &text).unwrap()).unwrap();
+        clear();
+        value.as_object_mut().unwrap().remove("valueHashes");
+        std::fs::write(&path, wrapper_json(&value).unwrap()).unwrap();
+        let saved = envelope(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        crate::secrets::delete_backup_secret(&saved.account, &saved.key).unwrap();
+        register("a", "OTHER_TOKEN", LATER);
+        protect_existing().unwrap();
+        clear();
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(!raw.contains(LATER));
+        let healed = envelope(&raw).unwrap();
+        assert!(healed.value_hashes.is_empty(), "still a legacy envelope");
+        assert_eq!(read_exact(&path, Path::new("/unused")).unwrap(), text);
+        assert_eq!(read(&path).unwrap(), text);
+        let values = recovery_values(&path).unwrap();
+        assert_eq!(values.len(), 2);
+        assert!(values.iter().all(|v| v.secret.is_some()), "both recover");
+    });
+}
+
+/// A version 2 envelope healed while its key is away records an empty hash
+/// for the new value; once the key is back the payload rebuilds exactly.
+#[test]
+fn healing_without_the_key_keeps_exact_recovery_for_when_it_returns() {
+    v2(|f| {
+        register("a", "API_KEY", SECRET);
+        let path = f.dir.join("1-mcp.json");
+        let text = config(&[("API_KEY", SECRET), ("OTHER_TOKEN", LATER)]);
+        std::fs::write(
+            &path,
+            encode_backup(&path, &text, false, &f.source).unwrap(),
+        )
+        .unwrap();
+        clear();
+        let saved = envelope(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        backup_vault::delete_local(&saved.account, &saved.key).unwrap();
+        let key = f.keychain.items.borrow_mut().pop().unwrap();
+        forget_keys();
+        register("a", "OTHER_TOKEN", LATER);
+        protect_existing().unwrap();
+        clear();
+        let healed = envelope(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(healed.value_hashes.len(), 2);
+        assert_eq!(healed.value_hashes[1], "");
+        assert_eq!(healed.value_hashes[0], saved.value_hashes[0]);
+        // The key is back and the server still holds the new value.
+        f.keychain.items.borrow_mut().push(key);
+        forget_keys();
+        crate::secrets::set_secret("a", "OTHER_TOKEN", LATER).unwrap();
+        assert_eq!(read_exact(&path, &f.source).unwrap(), text);
+        // A wrong value for it fails the whole payload's hash.
+        crate::secrets::set_secret("a", "OTHER_TOKEN", "sk-wrong-value-here").unwrap();
+        assert!(read_exact(&path, &f.source).is_err());
     });
 }

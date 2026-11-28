@@ -286,12 +286,11 @@ pub fn get_backup_secret_status(
     key: &str,
 ) -> Result<Option<String>, super::BackupSecretError> {
     BACKUP_ERROR.with(|s| s.set(None));
-    // An error with no known cause may clear by itself, so it is never
-    // reported as damage (which recovery would act on).
-    get_secret_result(server_id, key).map_err(|_| {
-        BACKUP_ERROR
-            .with(|s| s.get())
-            .unwrap_or(super::BackupSecretError::Unavailable)
+    // A broken manifest, a missing chunk or a failed checksum is damage, so
+    // recovery can heal around it; a store failure with no known cause may
+    // clear by itself and is never reported as damage.
+    read_secret(server_id, key).map_err(|failure| {
+        super::credman::backup_read_state(&failure, BACKUP_ERROR.with(|s| s.get()))
     })
 }
 pub fn delete_backup_secret_status(
@@ -953,16 +952,6 @@ pub fn production_sweep_is_whole_vault_with_production_limits() -> bool {
         && SWEEP_LIMITS.batch < std::time::Duration::from_millis(LOCK_TIMEOUT_MS as u64)
 }
 
-/// Credential Manager refused a write because the user's store is full.
-pub(crate) const STORE_FULL: &str = "Windows Credential Manager is full, so Toolport could not save this credential. Remove saved credentials you no longer use in Control Panel > Credential Manager > Windows Credentials, then try again.";
-
-/// `CredWriteW` failures that mean the per-user store has no room:
-/// ERROR_NOT_ENOUGH_MEMORY, and ERROR_ENVVAR_NOT_FOUND as Credential Manager
-/// also reports it.
-pub(crate) fn store_full_code(code: u32) -> bool {
-    matches!(code, 8 | 203)
-}
-
 fn write_failure(error: keyring::Error) -> String {
     let code = match &error {
         keyring::Error::PlatformFailure(e) | keyring::Error::NoStorageAccess(e) => {
@@ -970,11 +959,7 @@ fn write_failure(error: keyring::Error) -> String {
         }
         _ => None,
     };
-    if code.is_some_and(store_full_code) {
-        STORE_FULL.to_string()
-    } else {
-        error.to_string()
-    }
+    super::credman::write_message(code, || error.to_string())
 }
 
 /// How long a sweep waits for the client config lock. The thread that hit a
@@ -1052,14 +1037,13 @@ fn reclaim_space() -> usize {
 
 pub fn set_secret(server_id: &str, key: &str, value: &str) -> Result<(), String> {
     sweep_once();
-    match set_secret_once(server_id, key, value) {
-        Err(error) if error == STORE_FULL => {
+    super::credman::retry_when_full(
+        || set_secret_once(server_id, key, value),
+        || {
             let freed = reclaim_space();
             eprintln!("toolport: Credential Manager was full; freed {freed} orphaned entries");
-            set_secret_once(server_id, key, value)
-        }
-        result => result,
-    }
+        },
+    )
 }
 
 fn set_secret_once(server_id: &str, key: &str, value: &str) -> Result<(), String> {
@@ -1262,6 +1246,31 @@ pub fn raw_entry_exists_for_test(account: &str) -> Result<bool, String> {
 #[cfg(test)]
 mod backup_cleanup_tests {
     use super::*;
+    /// #1450: a chunked backup missing a chunk is damage (recovery heals
+    /// around it), never "unavailable", which would block Connect for good.
+    #[test]
+    fn windows_backup_with_a_missing_chunk_reads_as_corrupt() {
+        let _data = crate::registry::DataDirTestEnv::new("windows-missing-chunk-backup");
+        let id = format!(
+            "client-backup-chunk-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let value = "x".repeat(CHUNK_UTF16_UNITS * 3);
+        set_secret(&id, "payload", &value).unwrap();
+        let accounts = raw_entries_for_test(&id, "payload").unwrap();
+        assert!(accounts.len() > 2, "{accounts:?}");
+        delete_raw_account_for_test(&accounts[2]).unwrap();
+        let state = get_backup_secret_status(&id, "payload");
+        for account in &accounts {
+            let _ = delete_raw_account_for_test(account);
+        }
+        assert_eq!(state, Err(super::super::BackupSecretError::Corrupt));
+    }
+
     #[test]
     fn windows_backup_discard_deletes_a_corrupt_blob_and_all_owned_chunks() {
         let _data = crate::registry::DataDirTestEnv::new("windows-corrupt-backup-discard");

@@ -159,6 +159,32 @@ pub(crate) enum Unwrap {
     Transient,
 }
 
+/// A DPAPI unprotect failure. `canary`: whether DPAPI protects and opens
+/// fresh data in this session, which proves the user's master key is here.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(crate) fn classify_dpapi(code: u32, canary: impl FnOnce() -> bool) -> Unwrap {
+    match code {
+        // ERROR_INVALID_DATA: the blob itself is not DPAPI data.
+        13 => Unwrap::Permanent,
+        // NTE_BAD_KEY_STATE: a password reset or a blob from another machine,
+        // but also any session without the master key (S4U, WinRM, a network
+        // logon). Only lost for good when DPAPI works here for fresh data.
+        0x8009_000B if canary() => Unwrap::Permanent,
+        // ERROR_NO_SUCH_LOGON_SESSION, an unreachable domain controller and
+        // anything unknown may work later.
+        _ => Unwrap::Transient,
+    }
+}
+
+/// Overwrite key material before its memory is released.
+fn wipe(bytes: &mut [u8]) {
+    for byte in bytes.iter_mut() {
+        // Volatile, so the stores are not removed as dead.
+        unsafe { std::ptr::write_volatile(byte, 0) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
 #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
 pub(crate) trait Wrapper {
     fn wrap(&self, key: &[u8]) -> Result<Vec<u8>, State>;
@@ -166,7 +192,8 @@ pub(crate) trait Wrapper {
 }
 
 /// The root key in a wrapped file in `dir`, with a `.bak` copy. A file is only
-/// ever created new; a lost key's files are moved aside, never overwritten.
+/// ever created new; a lost key's files are moved aside, never overwritten,
+/// and stay candidates, so a restored profile opens old backups again.
 #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
 pub(crate) struct WrappedFile<W> {
     pub wrapper: W,
@@ -181,6 +208,13 @@ enum FileRead {
     Blob(String, Vec<u8>),
 }
 
+#[cfg(test)]
+impl FileRead {
+    fn is_blob(&self) -> bool {
+        matches!(self, FileRead::Blob(..))
+    }
+}
+
 #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
 impl<W: Wrapper> WrappedFile<W> {
     fn primary(&self) -> PathBuf {
@@ -188,6 +222,27 @@ impl<W: Wrapper> WrappedFile<W> {
     }
     fn backup(&self) -> PathBuf {
         self.dir.join(format!("{KEY_FILE}.bak"))
+    }
+    /// Key files set aside after a loss, oldest first.
+    fn set_aside_files(&self) -> Vec<PathBuf> {
+        let mut found: Vec<PathBuf> = std::fs::read_dir(&self.dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|entry| {
+                entry.file_name().to_str().is_some_and(|name| {
+                    name.strip_prefix(KEY_FILE)
+                        .and_then(|rest| rest.strip_prefix(".bak").or(Some(rest)))
+                        .and_then(|rest| rest.strip_prefix(".lost-"))
+                        .is_some_and(|stamp| {
+                            !stamp.is_empty() && stamp.bytes().all(|b| b.is_ascii_digit())
+                        })
+                })
+            })
+            .map(|entry| entry.path())
+            .collect();
+        found.sort();
+        found
     }
     fn read(path: &Path) -> FileRead {
         let text = match std::fs::read_to_string(path) {
@@ -224,17 +279,26 @@ impl<W: Wrapper> WrappedFile<W> {
         }
         written
     }
-    fn set_aside(path: &Path) -> Result<(), State> {
+    /// Move `path` aside; `Some(destination)` when there was a file.
+    fn set_aside(path: &Path) -> Result<Option<PathBuf>, State> {
         if !path.exists() {
-            return Ok(());
+            return Ok(None);
         }
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis())
             .unwrap_or_default();
         let name = path.file_name().unwrap_or_default().to_string_lossy();
-        std::fs::rename(path, path.with_file_name(format!("{name}.lost-{stamp}")))
-            .map_err(|_| State::Unavailable)
+        let to = path.with_file_name(format!("{name}.lost-{stamp}"));
+        std::fs::rename(path, &to).map_err(|_| State::Unavailable)?;
+        Ok(Some(to))
+    }
+    /// The key inside `blob`, if it opens; the plain copy is wiped.
+    fn open(&self, blob: &[u8]) -> Result<Option<Key>, Unwrap> {
+        let mut raw = self.wrapper.unwrap(blob)?;
+        let key = Key::try_from(raw.as_slice()).ok();
+        wipe(&mut raw);
+        Ok(key)
     }
 }
 
@@ -243,25 +307,27 @@ impl<W: Wrapper> KeyProvider for WrappedFile<W> {
         let mut keys = Vec::new();
         let mut transient = false;
         let mut seen = Vec::new();
-        for path in [self.primary(), self.backup()] {
+        let current = [self.primary(), self.backup()];
+        for path in current.iter().cloned().chain(self.set_aside_files()) {
+            let in_use = current.contains(&path);
             match Self::read(&path) {
                 FileRead::Absent | FileRead::Damaged => {}
-                FileRead::Failed => transient = true,
+                FileRead::Failed => transient |= in_use,
                 FileRead::Blob(text, blob) => {
                     if seen.contains(&text) {
                         continue;
                     }
                     seen.push(text);
-                    match self.wrapper.unwrap(&blob) {
-                        Ok(raw) => {
-                            if let Ok(key) = Key::try_from(raw.as_slice()) {
-                                if !keys.contains(&key) {
-                                    keys.push(key);
-                                }
+                    match self.open(&blob) {
+                        Ok(Some(key)) => {
+                            if !keys.contains(&key) {
+                                keys.push(key);
                             }
                         }
-                        Err(Unwrap::Permanent) => {}
-                        Err(Unwrap::Transient) => transient = true,
+                        Ok(None) | Err(Unwrap::Permanent) => {}
+                        // Only the key in use decides; an old one set aside
+                        // that does not open is no reason to wait.
+                        Err(Unwrap::Transient) => transient |= in_use,
                     }
                 }
             }
@@ -274,19 +340,46 @@ impl<W: Wrapper> KeyProvider for WrappedFile<W> {
     }
 
     fn create(&self, _records_exist: bool, _prompt: bool) -> Result<Option<Key>, State> {
-        // Whatever is still here could not be opened, permanently. Keep it (a
-        // restored profile may open it again) and start a new key beside it,
-        // so new backups and connects keep working. Old records keep naming
-        // the old key and read as missing; nothing deletes them.
-        Self::set_aside(&self.primary())?;
-        Self::set_aside(&self.backup())?;
-        let key = random_key()?;
+        // The new key is made, wrapped and proven to open before anything is
+        // moved, so a failure here leaves the old files exactly as they were.
+        let mut key = random_key()?;
         let blob = self.wrapper.wrap(&key)?;
+        if self.open(&blob).ok().flatten() != Some(key) {
+            wipe(&mut key);
+            return Err(State::Unavailable);
+        }
         let text = format!(
             "{KEY_FILE_PREFIX}{}",
             base64::engine::general_purpose::STANDARD.encode(blob)
         );
-        Self::write_new(&self.primary(), &text).map_err(|_| State::Unavailable)?;
+        // Whatever is still here could not be opened, permanently. Keep it (a
+        // restored profile may open it again, and `load` still tries it) and
+        // start a new key beside it, so new backups and connects keep working.
+        let mut moved = Vec::new();
+        let restore = |moved: &[(PathBuf, PathBuf)]| {
+            for (from, to) in moved.iter().rev() {
+                if std::fs::rename(to, from).is_err() {
+                    eprintln!(
+                        "toolport: a backup vault key file was left at {}",
+                        to.display()
+                    );
+                }
+            }
+        };
+        for path in [self.primary(), self.backup()] {
+            match Self::set_aside(&path) {
+                Ok(Some(to)) => moved.push((path, to)),
+                Ok(None) => {}
+                Err(state) => {
+                    restore(&moved);
+                    return Err(state);
+                }
+            }
+        }
+        if Self::write_new(&self.primary(), &text).is_err() {
+            restore(&moved);
+            return Err(State::Unavailable);
+        }
         if let Err(error) = Self::write_new(&self.backup(), &text) {
             eprintln!("toolport: backup vault key copy not written: {error}");
         }
@@ -296,26 +389,27 @@ impl<W: Wrapper> KeyProvider for WrappedFile<W> {
     fn repair(&self) {
         let (primary, backup) = (Self::read(&self.primary()), Self::read(&self.backup()));
         let good = |read: &FileRead| match read {
-            FileRead::Blob(text, blob) => self
-                .wrapper
-                .unwrap(blob)
-                .ok()
-                .filter(|raw| raw.len() == 32)
-                .map(|_| text.clone()),
+            FileRead::Blob(text, blob) => {
+                matches!(self.open(blob), Ok(Some(_))).then(|| text.clone())
+            }
             _ => None,
         };
-        match (&primary, &backup) {
-            (FileRead::Absent, _) => {
-                if let Some(text) = good(&backup) {
-                    let _ = Self::write_new(&self.primary(), &text);
-                }
+        // A missing copy is created new; a damaged one (nothing in it can be
+        // read) is replaced from the good one.
+        let restore = |target: &Path, read: &FileRead, text: &str| match read {
+            FileRead::Absent => {
+                let _ = Self::write_new(target, text);
             }
-            (_, FileRead::Absent) => {
-                if let Some(text) = good(&primary) {
-                    let _ = Self::write_new(&self.backup(), &text);
-                }
+            FileRead::Damaged => {
+                let _ = crate::registry::atomic_write(target, text);
             }
             _ => {}
+        };
+        if let Some(text) = good(&backup) {
+            restore(&self.primary(), &primary, &text);
+        }
+        if let Some(text) = good(&primary) {
+            restore(&self.backup(), &backup, &text);
         }
     }
 }
@@ -326,17 +420,6 @@ pub(crate) struct Dpapi;
 #[cfg(target_os = "windows")]
 impl Dpapi {
     const ENTROPY: &'static [u8] = b"toolport-backup-vault-key-v2";
-
-    /// Permanent: the data can never be opened by this user here.
-    pub(crate) fn classify(code: u32) -> Unwrap {
-        match code {
-            // ERROR_INVALID_DATA, NTE_BAD_KEY_STATE (password reset, roamed blob).
-            13 | 0x8009_000B => Unwrap::Permanent,
-            // ERROR_NO_SUCH_LOGON_SESSION (SSH, S4U), a DC that cannot be
-            // reached, and anything unknown may work later.
-            _ => Unwrap::Transient,
-        }
-    }
 
     fn call(input: &[u8], protect: bool) -> Result<Vec<u8>, u32> {
         use windows_sys::Win32::Foundation::{GetLastError, LocalFree};
@@ -385,9 +468,26 @@ impl Dpapi {
         if ok == 0 {
             return Err(unsafe { GetLastError() });
         }
-        let bytes = unsafe { std::slice::from_raw_parts(out.pbData, out.cbData as usize) }.to_vec();
+        if out.pbData.is_null() || out.cbData == 0 {
+            if !out.pbData.is_null() {
+                unsafe { LocalFree(out.pbData.cast()) };
+            }
+            return Ok(Vec::new());
+        }
+        let buffer = unsafe { std::slice::from_raw_parts_mut(out.pbData, out.cbData as usize) };
+        let bytes = buffer.to_vec();
+        // The unprotected key must not linger in freed memory.
+        wipe(buffer);
         unsafe { LocalFree(out.pbData.cast()) };
         Ok(bytes)
+    }
+
+    /// DPAPI round-trips fresh data in this session.
+    fn canary() -> bool {
+        let probe = b"toolport-dpapi-canary";
+        Self::call(probe, true)
+            .and_then(|blob| Self::call(&blob, false))
+            .is_ok_and(|back| back == probe)
     }
 }
 
@@ -397,7 +497,7 @@ impl Wrapper for Dpapi {
         Self::call(key, true).map_err(|_| State::Unavailable)
     }
     fn unwrap(&self, blob: &[u8]) -> Result<Vec<u8>, Unwrap> {
-        Self::call(blob, false).map_err(Self::classify)
+        Self::call(blob, false).map_err(|code| classify_dpapi(code, Self::canary))
     }
 }
 
@@ -438,6 +538,7 @@ pub(crate) mod testing {
 
     /// Forget this thread's cached keys, as a new process would.
     pub(crate) fn forget_keys() {
+        forget_misses();
         OVERRIDE.with(|slot| {
             if let Some(found) = slot.borrow().as_ref() {
                 found.cache.borrow_mut().clear();
@@ -492,9 +593,15 @@ pub(crate) mod testing {
         pub fail: Rc<std::cell::Cell<Option<Unwrap>>>,
     }
 
+    /// A blob names the user it was wrapped for; another user's blob fails
+    /// for good, as a roamed blob or one from before a password reset does.
     impl Wrapper for FakeDpapi {
         fn wrap(&self, key: &[u8]) -> Result<Vec<u8>, State> {
+            if self.fail.get().is_some() {
+                return Err(State::Unavailable);
+            }
             let mut blob = b"dpapi".to_vec();
+            blob.push(self.user);
             blob.extend(key.iter().map(|byte| byte ^ self.user));
             Ok(blob)
         }
@@ -503,6 +610,10 @@ pub(crate) mod testing {
                 return Err(failure);
             }
             let body = blob.strip_prefix(b"dpapi").ok_or(Unwrap::Permanent)?;
+            let (&user, body) = body.split_first().ok_or(Unwrap::Permanent)?;
+            if user != self.user {
+                return Err(Unwrap::Permanent);
+            }
             Ok(body.iter().map(|byte| byte ^ self.user).collect())
         }
     }
@@ -582,6 +693,9 @@ fn cached() -> Vec<Key> {
 }
 
 fn remember(keys: &[Key]) {
+    if !keys.is_empty() {
+        forget_misses();
+    }
     let merge = |into: &mut Vec<Key>| {
         for key in keys {
             if !into.contains(key) {
@@ -619,16 +733,54 @@ fn may_prompt() -> bool {
     !super::backup_vault::is_noninteractive() && !crate::secrets::prompts_blocked()
 }
 
+/// How long a failed key lookup is remembered, so reading many records with
+/// the key missing or locked opens one store session, not one per record.
+const MISS_TTL: std::time::Duration = std::time::Duration::from_secs(5);
+
+thread_local! {
+    static MISSES: std::cell::RefCell<Vec<(String, std::time::Instant, Option<State>)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn forget_misses() {
+    MISSES.with(|misses| misses.borrow_mut().clear());
+}
+
 /// The key a record or envelope names. `Ok(None)`: no such key here (lost, or
-/// another key), which reads as missing.
+/// another key), which reads as missing. Never asks to unlock: reads of saved
+/// backups never prompt; only [`writing_key`] may, for a user's action.
 fn key_for(id: &str) -> Result<Option<Key>, State> {
     if let Some(key) = cached().into_iter().find(|key| key_id(key) == id) {
         return Ok(Some(key));
     }
+    let recent = MISSES.with(|misses| {
+        let mut misses = misses.borrow_mut();
+        misses.retain(|(_, at, _)| at.elapsed() < MISS_TTL);
+        misses
+            .iter()
+            .find(|(missed, _, _)| missed == id)
+            .map(|(_, _, state)| *state)
+    });
+    if let Some(state) = recent {
+        return state.map_or(Ok(None), Err);
+    }
     // Duplicate keychain items: every readable candidate is tried.
-    let keys = using_provider(|provider| provider.load(may_prompt()))?;
-    remember(&keys);
-    Ok(keys.into_iter().find(|key| key_id(key) == id))
+    let found = using_provider(|provider| provider.load(false)).map(|keys| {
+        remember(&keys);
+        keys.into_iter().find(|key| key_id(key) == id)
+    });
+    match &found {
+        Ok(Some(_)) => {}
+        Ok(None) => MISSES.with(|m| {
+            m.borrow_mut()
+                .push((id.into(), std::time::Instant::now(), None))
+        }),
+        Err(state) => MISSES.with(|m| {
+            m.borrow_mut()
+                .push((id.into(), std::time::Instant::now(), Some(*state)))
+        }),
+    }
+    found
 }
 
 fn data_dir() -> Result<PathBuf, State> {
@@ -639,19 +791,76 @@ fn records_dir() -> Result<PathBuf, State> {
     Ok(data_dir()?.join(DIR_NAME))
 }
 
-/// Any record on disk. Unknown counts as yes, so a key is never replaced on
-/// a guess.
+/// Any record a backup file still names. Unknown (a backup file that cannot
+/// be read) counts as yes, so a key is never replaced on a guess; records no
+/// backup names (a lost key's leftovers) do not keep the install on version 1.
 pub(crate) fn records_exist() -> bool {
     let Ok(dir) = records_dir() else {
         return true;
     };
-    match std::fs::read_dir(dir) {
+    let names: Vec<String> = match std::fs::read_dir(dir) {
         Ok(entries) => entries
             .flatten()
-            .any(|entry| entry.file_name().to_str().is_some_and(record_file_name)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            .filter_map(|entry| entry.file_name().to_str().map(str::to_string))
+            .filter(|name| record_file_name(name))
+            .collect(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return false,
+        Err(_) => return true,
+    };
+    if names.is_empty() {
+        return false;
+    }
+    match super::backup_storage::live_local_records() {
+        Ok(live) => names.iter().any(|name| live.contains(name)),
         Err(_) => true,
     }
+}
+
+/// Remove records no backup file names, older than `min_age` (a backup being
+/// written names its records only once its file lands). The caller holds the
+/// client config lock and passes the live set from every backup file.
+pub(crate) fn sweep_orphan_records(
+    live: &std::collections::HashSet<String>,
+    min_age: std::time::Duration,
+) -> usize {
+    let Ok(dir) = records_dir() else {
+        return 0;
+    };
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return 0;
+    };
+    let Ok(_lock) = crate::registry::lock_at(&dir) else {
+        return 0;
+    };
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        let old = entry
+            .metadata()
+            .ok()
+            .filter(|meta| meta.is_file())
+            .and_then(|meta| meta.modified().ok())
+            .and_then(|at| at.elapsed().ok())
+            .is_some_and(|age| age >= min_age);
+        if record_file_name(&name)
+            && !live.contains(&name)
+            && old
+            && std::fs::remove_file(entry.path()).is_ok()
+        {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+/// The file name of the record `account`/`key`.
+pub(crate) fn record_file(account: &str, key: &str) -> String {
+    format!(
+        "{}.rec",
+        crate::registry::sha256_hex(&format!("{account}\0{key}"))
+    )
 }
 
 /// `<64 hex>.rec`, the only files this vault writes (besides `atomic_write`
@@ -662,8 +871,7 @@ pub(crate) fn record_file_name(name: &str) -> bool {
 }
 
 fn record_path(account: &str, key: &str) -> Result<PathBuf, State> {
-    let name = crate::registry::sha256_hex(&format!("{account}\0{key}"));
-    Ok(records_dir()?.join(format!("{name}.rec")))
+    Ok(records_dir()?.join(record_file(account, key)))
 }
 
 fn locked_message(state: State) -> String {
@@ -751,7 +959,7 @@ struct Record {
 }
 
 /// One record's value. `Ok(None)`: absent, or sealed with a key that is not
-/// here (missing; the record is kept). Never asks unless a user's action does.
+/// here (missing; the record is kept). Never asks to unlock.
 pub(crate) fn status(account: &str, key: &str) -> Result<Option<String>, State> {
     let path = record_path(account, key)?;
     let text = match std::fs::read_to_string(&path) {
@@ -761,8 +969,9 @@ pub(crate) fn status(account: &str, key: &str) -> Result<Option<String>, State> 
         Err(_) => return Err(State::Unavailable),
     };
     let record: Record = serde_json::from_str(&text).map_err(|_| State::Corrupt)?;
+    // A newer Toolport's record is not damage: never redacted over.
     if record.toolport_backup_record != RECORD_VERSION {
-        return Err(State::Corrupt);
+        return Err(State::Unavailable);
     }
     let Some(root) = key_for(&record.key_id)? else {
         return Ok(None);
@@ -914,7 +1123,8 @@ mod tests {
                 forged.to_string(),
             )
             .unwrap();
-            assert_eq!(status("client-backup-a", "k3"), Err(State::Corrupt));
+            // A newer record version is unknown, not damaged.
+            assert_eq!(status("client-backup-a", "k3"), Err(State::Unavailable));
         });
     }
 
@@ -928,10 +1138,13 @@ mod tests {
             forget_keys();
             assert_eq!(status("client-backup-a", "k"), Ok(None));
             assert!(record_path_for_test("client-backup-a", "k").exists());
-            // Records exist, so no new key replaces the old one.
-            assert_eq!(writing_key(), Ok(None));
-            assert_eq!(keychain.creates.get(), 1);
+            // No backup file names that record, so it does not hold the
+            // install back: a new key is made, and the record is kept.
+            let new = writing_key().unwrap().unwrap();
+            assert_ne!(new, id);
+            assert_eq!(keychain.creates.get(), 2);
             assert!(record_path_for_test("client-backup-a", "k").exists());
+            assert_eq!(status("client-backup-a", "k"), Ok(None));
         });
     }
 
@@ -1068,6 +1281,18 @@ mod tests {
             );
             std::fs::write(dir.join(KEY_FILE), "toolport-backup-key-v2:!!").unwrap();
             assert_eq!(provider.load(false), Ok(vec![key]));
+            // A damaged copy (not only a missing one) is replaced from the good one.
+            provider.repair();
+            assert_eq!(
+                std::fs::read_to_string(dir.join(KEY_FILE)).unwrap(),
+                primary
+            );
+            std::fs::write(dir.join(format!("{KEY_FILE}.bak")), "garbage").unwrap();
+            provider.repair();
+            assert_eq!(
+                std::fs::read_to_string(dir.join(format!("{KEY_FILE}.bak"))).unwrap(),
+                primary
+            );
         });
     }
 
@@ -1093,6 +1318,7 @@ mod tests {
                 // A password reset: the old key is gone for good. Its records
                 // read as missing and stay, its file is kept aside, and a new
                 // key lets new backups (and connects) carry on.
+                forget_keys();
                 fail.set(Some(Unwrap::Permanent));
                 assert_eq!(status("client-backup-a", "k"), Ok(None));
                 fail.set(None);
@@ -1123,6 +1349,105 @@ mod tests {
         });
     }
 
+    /// Another user's (or a pre-reset) key file: a new key is made beside it,
+    /// and once the old profile is back its records open again.
+    #[test]
+    fn a_lost_wrapped_key_stays_a_candidate_and_reopens_old_records() {
+        crate::secrets::tests::with_isolated_vault(|| {
+            let dir = crate::registry::conduit_dir().unwrap();
+            let fail = Rc::new(std::cell::Cell::new(None));
+            let as_user = |user: u8| -> Rc<dyn KeyProvider> {
+                Rc::new(WrappedFile {
+                    wrapper: FakeDpapi {
+                        user,
+                        fail: fail.clone(),
+                    },
+                    dir: dir.clone(),
+                })
+            };
+            let old = with_provider(as_user(1), || {
+                let id = writing_key().unwrap().unwrap();
+                seal(&id, "client-backup-a", "k", "old").unwrap();
+                id
+            });
+            let original = std::fs::read_to_string(dir.join(KEY_FILE)).unwrap();
+            with_provider(as_user(2), || {
+                assert_eq!(status("client-backup-a", "k"), Ok(None));
+                // Preparing the new key fails (the wrap itself): nothing is moved.
+                fail.set(Some(Unwrap::Permanent));
+                assert!(writing_key().is_err());
+                assert!(WrappedFile::<FakeDpapi>::read(&dir.join(KEY_FILE)).is_blob());
+                fail.set(None);
+                assert_eq!(
+                    std::fs::read_to_string(dir.join(KEY_FILE)).unwrap(),
+                    original
+                );
+                let new = writing_key().unwrap().unwrap();
+                assert_ne!(new, old);
+                seal(&new, "client-backup-a", "n", "new").unwrap();
+            });
+            // The old profile is back: both keys open.
+            with_provider(as_user(1), || {
+                assert_eq!(
+                    status("client-backup-a", "k").unwrap().as_deref(),
+                    Some("old")
+                );
+                assert_eq!(status("client-backup-a", "n"), Ok(None));
+            });
+        });
+    }
+
+    #[test]
+    fn bad_key_state_is_lost_only_when_dpapi_works_in_this_session() {
+        assert_eq!(classify_dpapi(13, || false), Unwrap::Permanent);
+        assert_eq!(classify_dpapi(0x8009_000B, || true), Unwrap::Permanent);
+        // S4U, WinRM, a network logon: no master key here, so maybe later.
+        assert_eq!(classify_dpapi(0x8009_000B, || false), Unwrap::Transient);
+        let asked = std::cell::Cell::new(false);
+        assert_eq!(
+            classify_dpapi(1312, || {
+                asked.set(true);
+                true
+            }),
+            Unwrap::Transient
+        );
+        assert!(!asked.get(), "the canary runs only for a bad key state");
+        assert_eq!(classify_dpapi(1722, || true), Unwrap::Transient);
+        let mut secret = [9u8; 4];
+        wipe(&mut secret);
+        assert_eq!(secret, [0; 4]);
+    }
+
+    /// Reading saved backups never asks to unlock, outside `noninteractive`
+    /// too, and a missing or locked key is looked up once, not per record.
+    #[test]
+    fn reads_never_prompt_and_a_failed_key_lookup_is_not_repeated() {
+        isolated(|keychain| {
+            let id = writing_key().unwrap().unwrap();
+            seal(&id, "client-backup-a", "k1", "one").unwrap();
+            seal(&id, "client-backup-a", "k2", "two").unwrap();
+            forget_keys();
+            keychain.prompted_loads.set(0);
+            keychain.loads.set(0);
+            keychain.state.set(Some(State::Locked));
+            keychain.prompt_unlocks.set(true);
+            for _ in 0..3 {
+                assert_eq!(status("client-backup-a", "k1"), Err(State::Locked));
+                assert_eq!(status("client-backup-a", "k2"), Err(State::Locked));
+                assert_eq!(mac(&id, "text"), Err(State::Locked));
+            }
+            assert_eq!(keychain.prompted_loads.get(), 0);
+            assert_eq!(keychain.loads.get(), 1);
+            // A user's action (writing) may ask, once; reads then work.
+            assert_eq!(writing_key().unwrap().as_deref(), Some(&*id));
+            assert_eq!(keychain.prompted_loads.get(), 1);
+            assert_eq!(
+                status("client-backup-a", "k2").unwrap().as_deref(),
+                Some("two")
+            );
+        });
+    }
+
     #[cfg(target_os = "windows")]
     #[test]
     fn dpapi_wraps_for_this_user_and_splits_permanent_from_transient_errors() {
@@ -1134,10 +1459,7 @@ mod tests {
         let last = damaged.len() - 1;
         damaged[last] ^= 0xff;
         assert!(Dpapi.unwrap(&damaged).is_err());
-        assert_eq!(Dpapi::classify(13), Unwrap::Permanent);
-        assert_eq!(Dpapi::classify(0x8009_000B), Unwrap::Permanent);
-        assert_eq!(Dpapi::classify(1312), Unwrap::Transient);
-        assert_eq!(Dpapi::classify(1722), Unwrap::Transient);
+        assert!(Dpapi::canary());
     }
 
     /// Fixed vectors: records and envelopes on disk depend on these exact
