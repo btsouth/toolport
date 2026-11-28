@@ -2857,12 +2857,16 @@ fn add(scope: &Scope, id: &str, name: &str, value: &str) -> bool {
 /// credential, a JSON blob (OAuth state) registers its token, secret and password
 /// fields, and a URL registers its password and secret-named query values.
 pub fn register(owner: &str, key: &str, value: &str) {
+    register_with_floor_update(owner, key, value, true);
+}
+
+fn register_with_floor_update(owner: &str, key: &str, value: &str, update_floor: bool) {
     if value.trim().is_empty() {
         return;
     }
     // Checked before any derived form (`Bearer <value>`, base64, hex, JSON).
     let short = below_log_floor(value);
-    {
+    if update_floor {
         let mut below = BELOW_FLOOR
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -4887,7 +4891,9 @@ pub fn scrub_value_now(owner: &str, key: &str, value: &str) -> Result<(), String
     if below_log_floor(value) {
         return Ok(());
     }
-    register(owner, key, value);
+    // Scrubbing a retired (old) value must never clear a BELOW_FLOOR note
+    // recorded for the new short value replacing it.
+    register_with_floor_update(owner, key, value, false);
     let Some(dir) = scrub_dir_now() else {
         return Ok(());
     };

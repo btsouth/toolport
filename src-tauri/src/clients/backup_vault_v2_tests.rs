@@ -500,8 +500,8 @@ fn the_orphan_sweep_spares_every_name_a_backup_file_uses() {
             orphaned_backup_names(&account(), &live, &entries),
             vec!["orphan-old".to_string()]
         );
-        // One unreadable backup file stops the sweep.
-        std::fs::write(dir.join("2-mcp.json"), [0xff, 0xfe, 0x00]).unwrap();
+        // One damaged or unreadable backup file stops the sweep.
+        std::fs::write(dir.join("2-mcp.json"), "{\"toolportBackupVer").unwrap();
         let called = std::cell::Cell::new(false);
         sweep_orphaned_keychain_backups(std::time::Duration::from_secs(1), |_, _| {
             called.set(true);
@@ -722,4 +722,92 @@ fn healing_without_the_key_keeps_exact_recovery_for_when_it_returns() {
         crate::secrets::set_secret("a", "OTHER_TOKEN", "sk-wrong-value-here").unwrap();
         assert!(read_exact(&path, &f.source).is_err());
     });
+}
+
+/// Foreign binary files (e.g. `.DS_Store`, `tax.zip`) and crash-truncated
+/// `.conduit-tmp` files under `backups/` do not disable the orphan sweeps,
+/// whereas any symlink under `backups/` aborts the sweep so live envelopes
+/// behind a linked client folder are never deleted.
+#[test]
+fn sweep_ignores_binary_and_temp_files_but_aborts_on_links() {
+    crate::secrets::tests::with_isolated_vault(|| {
+        clear();
+        reset_missing();
+        let data = crate::registry::conduit_dir().unwrap();
+        let dir = data.join("backups/cursor");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("1-mcp.json");
+        register("a", "API_KEY", SECRET);
+        let encoded = encode(&path, &config(&[("API_KEY", SECRET)])).unwrap();
+        clear();
+        std::fs::write(&path, &encoded).unwrap();
+        let live_key = envelope(&encoded).unwrap().key;
+
+        // Non-UTF-8 binary file and a truncated atomic_write temp file.
+        std::fs::write(data.join("backups/.DS_Store"), [0xff, 0xfe, 0x00, 0x80]).unwrap();
+        std::fs::write(
+            dir.join("1-mcp.json.123.1.conduit-tmp"),
+            "{\"toolportBackupVer",
+        )
+        .unwrap();
+        let mut seen = None;
+        sweep_orphaned_keychain_backups(std::time::Duration::from_secs(1), |_, live| {
+            seen = Some(live.clone());
+            0
+        });
+        let live = seen.expect("binary and temp siblings must not disable sweep");
+        assert!(live.contains(&live_key));
+
+        #[cfg(unix)]
+        {
+            let linked_target = data.join("external-backups");
+            std::fs::create_dir_all(&linked_target).unwrap();
+            let link = data.join("backups/linked-client");
+            std::os::unix::fs::symlink(&linked_target, &link).unwrap();
+            let mut ran = false;
+            sweep_orphaned_keychain_backups(std::time::Duration::from_secs(1), |_, _| {
+                ran = true;
+                0
+            });
+            assert!(!ran, "a link under backups/ must abort the sweep");
+            std::fs::remove_file(&link).unwrap();
+        }
+    });
+}
+
+/// A future local record version with a changed schema still reads as
+/// Unavailable (never Corrupt), so downgrading never triggers redaction over it.
+#[test]
+fn future_record_with_different_schema_reads_as_unavailable() {
+    v2(|f| {
+        let dir = crate::registry::conduit_dir()
+            .unwrap()
+            .join(backup_local::DIR_NAME);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join(backup_local::record_file(&account(), "future-key"));
+        std::fs::write(&file, r#"{"toolportBackupRecord":9,"newField":"v9-shape"}"#).unwrap();
+        assert_eq!(
+            backup_local::status(&account(), "future-key"),
+            Err(crate::secrets::BackupSecretError::Unavailable)
+        );
+        let _ = f;
+    });
+}
+
+/// Replacing a long secret with a short one keeps the short-secret status note
+/// even when the old long value is scrubbed right after.
+#[test]
+fn scrubbing_a_retired_long_secret_keeps_short_replacement_note() {
+    let _data = crate::registry::DataDirTestEnv::new("short-replacement-note");
+    crate::secret_redact::register("srv-short-note", "FLAG", "1");
+    crate::secret_redact::scrub_value_now("srv-short-note", "FLAG", "long-retired-secret-value")
+        .unwrap();
+    let notes = crate::secret_redact::status_notes();
+    assert!(
+        notes
+            .iter()
+            .any(|note| note.contains("srv-short-note/FLAG")),
+        "short replacement note was cleared by retired scrub: {notes:?}"
+    );
+    crate::secret_redact::forget_short_value("srv-short-note", "FLAG");
 }

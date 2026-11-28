@@ -144,12 +144,18 @@ pub(crate) enum Unlock {
 pub(crate) fn request_unlock() -> Unlock {
     #[cfg(test)]
     if let Some(answer) = fake::unlock() {
+        if answer == Unlock::Open {
+            super::backup_local::forget_misses();
+        }
         return answer;
     }
     // Trust the unlock session's own answer: a separate store check can time
     // out behind another keyring user and would call an open keyring locked.
     match secret_service::unlock() {
-        Ok(()) => Unlock::Open,
+        Ok(()) => {
+            super::backup_local::forget_misses();
+            Unlock::Open
+        }
         Err(()) => Unlock::StillLocked,
     }
 }

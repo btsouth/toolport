@@ -1517,7 +1517,7 @@ fn redact_in_place(
     // Envelopes without value hashes authenticate copies only together.
     let hashed = !saved.value_hashes.is_empty() || saved.references.is_empty();
     let mut value_hashes = saved.value_hashes.clone();
-    let mut copies = Vec::new();
+    let mut copies: Vec<String> = Vec::new();
     for (reference, value) in fresh {
         let mut index = references.len();
         while fallback.contains(&format!("TOOLPORT_MISSING_CREDENTIAL_{index}"))
@@ -1539,6 +1539,13 @@ fn redact_in_place(
             && value.bytes().any(|byte| byte.is_ascii_alphabetic())
             && fallback.contains(value.as_str())
         {
+            for copy in &copies {
+                let _ = if saved.local() {
+                    backup_vault::delete_local(&saved.account, copy)
+                } else {
+                    backup_vault::delete(&saved.account, copy, false)
+                };
+            }
             return Err("Could not protect every credential occurrence in client recovery. Client config unchanged.".into());
         }
         // A copy beside the others, so the payload can still be rebuilt
@@ -1630,7 +1637,9 @@ fn collect_live(text: &str, depth: usize, live: &mut LiveNames) -> Result<(), St
 }
 
 /// Every regular file under `root`, in any folder and with any name
-/// (unknown clients, forgotten `client@location` folders); links are skipped.
+/// (unknown clients, forgotten `client@location` folders). Any link or
+/// reparse point aborts the walk: live envelopes may sit behind a linked
+/// client backup folder, so a sweep must never run without seeing them.
 fn every_file_under(root: &Path) -> Result<Vec<PathBuf>, String> {
     fn walk(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) -> Result<(), String> {
         if depth > 8 {
@@ -1640,7 +1649,10 @@ fn every_file_under(root: &Path) -> Result<Vec<PathBuf>, String> {
             let path = entry.map_err(|e| e.to_string())?.path();
             let meta = std::fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
             if crate::purge::is_link(&meta) {
-                continue;
+                return Err(format!(
+                    "The backups folder contains a link ({})",
+                    path.display()
+                ));
             }
             if meta.is_dir() {
                 walk(&path, depth + 1, out)?;
@@ -1656,8 +1668,10 @@ fn every_file_under(root: &Path) -> Result<Vec<PathBuf>, String> {
 }
 
 /// Every name any file under `backups/` uses. `Ok(None)`: there is no
-/// backups folder. An error when any file cannot be read or is a wrapper this
-/// build cannot parse, so nothing is ever swept on partial knowledge.
+/// backups folder. Non-UTF-8 files (e.g. `.DS_Store`, `Thumbs.db`, user
+/// archives) and `atomic_write` temporaries (`*.conduit-tmp`) are skipped so
+/// foreign files or a crashed write do not disable sweeps; real I/O errors,
+/// links, and damaged or newer wrappers still fail closed.
 fn live_names() -> Result<Option<LiveNames>, String> {
     let root = crate::registry::conduit_dir()
         .ok_or("no data directory")?
@@ -1670,8 +1684,19 @@ fn live_names() -> Result<Option<LiveNames>, String> {
     }
     let mut live = LiveNames::default();
     for path in every_file_under(&root)? {
-        let text = std::fs::read_to_string(&path)
-            .map_err(|e| format!("Could not read {}: {e}", path.display()))?;
+        if path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.ends_with(".conduit-tmp"))
+        {
+            continue;
+        }
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            // Not text, so not a config Toolport could seal: left untouched.
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => continue,
+            Err(e) => return Err(format!("Could not read {}: {e}", path.display())),
+        };
         collect_live(&text, 0, &mut live).map_err(|e| format!("{e} ({})", path.display()))?;
     }
     Ok(Some(live))

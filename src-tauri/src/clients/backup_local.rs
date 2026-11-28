@@ -693,13 +693,12 @@ fn cached() -> Vec<Key> {
 }
 
 fn remember(keys: &[Key]) {
-    if !keys.is_empty() {
-        forget_misses();
-    }
-    let merge = |into: &mut Vec<Key>| {
+    let mut added = false;
+    let mut merge = |into: &mut Vec<Key>| {
         for key in keys {
             if !into.contains(key) {
                 into.push(*key);
+                added = true;
             }
         }
     };
@@ -726,6 +725,9 @@ fn remember(keys: &[Key]) {
             }
         }
     }
+    if added {
+        forget_misses();
+    }
 }
 
 /// A user's action may ask to unlock the store; background work never does.
@@ -742,7 +744,7 @@ thread_local! {
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
-fn forget_misses() {
+pub(crate) fn forget_misses() {
     MISSES.with(|misses| misses.borrow_mut().clear());
 }
 
@@ -968,8 +970,16 @@ pub(crate) fn status(account: &str, key: &str) -> Result<Option<String>, State> 
         Err(e) if e.kind() == std::io::ErrorKind::InvalidData => return Err(State::Corrupt),
         Err(_) => return Err(State::Unavailable),
     };
-    let record: Record = serde_json::from_str(&text).map_err(|_| State::Corrupt)?;
-    // A newer Toolport's record is not damage: never redacted over.
+    // Check the version before deserializing the fixed Record schema so a
+    // newer Toolport's record with renamed or added fields reads as
+    // Unavailable rather than Corrupt (and is never redacted over).
+    let raw: serde_json::Value = serde_json::from_str(&text).map_err(|_| State::Corrupt)?;
+    if let Some(version) = raw.get("toolportBackupRecord").and_then(|v| v.as_u64()) {
+        if version != RECORD_VERSION {
+            return Err(State::Unavailable);
+        }
+    }
+    let record: Record = serde_json::from_value(raw).map_err(|_| State::Corrupt)?;
     if record.toolport_backup_record != RECORD_VERSION {
         return Err(State::Unavailable);
     }
