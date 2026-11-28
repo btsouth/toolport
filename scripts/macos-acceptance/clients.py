@@ -179,6 +179,15 @@ CLIENTS = [
         ),
     },
     {
+        "id": "codebuddy",
+        "name": "CodeBuddy Code",
+        "path": ".codebuddy/.mcp.json",
+        "marker": ".codebuddy",
+        "format": "json-mcpServers",
+        "doc": "https://www.codebuddy.ai/ (~/.codebuddy/.mcp.json, JSONC mcpServers)",
+        "seed": {"mcpServers": {"filesystem": USER_SERVER}},
+    },
+    {
         "id": "kiro",
         "name": "Kiro",
         "path": ".kiro/settings/mcp.json",

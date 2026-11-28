@@ -39,6 +39,7 @@ below for you, so you never have to edit these by hand.
 | nanobot (HKUDS)         | `~/.nanobot/config.json`                                                                                                                                                     | JSON (`tools.mcpServers`)          |
 | ZCode                   | `~/.zcode/cli/config.json`                                                                                                                                                   | JSON (`mcp.servers`)               |
 | Command Code            | `~/.commandcode/mcp.json`                                                                                                                                                    | JSON (`mcpServers`)                |
+| CodeBuddy Code          | `~/.codebuddy/.mcp.json` (legacy `~/.codebuddy/mcp.json` or `~/.codebuddy.json`)                                                                                             | JSONC (`mcpServers`)               |
 | WorkBuddy               | `~/.workbuddy/mcp.json`                                                                                                                                                      | JSON (`mcpServers`)                |
 | WorkBuddy AI            | `~/.workbuddy-ai/mcp.json`                                                                                                                                                   | JSON (`mcpServers`)                |
 | Tabnine Agent           | `~/.tabnine/mcp_servers.json`                                                                                                                                                | JSON (`mcpServers`)                |
@@ -365,6 +366,17 @@ merged.
 Toolport never creates either folder. Per-project `.workbuddy/mcp.json` files are
 left alone. WorkBuddy is a separate product from CodeBuddy Code, which reads
 `~/.codebuddy/.mcp.json`.
+
+### CodeBuddy Code setup
+
+CodeBuddy Code keeps its user MCP servers in ~/.codebuddy/.mcp.json under
+mcpServers. Toolport prefers that JSONC file and preserves comments and trailing
+commas when it updates the gateway entry. Older installations may still have
+~/.codebuddy/mcp.json or ~/.codebuddy.json; when the modern file is absent,
+Toolport uses the first existing legacy file so Connect and Disconnect affect the
+file CodeBuddy reads. Project .mcp.json files are left alone. Toolport uses a
+Lazy discovery default until CodeBuddy's native tool-search and refresh behavior
+are verified.
 
 ### Tabnine Agent setup
 

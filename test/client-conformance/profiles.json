@@ -2272,6 +2272,43 @@
       }
     },
     {
+      "id": "codebuddy",
+      "evidence": "documentation only",
+      "initialize": null,
+      "initialMethods": [],
+      "listChanged": {
+        "supported": null,
+        "detail": "unverified"
+      },
+      "source": "https://www.codebuddy.ai/",
+      "observedSessionKind": null,
+      "clientVersion": null,
+      "recordedAt": null,
+      "uncaptured": {
+        "recordedAt": "2026-11-29",
+        "clientVersion": null,
+        "reason": "CodeBuddy Code has no unattended MCP handshake capture in this environment."
+      },
+      "evidenceLevel": "documentation only",
+      "features": {
+        "roots": {
+          "status": "unverified"
+        },
+        "sampling": {
+          "status": "unverified"
+        },
+        "elicitation": {
+          "status": "unverified"
+        },
+        "resources": {
+          "status": "unverified"
+        },
+        "prompts": {
+          "status": "unverified"
+        }
+      }
+    },
+    {
       "id": "workbuddy",
       "evidence": "documentation only",
       "initialize": null,

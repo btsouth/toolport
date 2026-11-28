@@ -1124,6 +1124,7 @@ fn resolve_client_config_path(
         "openhands" => home.join(".openhands").join("mcp.json"),
         "nanobot" => home.join(".nanobot").join("config.json"),
         "command-code" => home.join(".commandcode").join("mcp.json"),
+        "codebuddy" => home.join(".codebuddy").join(".mcp.json"),
         "workbuddy" => home.join(".workbuddy").join("mcp.json"),
         "workbuddy-ai" => home.join(".workbuddy-ai").join("mcp.json"),
         "tabnine" => home.join(".tabnine").join("mcp_servers.json"),
@@ -1684,6 +1685,29 @@ fn claude_settings_backup_name(path: &Path) -> String {
     format!("claude-settings-{}.json", &digest[..16])
 }
 
+/// CodeBuddy Code prefers ~/.codebuddy/.mcp.json and still reads the two
+/// legacy locations when the modern file is absent. Keep an existing legacy file
+/// selected so Connect and Disconnect modify the file CodeBuddy actually loads.
+fn codebuddy_path() -> Option<PathBuf> {
+    Some(codebuddy_path_for_home(&home()?))
+}
+
+fn codebuddy_path_for_home(home: &Path) -> PathBuf {
+    let primary = home.join(".codebuddy").join(".mcp.json");
+    if primary.is_file() {
+        return primary;
+    }
+    for legacy in [
+        home.join(".codebuddy").join("mcp.json"),
+        home.join(".codebuddy.json"),
+    ] {
+        if legacy.is_file() {
+            return legacy;
+        }
+    }
+    primary
+}
+
 fn client_config_path(client_id: &str) -> Option<PathBuf> {
     client_config_path_with_home(client_id, home())
 }
@@ -1703,6 +1727,9 @@ fn client_config_path_with_home(client_id: &str, home: Option<PathBuf>) -> Optio
         }
     }
     let home = home?;
+    if client_id == "codebuddy" {
+        return Some(codebuddy_path_for_home(&home));
+    }
     if client_id == "claude-code" {
         if let Some(dir) = claude_config_dir_override() {
             return Some(claude_code_config_path(&dir));
@@ -1825,6 +1852,7 @@ fn resolve_client_config_path_linux_in(
         "openhands" => home.join(".openhands").join("mcp.json"),
         "nanobot" => home.join(".nanobot").join("config.json"),
         "command-code" => home.join(".commandcode").join("mcp.json"),
+        "codebuddy" => home.join(".codebuddy").join(".mcp.json"),
         "workbuddy" => home.join(".workbuddy").join("mcp.json"),
         "workbuddy-ai" => home.join(".workbuddy-ai").join("mcp.json"),
         "tabnine" => home.join(".tabnine").join("mcp_servers.json"),
@@ -3598,6 +3626,20 @@ fn defs() -> Vec<ClientDef> {
             // manage the user one so the gateway is available everywhere. Bare `command` and
             // `url` entries read as stdio and http, and `type` is accepted for `transport`.
             path: || client_config_path("command-code"),
+            plugin_scan: None,
+        },
+        ClientDef {
+            location: None,
+            id: "codebuddy",
+            discovery: discovery::capabilities("codebuddy"),
+            tool_names: None,
+            name: "CodeBuddy Code",
+            format: Format::JsonMcpServers,
+            uses_connectors: false,
+            // CodeBuddy Code uses JSONC at ~/.codebuddy/.mcp.json. Existing
+            // installations may still use ~/.codebuddy/mcp.json or
+            // ~/.codebuddy.json; codebuddy_path selects those legacy files.
+            path: codebuddy_path,
             plugin_scan: None,
         },
         ClientDef {
@@ -17205,6 +17247,7 @@ command = "npx"
             "junie",
             "devin-cli",
             "command-code",
+            "codebuddy",
             "workbuddy",
             "workbuddy-ai",
             "tabnine",
@@ -17219,6 +17262,39 @@ command = "npx"
             );
             assert!((d.path)().is_some(), "{id} path should resolve");
         }
+    }
+
+    #[test]
+    fn codebuddy_prefers_modern_and_legacy_config_paths() {
+        let home = temp_path("codebuddy-paths");
+        std::fs::create_dir_all(home.join(".codebuddy")).unwrap();
+        let primary = home.join(".codebuddy").join(".mcp.json");
+        let legacy_dir = home.join(".codebuddy").join("mcp.json");
+        let legacy_home = home.join(".codebuddy.json");
+
+        assert_eq!(codebuddy_path_for_home(&home), primary);
+        std::fs::write(&legacy_home, "{}").unwrap();
+        assert_eq!(codebuddy_path_for_home(&home), legacy_home);
+        std::fs::write(&legacy_dir, "{}").unwrap();
+        assert_eq!(codebuddy_path_for_home(&home), legacy_dir);
+        std::fs::write(&primary, "{}").unwrap();
+        assert_eq!(codebuddy_path_for_home(&home), primary);
+        std::fs::remove_dir_all(home).ok();
+    }
+
+    #[test]
+    fn codebuddy_jsonc_mcp_servers_parse() {
+        let content = r#"{ // CodeBuddy keeps JSONC comments
+  "mcpServers": {
+    "existing": {
+      "command": "npx",
+      "args": ["-y", "demo"],
+    },
+  },
+}"#;
+        let servers = parse_json(content, "mcpServers").unwrap();
+        assert_eq!(servers.len(), 1);
+        assert_eq!(servers[0].name, "existing");
     }
 
     #[test]
@@ -18535,6 +18611,9 @@ rules:
             }),
             ("kilo-code", |home, _| {
                 home.join(".config").join("kilo").join("kilo.jsonc")
+            }),
+            ("codebuddy", |home, _| {
+                home.join(".codebuddy").join(".mcp.json")
             }),
             ("qwen-code", |home, _| {
                 home.join(".qwen").join("settings.json")

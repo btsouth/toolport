@@ -133,6 +133,9 @@ const CLIENT_PATHS: &[(&str, &str, Expect)] = &[
     ("command-code", "JsonMcpServers", |h, _| {
         h.join(".commandcode/mcp.json")
     }),
+    ("codebuddy", "JsonMcpServers", |h, _| {
+        h.join(".codebuddy/.mcp.json")
+    }),
     ("workbuddy", "JsonMcpServers", |h, _| {
         h.join(".workbuddy/mcp.json")
     }),
