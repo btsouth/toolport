@@ -219,6 +219,21 @@ fn find_block(existing: &str, scope: Scope) -> Option<(usize, usize)> {
     Some((start, end))
 }
 
+/// Whether `scope`'s markers in `existing` form at most one complete block.
+/// Orphan or duplicate START/END markers, or an END before START, mark a
+/// hand-edited file that Toolport refuses to rewrite.
+fn markers_are_sound(existing: &str, scope: Scope) -> bool {
+    let starts = existing
+        .match_indices(scope.sentinel_start_prefix())
+        .count();
+    let ends = existing.match_indices(scope.sentinel_end()).count();
+    match (starts, ends) {
+        (0, 0) => true,
+        (1, 1) => find_block(existing, scope).is_some(),
+        _ => false,
+    }
+}
+
 /// Insert or replace the managed block in a shared file, leaving every byte outside the block
 /// untouched.
 ///
@@ -375,6 +390,9 @@ pub fn write_target(t: &Target, id: &str, version: i64, content: &str) -> ApplyS
                 Ok(s) => s,
                 Err(_) => return ApplyState::Error,
             };
+            if !markers_are_sound(&existing, t.scope) {
+                return ApplyState::Error;
+            }
             if block_is_current(&existing, t.scope, id, version, content) {
                 return ApplyState::Applied; // already up to date; skip the write
             }
@@ -417,6 +435,9 @@ pub fn current_state(t: &Target, id: &str, version: i64, content: &str) -> Apply
         Strategy::OwnedFile => {
             let desired = render_owned_file(t.scope, id, version, content);
             (existing == desired, desired.chars().count())
+        }
+        Strategy::SentinelBlock if !markers_are_sound(&existing, t.scope) => {
+            return ApplyState::Error;
         }
         Strategy::SentinelBlock => (
             block_is_current(&existing, t.scope, id, version, content),
@@ -675,6 +696,33 @@ mod tests {
             char_cap: None,
             blocked_if_present: None,
         }
+    }
+
+    #[test]
+    fn orphan_or_duplicate_start_marker_is_never_written_over() {
+        let s = Scratch::new();
+        let t = block_target(s.path("AGENTS.md"), Scope::Team);
+        let start = Scope::Team.start_marker(TEAM, 1);
+        let end = Scope::Team.sentinel_end();
+        for existing in [
+            format!("intro\n{start}\nmy own notes\n"),
+            format!("{start}\nold\n{end}\nmine\n{start}\nmore mine\n{end}\n"),
+            format!("mine\n{end}\n{start}\nunfinished\n"),
+        ] {
+            std::fs::write(&t.path, &existing).unwrap();
+            assert_eq!(write_target(&t, TEAM, 2, "Org rule"), ApplyState::Error);
+            assert_eq!(current_state(&t, TEAM, 2, "Org rule"), ApplyState::Error);
+            // A second sync must not take the user's text with it either.
+            assert_eq!(write_target(&t, TEAM, 2, "Org rule"), ApplyState::Error);
+            assert_eq!(std::fs::read_to_string(&t.path).unwrap(), existing);
+        }
+        // A sound block still updates in place.
+        std::fs::write(&t.path, format!("mine\n\n{start}\nold\n{end}\n")).unwrap();
+        assert_eq!(write_target(&t, TEAM, 2, "Org rule"), ApplyState::Applied);
+        assert_eq!(current_state(&t, TEAM, 2, "Org rule"), ApplyState::Applied);
+        assert!(std::fs::read_to_string(&t.path)
+            .unwrap()
+            .starts_with("mine\n"));
     }
 
     #[test]
@@ -965,5 +1013,35 @@ mod tests {
         assert!(std::fs::read_to_string(&mangled)
             .unwrap()
             .contains(SENTINEL_START_PREFIX));
+    }
+
+    #[test]
+    fn orphan_and_duplicate_end_markers_are_rejected() {
+        let s = Scratch::new();
+        let valid_block = render_block(Scope::Team, TEAM, 1, "Org rule");
+        for (name, content) in [
+            ("orphan-end.md", format!("user text\n{SENTINEL_END}\n")),
+            (
+                "duplicate-end.md",
+                format!("{valid_block}\nuser text\n{SENTINEL_END}\n"),
+            ),
+            (
+                "end-before-block.md",
+                format!("{SENTINEL_END}\nuser text\n{valid_block}\n"),
+            ),
+        ] {
+            let t = block_target(s.path(name), Scope::Team);
+            std::fs::write(&t.path, &content).unwrap();
+            assert_eq!(
+                current_state(&t, TEAM, 1, "Org rule"),
+                ApplyState::Error,
+                "{name} should fail current_state"
+            );
+            assert!(
+                matches!(write_target(&t, TEAM, 1, "Org rule"), ApplyState::Error),
+                "{name} should fail write_target"
+            );
+            assert_eq!(std::fs::read_to_string(&t.path).unwrap(), content);
+        }
     }
 }

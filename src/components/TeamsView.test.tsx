@@ -32,6 +32,11 @@ vi.mock("@tauri-apps/api/event", () => ({
 const { openExternal } = vi.hoisted(() => ({ openExternal: vi.fn() }));
 vi.mock("@/lib/openUrl", () => ({ openExternal }));
 
+const { toast } = vi.hoisted(() => ({
+  toast: Object.assign(vi.fn(), { warning: vi.fn(), error: vi.fn(), success: vi.fn() }),
+}));
+vi.mock("sonner", () => ({ toast }));
+
 import { listen } from "@tauri-apps/api/event";
 import { TeamsView } from "./TeamsView";
 import {
@@ -122,6 +127,29 @@ describe("TeamsView shared-server update", () => {
     expect(screen.getByText(/Reconnect from the Teams website/)).toBeInTheDocument();
     expect(api.teamDisconnect).not.toHaveBeenCalled();
   });
+
+  it.each([null, "keychain locked"])(
+    "leaves the team after confirmation and warns when its token stays: %s",
+    async (warning) => {
+      const onRegistryChange = vi.fn();
+      const left = { ...registry, team: null } as unknown as Registry;
+      api.teamDisconnect.mockResolvedValueOnce({ registry: left, warning });
+      render(<TeamsView registry={registry} onRegistryChange={onRegistryChange} />);
+      await userEvent.click(screen.getByRole("button", { name: "Disconnect app" }));
+      const dialog = await screen.findByRole("dialog");
+      await userEvent.click(
+        within(dialog).getByRole("button", { name: "Disconnect app" }),
+      );
+      await waitFor(() => expect(onRegistryChange).toHaveBeenCalledWith(left));
+      expect(
+        await screen.findByText(
+          "Left the team. Its servers were removed; your own are untouched.",
+        ),
+      ).toBeInTheDocument();
+      if (warning) expect(toast.warning).toHaveBeenCalledWith(warning);
+      else expect(toast.warning).not.toHaveBeenCalled();
+    },
+  );
 
   it.each([null, "Unable to refresh local setup"])(
     "publishes only after confirmation and distinguishes local outcome: %s",

@@ -841,12 +841,13 @@ fn add_http_client(
     })
 }
 
-/// Remove a registered HTTP-bridge client (revokes its token).
+/// Remove a registered HTTP-bridge client (revokes its token). A managed
+/// `client:` entry is refused, as in GTK: Disconnect on the Clients page removes
+/// it together with that client's config.
 #[tauri::command]
 fn remove_http_client(state: State<RegistryState>, id: String) -> Result<Registry, String> {
     let (reg, _) = write_registry(state.inner(), |reg| {
-        reg.http_clients.retain(|c| c.id != id);
-        Ok(())
+        crate::registry_controller::apply_remove_http_client(reg, &id)
     })?;
     Ok(reg)
 }
@@ -2702,13 +2703,24 @@ async fn team_account_link() -> Result<String, String> {
         .map_err(|e| e.to_string())?
 }
 
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TeamDisconnected {
+    registry: Registry,
+    /// The team is gone, but something was left behind (its keychain token).
+    warning: Option<String>,
+}
+
+/// Leaving cleans rules files and the keychain, so it runs off the main thread.
 #[tauri::command]
-fn team_disconnect(state: State<RegistryState>) -> Result<Registry, String> {
+async fn team_disconnect(state: State<'_, RegistryState>) -> Result<TeamDisconnected, String> {
     refresh_from_disk(state.inner())?;
-    teams::disconnect()?;
-    let fresh = reload_into_state(state.inner())?;
+    let warning = tauri::async_runtime::spawn_blocking(teams::disconnect)
+        .await
+        .map_err(|e| e.to_string())??;
+    let registry = reload_into_state(state.inner())?;
     nudge_gateway(state.inner());
-    Ok(fresh)
+    Ok(TeamDisconnected { registry, warning })
 }
 
 #[tauri::command]
@@ -3670,12 +3682,17 @@ struct ReapOutcome {
 
 /// Stop obsolete gateway processes (older versions / stale paths), keeping the
 /// current resolved binary. Safe to run any time; used from Settings and launch.
+/// Scanning and stopping processes can take seconds, so off the main thread.
 #[tauri::command]
-fn stop_stale_gateways(
-    bridge: State<HttpBridgeState>,
-    advice: State<RestartAdvice>,
-) -> ReapOutcome {
-    reap_stale_and_restore_bridge(bridge.inner(), advice.inner())
+async fn stop_stale_gateways(app: tauri::AppHandle) -> Result<ReapOutcome, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        reap_stale_and_restore_bridge(
+            app.state::<HttpBridgeState>().inner(),
+            app.state::<RestartAdvice>().inner(),
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 /// Apps that need restarting, without running a reaper pass.

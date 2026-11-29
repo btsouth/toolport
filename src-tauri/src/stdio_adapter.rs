@@ -322,8 +322,25 @@ fn spawn_daemon() -> Result<(), String> {
         use std::os::unix::process::CommandExt;
         command.process_group(0);
     }
-    command
-        .spawn()
+    // The daemon serves every client, so it must outlive the console and job of
+    // the one that started it: closing a terminal tab otherwise ends it for all.
+    #[cfg(windows)]
+    let spawned = {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(daemon_creation_flags(true));
+        match command.spawn() {
+            // A job that forbids breakaway refuses the flag; detach from the
+            // console at least.
+            Err(error) if breakaway_refused(&error) => {
+                command.creation_flags(daemon_creation_flags(false));
+                command.spawn()
+            }
+            other => other,
+        }
+    };
+    #[cfg(not(windows))]
+    let spawned = command.spawn();
+    spawned
         .map(|mut child| {
             // Reap exited daemons while this adapter stays connected. Dropping
             // Child alone leaves a zombie after a crash or version handover.
@@ -332,6 +349,30 @@ fn spawn_daemon() -> Result<(), String> {
             });
         })
         .map_err(|error| format!("could not start the host daemon: {error}"))
+}
+
+/// Windows process creation flags for the shared daemon: no console, its own
+/// process group (a Ctrl+C in the client's console does not reach it), and,
+/// when the client's job allows it, outside that job.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn daemon_creation_flags(breakaway: bool) -> u32 {
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+    const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let flags = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW;
+    if breakaway {
+        flags | CREATE_BREAKAWAY_FROM_JOB
+    } else {
+        flags
+    }
+}
+
+/// Whether a spawn failed because the job refused `CREATE_BREAKAWAY_FROM_JOB`
+/// (`ERROR_ACCESS_DENIED`, which std reports as `PermissionDenied`).
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn breakaway_refused(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::PermissionDenied
 }
 
 /// Start this client's own gateway beside a wedged shared daemon. It is never
@@ -2445,6 +2486,24 @@ fn read_bounded_line<R: BufRead>(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn windows_daemon_detaches_and_falls_back_without_breakaway() {
+        let with = daemon_creation_flags(true);
+        let without = daemon_creation_flags(false);
+        for flag in [0x0000_0008, 0x0000_0200, 0x0800_0000] {
+            assert_eq!(with & flag, flag);
+            assert_eq!(without & flag, flag);
+        }
+        assert_eq!(with & 0x0100_0000, 0x0100_0000);
+        assert_eq!(without & 0x0100_0000, 0);
+        assert!(breakaway_refused(&std::io::Error::from(
+            std::io::ErrorKind::PermissionDenied
+        )));
+        assert!(!breakaway_refused(&std::io::Error::from(
+            std::io::ErrorKind::NotFound
+        )));
+    }
+
     use super::*;
 
     /// The Tools tab can give a Run a longer request deadline; nothing can

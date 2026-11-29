@@ -1,5 +1,6 @@
 import { msg, translate, useI18n } from "@/lib/i18n";
 import { useEffect, useState, type ReactNode } from "react";
+import { toast } from "sonner";
 import { invoke } from "@tauri-apps/api/core";
 import type { ArgBinding, Registry } from "@/lib/types";
 import {
@@ -684,7 +685,11 @@ export function PersonalSyncView({
                   variant="outline"
                   disabled={busy}
                   onClick={() =>
-                    void run(async () => onRegistryChange(await teamDisconnect()))
+                    void run(async () => {
+                      const { registry: left, warning } = await teamDisconnect();
+                      onRegistryChange(left);
+                      if (warning) toast.warning(warning);
+                    })
                   }
                 >
                   {t("Sign out")}

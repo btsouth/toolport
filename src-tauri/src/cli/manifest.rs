@@ -949,11 +949,20 @@ pub fn plan_up(
                         create: false,
                         line,
                     }),
-                    Err(_) => steps.push(Step::RulesPointer {
-                        agent: (*agent).into(),
-                        path: rel,
-                        create: true,
-                        line,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        steps.push(Step::RulesPointer {
+                            agent: (*agent).into(),
+                            path: rel,
+                            create: true,
+                            line,
+                        })
+                    }
+                    // Unreadable is not missing: a UTF-16 or locked file must
+                    // never be replaced by a one-line pointer.
+                    Err(e) => steps.push(Step::Problem {
+                        message: format!(
+                            "{rel} could not be read ({e}), so it was left unchanged. Save it as UTF-8 or add the line {line} yourself"
+                        ),
                     }),
                 }
             }
@@ -1544,6 +1553,38 @@ fn symlink(target: &Path, link: &Path) -> std::io::Result<()> {
     }
 }
 
+/// Point a rule file at the shared rules. A new file is created only when none
+/// exists, and an existing one is rewritten atomically with its text kept.
+fn write_rules_pointer(file: &Path, create: bool, line: &str) -> Result<(), String> {
+    use std::io::Write;
+    if create {
+        let mut out = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(file)
+            .map_err(|e| e.to_string())?;
+        return out
+            .write_all(format!("{line}\n").as_bytes())
+            .map_err(|e| e.to_string());
+    }
+    let text = std::fs::read_to_string(file).map_err(|e| e.to_string())?;
+    if mentions(&text, &line[1..]) {
+        return Ok(());
+    }
+    let sep = if text.ends_with('\n') || text.is_empty() {
+        ""
+    } else {
+        "\n"
+    };
+    let permissions = std::fs::metadata(file).ok().map(|m| m.permissions());
+    crate::registry::atomic_write(file, &format!("{text}{sep}\n{line}\n"))?;
+    // The atomic write creates its file owner-only; a rule file keeps its mode.
+    if let Some(permissions) = permissions {
+        let _ = std::fs::set_permissions(file, permissions);
+    }
+    Ok(())
+}
+
 fn apply_up(ctx: &Ctx, manifest: &Manifest, project: &Path, report: &mut UpReport) {
     for step in report.steps.clone() {
         match step {
@@ -1554,18 +1595,7 @@ fn apply_up(ctx: &Ctx, manifest: &Manifest, project: &Path, report: &mut UpRepor
                 agent,
             } => {
                 let file = project.join(&path);
-                let result = if create {
-                    std::fs::write(&file, format!("{line}\n"))
-                } else {
-                    std::fs::read_to_string(&file).and_then(|text| {
-                        let sep = if text.ends_with('\n') || text.is_empty() {
-                            ""
-                        } else {
-                            "\n"
-                        };
-                        std::fs::write(&file, format!("{text}{sep}\n{line}\n"))
-                    })
-                };
+                let result = write_rules_pointer(&file, create, &line);
                 match result {
                     Ok(()) => report
                         .applied
@@ -2001,6 +2031,104 @@ GITHUB_TOKEN = "op://Engineering/GitHub/token"
 name = "linear"
 url = "https://mcp.linear.app/mcp"
 "#;
+
+    fn rules_project(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("toolport-up-rules-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("AGENTS.md"), "# Rules\n").unwrap();
+        dir
+    }
+
+    fn rules_plan(project: &Path) -> Vec<Step> {
+        let manifest: Manifest =
+            toml::from_str("version = 1\nname = \"demo\"\n[rules]\nsource = \"AGENTS.md\"\n")
+                .unwrap();
+        let snapshot = Snapshot {
+            clients: vec![super::super::scan::tests::client("claude-code", Vec::new())],
+            inventory: None,
+            inventory_error: None,
+            toolport: Vec::new(),
+        };
+        plan_up(&manifest, project, &snapshot, &[])
+    }
+
+    #[test]
+    fn unreadable_rule_file_is_reported_and_never_replaced() {
+        let _lock = crate::registry::data_dir_test_lock();
+        let project = rules_project("utf16");
+        let _data = crate::registry::DataDirOverride::set(project.join("data"));
+        // UTF-16 LE with a BOM, as PowerShell and Notepad save it.
+        let utf16: Vec<u8> = [0xFF, 0xFE]
+            .into_iter()
+            .chain("# Mine\n".encode_utf16().flat_map(|u| u.to_le_bytes()))
+            .collect();
+        std::fs::write(project.join("CLAUDE.md"), &utf16).unwrap();
+        let steps = rules_plan(&project);
+        assert!(
+            !steps
+                .iter()
+                .any(|s| matches!(s, Step::RulesPointer { path, .. } if path == "CLAUDE.md")),
+            "{steps:?}"
+        );
+        assert!(steps.iter().any(|s| matches!(
+            s,
+            Step::Problem { message } if message.contains("CLAUDE.md") && message.contains("left unchanged")
+        )));
+        assert_eq!(std::fs::read(project.join("CLAUDE.md")).unwrap(), utf16);
+        // Even a stale create plan cannot clobber a file that appeared since.
+        let error =
+            write_rules_pointer(&project.join("CLAUDE.md"), true, "@AGENTS.md").unwrap_err();
+        assert!(!error.is_empty());
+        assert_eq!(std::fs::read(project.join("CLAUDE.md")).unwrap(), utf16);
+        std::fs::remove_dir_all(project).unwrap();
+    }
+
+    #[test]
+    fn missing_rule_file_is_created_and_existing_one_is_appended() {
+        let _lock = crate::registry::data_dir_test_lock();
+        let project = rules_project("create");
+        let _data = crate::registry::DataDirOverride::set(project.join("data"));
+        let steps = rules_plan(&project);
+        assert!(steps.iter().any(|s| matches!(
+            s,
+            Step::RulesPointer { path, create: true, .. } if path == "CLAUDE.md"
+        )));
+        let file = project.join("CLAUDE.md");
+        write_rules_pointer(&file, true, "@AGENTS.md").unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "@AGENTS.md\n");
+
+        std::fs::write(&file, "# Mine").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        let steps = rules_plan(&project);
+        assert!(steps.iter().any(|s| matches!(
+            s,
+            Step::RulesPointer { path, create: false, .. } if path == "CLAUDE.md"
+        )));
+        write_rules_pointer(&file, false, "@AGENTS.md").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "# Mine\n\n@AGENTS.md\n"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o644);
+        }
+        // A second run finds the pointer and leaves the file alone.
+        write_rules_pointer(&file, false, "@AGENTS.md").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "# Mine\n\n@AGENTS.md\n"
+        );
+        std::fs::remove_dir_all(project).unwrap();
+    }
 
     #[test]
     fn a_clean_manifest_loads() {

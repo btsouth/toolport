@@ -88,7 +88,8 @@ fn read_revision(path: &Path) -> Result<Revision, String> {
         }
     };
     let meta = file.metadata().map_err(|e| e.to_string())?;
-    if !meta.is_file() || meta.len() > crate::clients::MAX_CONFIG_BYTES {
+    let limit = crate::clients::config_read_limit();
+    if !meta.is_file() || meta.len() > limit {
         return Err(format!(
             "{} is not a regular file within the config size limit",
             path.display()
@@ -98,10 +99,10 @@ fn read_revision(path: &Path) -> Result<Revision, String> {
     hook("read", path);
     let file_identity = Identity::of(&meta, &file)?;
     let mut text = String::new();
-    file.take(crate::clients::MAX_CONFIG_BYTES + 1)
+    file.take(limit + 1)
         .read_to_string(&mut text)
         .map_err(|e| e.to_string())?;
-    if text.len() as u64 > crate::clients::MAX_CONFIG_BYTES {
+    if text.len() as u64 > limit {
         return Err("Client config exceeds size limit".into());
     }
     Ok(Revision {
@@ -118,6 +119,31 @@ fn sibling(dest: &Path) -> PathBuf {
         std::process::id(),
         ATOMIC_WRITE_SEQ.fetch_add(1, Ordering::Relaxed)
     ))
+}
+
+/// Retry `op` while it fails the way Windows fails a file operation another process
+/// briefly holds open (Defender, the search indexer, OneDrive), as the registry's
+/// own publish rename does. `check` runs before every retry and stops it, with its
+/// error, once the file is no longer the revision being replaced. The outer error
+/// is that check; the inner result is the operation's last attempt.
+fn retry_transient<T>(
+    check: impl Fn() -> Result<(), String>,
+    retryable: impl Fn(&std::io::Error) -> bool,
+    mut op: impl FnMut() -> std::io::Result<T>,
+) -> Result<std::io::Result<T>, String> {
+    let mut delay = super::RENAME_BACKOFF_START;
+    let mut attempt = 1;
+    loop {
+        match op() {
+            Err(error) if attempt < super::RENAME_ATTEMPTS && retryable(&error) => {
+                std::thread::sleep(delay);
+                delay = (delay * 2).min(super::RENAME_BACKOFF_CAP);
+                attempt += 1;
+                check()?;
+            }
+            result => return Ok(result),
+        }
+    }
 }
 
 fn identity(path: &Path) -> Result<Option<Identity>, String> {
@@ -243,12 +269,17 @@ fn rename_no_clobber(source: &Path, dest: &Path) -> std::io::Result<()> {
     use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
     let source = native_path(source)?;
     let dest = native_path(dest)?;
-    // Zero flags omit MOVEFILE_REPLACE_EXISTING.
-    if unsafe { MoveFileExW(source.as_ptr(), dest.as_ptr(), 0) } != 0 {
-        Ok(())
-    } else {
-        Err(std::io::Error::last_os_error())
-    }
+    // Zero flags omit MOVEFILE_REPLACE_EXISTING, so a retry can never clobber a
+    // file that appeared meanwhile: it fails with AlreadyExists instead.
+    let attempt = || {
+        if unsafe { MoveFileExW(source.as_ptr(), dest.as_ptr(), 0) } != 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    };
+    retry_transient(|| Ok(()), super::transient_rename_error, attempt)
+        .unwrap_or_else(|error| Err(std::io::Error::other(error)))
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
@@ -329,8 +360,16 @@ fn cleanup_published(path: &Path) {
 }
 
 /// Return false only when the OS or filesystem explicitly lacks exchange.
+///
+/// `check` runs before a retried attempt (Windows only, where another process can
+/// hold `dest` open for a moment) and stops the retry if `dest` changed.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn exchange(replacement: &Path, dest: &Path, displaced: &Path) -> Result<bool, String> {
+fn exchange(
+    replacement: &Path,
+    dest: &Path,
+    displaced: &Path,
+    _check: &dyn Fn() -> Result<(), String>,
+) -> Result<bool, String> {
     use std::os::unix::ffi::OsStrExt;
     let source =
         std::ffi::CString::new(replacement.as_os_str().as_bytes()).map_err(|e| e.to_string())?;
@@ -364,33 +403,50 @@ fn exchange(replacement: &Path, dest: &Path, displaced: &Path) -> Result<bool, S
 }
 
 #[cfg(windows)]
-fn exchange(replacement: &Path, dest: &Path, displaced: &Path) -> Result<bool, String> {
+fn exchange(
+    replacement: &Path,
+    dest: &Path,
+    displaced: &Path,
+    check: &dyn Fn() -> Result<(), String>,
+) -> Result<bool, String> {
     use windows_sys::Win32::Storage::FileSystem::ReplaceFileW;
+    /// `ERROR_UNABLE_TO_REMOVE_REPLACED`: nothing moved, both files keep their names.
+    const UNABLE_TO_REMOVE_REPLACED: i32 = 1175;
     let source = native_path(replacement).map_err(|e| e.to_string())?;
     let target = native_path(dest).map_err(|e| e.to_string())?;
     let backup = native_path(displaced).map_err(|e| e.to_string())?;
-    if unsafe {
-        ReplaceFileW(
-            target.as_ptr(),
-            source.as_ptr(),
-            backup.as_ptr(),
-            0,
-            std::ptr::null(),
-            std::ptr::null(),
-        )
-    } != 0
-    {
-        return Ok(true);
-    }
-    let error = std::io::Error::last_os_error();
+    let attempt = || {
+        if unsafe {
+            ReplaceFileW(
+                target.as_ptr(),
+                source.as_ptr(),
+                backup.as_ptr(),
+                0,
+                std::ptr::null(),
+                std::ptr::null(),
+            )
+        } != 0
+        {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    };
+    // Retry only while nothing has moved: once the user's file sits at the
+    // backup name, the failure is partial and is recovered below instead.
+    let retryable = |error: &std::io::Error| {
+        !displaced.exists()
+            && (super::transient_rename_error(error)
+                || error.raw_os_error() == Some(UNABLE_TO_REMOVE_REPLACED))
+    };
+    let error = match retry_transient(check, retryable, attempt)? {
+        Ok(()) => return Ok(true),
+        Err(error) => error,
+    };
     // Partial failures may already have moved the user's file to backup. Never
     // clean that backup up, and recover the pathname without overwriting a save.
     if displaced.exists() {
-        let _ = fs::hard_link(displaced, dest);
-        return Err(format!(
-            "ReplaceFile failed: {error}; displaced config retained at {}",
-            displaced.display()
-        ));
+        return Err(replace_file_partial_failure(&error, dest, displaced));
     }
     match error.raw_os_error() {
         Some(1 | 50 | 120) => Ok(false), // INVALID_FUNCTION, NOT_SUPPORTED, CALL_NOT_IMPLEMENTED
@@ -400,8 +456,45 @@ fn exchange(replacement: &Path, dest: &Path, displaced: &Path) -> Result<bool, S
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-fn exchange(_: &Path, _: &Path, _: &Path) -> Result<bool, String> {
+fn exchange(
+    _: &Path,
+    _: &Path,
+    _: &Path,
+    _: &dyn Fn() -> Result<(), String>,
+) -> Result<bool, String> {
     Ok(false)
+}
+
+/// Put the user's config back at `dest` after `ReplaceFile` moved it to
+/// `displaced` and then failed, and say exactly where it is if that fails too.
+/// The restore never overwrites a config the client saved meanwhile.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn replace_file_partial_failure(
+    error: &dyn std::fmt::Display,
+    dest: &Path,
+    displaced: &Path,
+) -> String {
+    match publish_no_clobber(displaced, dest) {
+        Ok(()) => {
+            sync_parent(dest);
+            let copy = if displaced.exists() {
+                format!("; a copy is retained at {}", displaced.display())
+            } else {
+                String::new()
+            };
+            format!("ReplaceFile failed: {error}; the original config was restored{copy}")
+        }
+        Err(restore) if restore.kind() == std::io::ErrorKind::AlreadyExists => format!(
+            "ReplaceFile failed: {error}; the client saved a new config meanwhile, and the previous one is retained at {}",
+            displaced.display()
+        ),
+        Err(restore) => format!(
+            "ReplaceFile failed: {error}, and restoring the config also failed: {restore}. {} is now missing; your config is saved at {}. Rename it back to {} to recover it",
+            dest.display(),
+            displaced.display(),
+            dest.display()
+        ),
+    }
 }
 
 /// Write or remove a client config. An operating system error names the file.
@@ -496,7 +589,14 @@ fn commit_revision(
     let use_exchange = !FORCE_FALLBACK.with(|slot| slot.get());
     #[cfg(not(test))]
     let use_exchange = true;
-    if use_exchange && exchange(&tmp, &dest, &displaced)? {
+    let unchanged = || {
+        if read_revision(&dest)?.text == expected.text {
+            Ok(())
+        } else {
+            Err(CHANGED.to_string())
+        }
+    };
+    if use_exchange && exchange(&tmp, &dest, &displaced, &unchanged)? {
         // From here cleanup must never delete unverified displaced bytes.
         cleanup.disarm();
         let matches = fs::symlink_metadata(&displaced).is_ok_and(|meta| meta.is_file())
@@ -506,7 +606,7 @@ fn commit_revision(
             let rollback_displaced = sibling(&dest);
             #[cfg(not(windows))]
             let rollback_displaced = displaced.clone();
-            if !exchange(&displaced, &dest, &rollback_displaced).map_err(|error| {
+            if !exchange(&displaced, &dest, &rollback_displaced, &|| Ok(())).map_err(|error| {
                 format!(
                     "Could not reverse exchange: {error}; config retained at {}",
                     displaced.display()
@@ -543,7 +643,17 @@ fn commit_revision(
         if identity(&dest)? != expected.identity {
             return Err(CHANGED.into());
         }
-        fs::rename(&tmp, &dest).map_err(|e| e.to_string())?;
+        let same_file = || {
+            if identity(&dest)? == expected.identity {
+                Ok(())
+            } else {
+                Err(CHANGED.to_string())
+            }
+        };
+        retry_transient(same_file, super::transient_rename_error, || {
+            fs::rename(&tmp, &dest)
+        })?
+        .map_err(|e| e.to_string())?;
         cleanup.disarm();
     }
     sync_parent(&dest);
@@ -561,7 +671,17 @@ fn remove(dest: &Path, expected: &Revision) -> Result<(), String> {
     let tombstone = sibling(dest);
     #[cfg(test)]
     hook("remove", dest);
-    fs::rename(dest, &tombstone).map_err(|e| {
+    let unchanged = || {
+        if read_revision(dest)?.text == expected.text {
+            Ok(())
+        } else {
+            Err(CHANGED.to_string())
+        }
+    };
+    retry_transient(unchanged, super::transient_rename_error, || {
+        fs::rename(dest, &tombstone)
+    })?
+    .map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
             CHANGED.into()
         } else {
@@ -654,6 +774,101 @@ mod tests {
             FORCE_CLEANUP_ERROR.with(|slot| slot.set(false));
         }
     }
+    #[test]
+    fn transient_failures_are_retried_while_the_file_is_unchanged() {
+        let busy = || std::io::Error::from_raw_os_error(32);
+        let tries = std::cell::Cell::new(0);
+        let result = retry_transient(
+            || Ok(()),
+            |_| true,
+            || {
+                tries.set(tries.get() + 1);
+                if tries.get() < 3 {
+                    Err(busy())
+                } else {
+                    Ok(tries.get())
+                }
+            },
+        );
+        assert_eq!(result.unwrap().unwrap(), 3);
+
+        // A changed file stops the retry with the check's error.
+        tries.set(0);
+        let result = retry_transient(
+            || Err(CHANGED.to_string()),
+            |_| true,
+            || -> std::io::Result<()> {
+                tries.set(tries.get() + 1);
+                Err(busy())
+            },
+        );
+        assert_eq!(result.unwrap_err(), CHANGED);
+        assert_eq!(tries.get(), 1);
+
+        // A lasting failure gives up after the bounded attempts with its own error.
+        tries.set(0);
+        let result = retry_transient(
+            || Ok(()),
+            |_| true,
+            || -> std::io::Result<()> {
+                tries.set(tries.get() + 1);
+                Err(busy())
+            },
+        );
+        assert_eq!(result.unwrap().unwrap_err().raw_os_error(), Some(32));
+        assert_eq!(tries.get(), super::super::RENAME_ATTEMPTS);
+
+        // Anything else is reported at once.
+        tries.set(0);
+        let result = retry_transient(
+            || Ok(()),
+            |_| false,
+            || -> std::io::Result<()> {
+                tries.set(tries.get() + 1);
+                Err(busy())
+            },
+        );
+        assert!(result.unwrap().is_err());
+        assert_eq!(tries.get(), 1);
+    }
+
+    #[test]
+    fn replace_file_partial_failure_restores_or_names_the_backup() {
+        // ReplaceFile moved the config to the backup name and stopped.
+        let (dir, path) = fixture();
+        let displaced = sibling(&path);
+        fs::rename(&path, &displaced).unwrap();
+        let message = replace_file_partial_failure(&"sharing violation", &path, &displaced);
+        assert!(message.contains("restored"), "{message}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "original");
+        fs::remove_dir_all(dir).unwrap();
+
+        // A save that appeared meanwhile is kept, and the old config is named.
+        let (dir, path) = fixture();
+        let displaced = sibling(&path);
+        fs::rename(&path, &displaced).unwrap();
+        fs::write(&path, "client save").unwrap();
+        let message = replace_file_partial_failure(&"sharing violation", &path, &displaced);
+        assert!(
+            message.contains(&displaced.display().to_string()),
+            "{message}"
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), "client save");
+        assert_eq!(fs::read_to_string(&displaced).unwrap(), "original");
+        fs::remove_dir_all(dir).unwrap();
+
+        // When the restore fails too, the error says the path is empty and where
+        // the config is, instead of failing silently.
+        let _forced = ForcedUnsupported::new(true);
+        let (dir, path) = fixture();
+        let gone = dir.join("gone").join("config.json");
+        let message = replace_file_partial_failure(&"sharing violation", &gone, &path);
+        assert!(message.contains("is now missing"), "{message}");
+        assert!(message.contains(&path.display().to_string()), "{message}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "original");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[cfg(unix)]
     #[test]
     fn enotsup_is_an_unsupported_operation() {

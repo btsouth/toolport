@@ -5,6 +5,7 @@ import { isPersonalSync } from "@/lib/personalSync";
 import { TeamSharePreview } from "./TeamSharePreview";
 import { teamShareAction } from "@/lib/teamShare";
 import { useEffect, useState } from "react";
+import { toast } from "sonner";
 import {
   RefreshCw,
   LogOut,
@@ -353,7 +354,9 @@ export function TeamsView({
 
   const onDisconnect = () =>
     run("disconnect", async () => {
-      onRegistryChange(await teamDisconnect());
+      const { registry: left, warning } = await teamDisconnect();
+      onRegistryChange(left);
+      if (warning) toast.warning(warning);
       setNotice({
         key: msg("Left the team. Its servers were removed; your own are untouched."),
       });

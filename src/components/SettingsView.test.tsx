@@ -8,6 +8,7 @@ import { toastError } from "@/lib/toast";
 import { SettingsView } from "./SettingsView";
 import {
   clientsNeedingRestart,
+  deleteProfile,
   disconnectAllClients,
   dataRemovalPlan,
   removeToolportData,
@@ -39,6 +40,7 @@ vi.mock("@/lib/api", async (importOriginal) => {
   return {
     ...actual,
     disconnectAllClients: vi.fn(),
+    deleteProfile: vi.fn(),
     dataRemovalPlan: vi.fn(),
     removeToolportData: vi.fn(),
     getRegistry: vi.fn(),
@@ -797,6 +799,88 @@ it("shows server permissions immediately for an empty access set", () => {
   expect(
     screen.queryByRole("button", { name: /Choose tools for GitHub/ }),
   ).not.toBeInTheDocument();
+});
+
+it("names what uses an access set and deletes it only after confirmation", async () => {
+  const user = userEvent.setup();
+  const onChange = vi.fn();
+  const scoped: Registry = {
+    ...registry,
+    version: 3,
+    defaultAccessProfileId: "default",
+    profiles: [
+      ...registry.profiles,
+      { id: "billing", name: "Billing", enabledServerIds: ["github"] },
+      { id: "spare", name: "Spare", enabledServerIds: [] },
+    ],
+    clientScopes: { cursor: "Billing", codex: "default" },
+    folderProfiles: [{ path: "/work/invoices", profile: "billing" }],
+  };
+  vi.mocked(deleteProfile).mockResolvedValue({ ...scoped, profiles: registry.profiles });
+  render(
+    <ThemeProvider>
+      <SettingsView page="access" registry={scoped} onRegistryChange={onChange} />
+    </ThemeProvider>,
+  );
+  const deletes = screen.getAllByRole("button", { name: "Delete access set" });
+  // The default set cannot be deleted; Billing can.
+  expect(deletes[0]).toBeDisabled();
+  await user.click(deletes[1]);
+  const dialog = await screen.findByRole("dialog");
+  expect(within(dialog).getByText("Delete Billing?")).toBeInTheDocument();
+  expect(
+    within(dialog).getByText(/Used by cursor, \/work\/invoices\./),
+  ).toBeInTheDocument();
+  expect(deleteProfile).not.toHaveBeenCalled();
+
+  await user.click(within(dialog).getByRole("button", { name: "Cancel" }));
+  expect(deleteProfile).not.toHaveBeenCalled();
+
+  // A set nothing uses says so.
+  await user.click(deletes[2]);
+  const spare = await screen.findByRole("dialog");
+  expect(within(spare).getByText("Delete Spare?")).toBeInTheDocument();
+  expect(
+    within(spare).getByText("No client or project folder uses it. This can't be undone."),
+  ).toBeInTheDocument();
+  await user.click(within(spare).getByRole("button", { name: "Cancel" }));
+  await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+
+  await user.click(deletes[1]);
+  await user.click(
+    within(await screen.findByRole("dialog")).getByRole("button", {
+      name: "Delete access set",
+    }),
+  );
+  await waitFor(() => expect(deleteProfile).toHaveBeenCalledWith("billing"));
+  expect(onChange).toHaveBeenCalledWith(
+    expect.objectContaining({ profiles: registry.profiles }),
+  );
+});
+
+it("shows a managed HTTP client as managed instead of offering Revoke", async () => {
+  vi.mocked(httpBridgeStatus).mockResolvedValueOnce({
+    running: true,
+    port: 8765,
+    url: "http://localhost:8765",
+    token: "bridge-token",
+    keyringLocked: false,
+  });
+  const withClients: Registry = {
+    ...registry,
+    httpClients: [
+      { id: "client:cursor", label: "Cursor", tokenSha256: "a", profile: "" },
+      { id: "webui", label: "Open WebUI", tokenSha256: "b", profile: "" },
+    ],
+  };
+  render(
+    <ThemeProvider>
+      <SettingsView page="access" registry={withClients} onRegistryChange={vi.fn()} />
+    </ThemeProvider>,
+  );
+  expect(await screen.findByText("Managed client")).toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Revoke Cursor" })).not.toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Revoke Open WebUI" })).toBeInTheDocument();
 });
 
 describe("Remove Toolport from all clients", () => {

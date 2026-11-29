@@ -815,6 +815,7 @@ fn refresh_token_under_lock(
             return Ok(token);
         }
     }
+    let exchanged_state = source_state.clone();
     let state: OAuthState = decode_vaulted_json(Ok(source_state), "OAuth state")?
         .ok_or("no stored OAuth state to refresh")?;
     let rt = state
@@ -846,6 +847,9 @@ fn refresh_token_under_lock(
     let block_private = oauth::host_of_url(token_endpoint)
         .map(|h| !oauth::host_is_definitely_private(&h))
         .unwrap_or(true);
+    // What the vault held when this exchange started. A Sign out, browser Sign in
+    // or pasted token in the meantime replaces or clears it, and must win.
+    let source_vaulted_state = credentials.vaulted_state.clone();
     let tokens = oauth::refresh(
         token_endpoint,
         &state.client_id,
@@ -853,6 +857,25 @@ fn refresh_token_under_lock(
         state.resource.as_deref(),
         block_private,
     )?;
+    // Those writers hold the auth lock, so check and save under it too. If it
+    // cannot be had, still check: losing a rotated refresh token is worse than
+    // the narrow window left.
+    let _auth = crate::registry_controller::acquire_auth_lock(server_id)
+        .map_err(|cause| {
+            warn(&format!(
+                "OAuth refresh saving without the auth lock: {cause}"
+            ))
+        })
+        .ok();
+    if let Some(current) = superseded_refresh(
+        server_id,
+        source_vaulted_state.as_deref(),
+        exchanged_state.as_deref(),
+    ) {
+        credentials.pending = None;
+        credentials.read_vault(server_id)?;
+        return current;
+    }
     // Persist rotated refresh metadata first. If replacing the access token then
     // fails, the next attempt still has the new refresh token and can recover;
     // the reverse order could strand a new access token with an invalidated old
@@ -898,6 +921,49 @@ fn refresh_token_under_lock(
     }
     credentials.token = Some(token.access_token.clone());
     Ok(token)
+}
+
+/// The credential to use instead of a refresh that finished after the user
+/// changed this server's sign-in, or `None` while the vault still holds either
+/// the vaulted state or the pending state the refresh started from. A vault
+/// state read failure is not treated as changed, so the refreshed state is
+/// saved as before; once a state change is seen, an access-token read failure
+/// returns an error rather than overwriting the newer sign-in.
+fn superseded_refresh(
+    server_id: &str,
+    source_vaulted_state: Option<&str>,
+    exchanged_state: Option<&str>,
+) -> Option<Result<RefreshedToken, String>> {
+    let state = secrets::get_secret_result(server_id, STATE_KEY).ok()?;
+    if state.as_deref() == source_vaulted_state || state.as_deref() == exchanged_state {
+        return None;
+    }
+    warn("OAuth sign-in changed during a token refresh; the refreshed token was discarded.");
+    let access = match secrets::get_secret_result(server_id, secrets::HTTP_AUTH_KEY) {
+        Ok(access) => access,
+        Err(_) => {
+            return Some(Err(
+                "This server's sign-in changed while its token was refreshing; try again."
+                    .to_string(),
+            ));
+        }
+    };
+    Some(match access {
+        Some(access_token) => Ok(RefreshedToken {
+            access_token,
+            expires_at: state
+                .as_deref()
+                .and_then(|json| serde_json::from_str::<OAuthState>(json).ok())
+                .and_then(|state| state.expires_at),
+        }),
+        None if state.is_none() => Err(
+            "Signed out of this server while its token was refreshing. Sign in again to use it."
+                .to_string(),
+        ),
+        None => Err(
+            "This server's sign-in changed while its token was refreshing; try again.".to_string(),
+        ),
+    })
 }
 
 /// Complete an interactive step-up flow for a runtime `insufficient_scope`
@@ -2534,6 +2600,86 @@ mod tests {
             let _ = self.release.try_send(());
             self.server.unblock();
             self.worker.take().unwrap().join().unwrap();
+        }
+    }
+
+    #[test]
+    fn oauth_refresh_in_flight_never_overwrites_a_newer_sign_in_choice() {
+        // Sign out, pasted token, browser sign-in.
+        for change in 0..3 {
+            secrets::tests::with_isolated_vault(|| {
+                std::thread::scope(|scope| {
+                    let endpoint = RotatingEndpoint::new();
+                    endpoint.seed();
+                    let holder = scope.spawn(|| {
+                        refresh_token_with_pending(
+                            "rotation",
+                            || lock_oauth_refresh("rotation"),
+                            &mut CredentialState::default(),
+                            true,
+                            None,
+                        )
+                        .map(|token| token.access_token)
+                    });
+                    endpoint
+                        .started
+                        .recv_timeout(Duration::from_secs(5))
+                        .unwrap();
+                    match change {
+                        0 => {
+                            crate::registry_controller::clear_auth_token_with("rotation", || Ok(()))
+                                .unwrap()
+                        }
+                        1 => crate::registry_controller::set_auth_token_with(
+                            "rotation",
+                            "pasted",
+                            || Ok(()),
+                        )
+                        .unwrap(),
+                        _ => {
+                            let _auth =
+                                crate::registry_controller::acquire_auth_lock("rotation").unwrap();
+                            store_oauth_state(
+                                "rotation",
+                                None,
+                                "https://new.example/token",
+                                "new-client",
+                                Some("rt-new".into()),
+                                None,
+                                None,
+                                10,
+                                Some(u64::MAX / 2),
+                            )
+                            .unwrap();
+                            secrets::set_secret("rotation", secrets::HTTP_AUTH_KEY, "signed-in")
+                                .unwrap();
+                        }
+                    }
+                    endpoint.release.send(()).unwrap();
+                    let result = holder.join().unwrap();
+                    assert_eq!(endpoint.count(), 1);
+                    let access =
+                        secrets::get_secret_result("rotation", secrets::HTTP_AUTH_KEY).unwrap();
+                    let state = load_state("rotation").unwrap();
+                    match change {
+                        0 => {
+                            assert!(result.unwrap_err().contains("Signed out"));
+                            assert_eq!(access, None);
+                            assert!(state.is_none());
+                        }
+                        1 => {
+                            assert_eq!(result.unwrap(), "pasted");
+                            assert_eq!(access.as_deref(), Some("pasted"));
+                            assert!(state.is_none());
+                        }
+                        _ => {
+                            assert_eq!(result.unwrap(), "signed-in");
+                            assert_eq!(access.as_deref(), Some("signed-in"));
+                            assert_eq!(state.unwrap().refresh_token.as_deref(), Some("rt-new"));
+                        }
+                    }
+                })
+            });
         }
     }
 

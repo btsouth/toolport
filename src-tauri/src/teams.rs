@@ -2625,7 +2625,9 @@ pub fn account_link() -> Result<String, String> {
     Ok(url.to_string())
 }
 
-pub fn disconnect() -> Result<(), String> {
+/// Leave the team. `Ok(Some(warning))` when the team is gone but its access token
+/// could not be removed from the keychain, so the shells can say so.
+pub fn disconnect() -> Result<Option<String>, String> {
     // Capture the recorded instructions files before clearing the connection, so we can delete
     // them AFTER the registry lock releases (FS side-effects on external client files don't
     // belong inside the lock — same discipline as the writer and `report_usage`).
@@ -2655,8 +2657,14 @@ pub fn disconnect() -> Result<(), String> {
             crate::instructions::Scope::Team,
         );
     }
-    let _ = clear_token();
-    Ok(())
+    Ok(clear_token().err().map(|error| token_left_warning(&error)))
+}
+
+fn token_left_warning(error: &str) -> String {
+    crate::i18n::trf(
+        "Left the team, but its access token could not be removed from the keychain: {value1}. It is not used while you are not on a team, and joining again replaces it.",
+        &[("value1", error)],
+    )
 }
 
 /// Lock both namespaces before acquiring the registry lock or changing vault ownership.

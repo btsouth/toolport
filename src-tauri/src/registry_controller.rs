@@ -1284,29 +1284,6 @@ pub fn add_server(fields: ServerFields) -> Result<Registry, String> {
     Ok(add_snippet_server(fields, Vec::new())?.registry)
 }
 
-pub fn add_server_with_launch(
-    fields: ServerFields,
-    launch: crate::registry::LaunchConfig,
-) -> Result<Registry, String> {
-    let (registry, _) = registry::update(|registry| {
-        let id = apply_add_server(registry, fields)?;
-        let server = registry
-            .servers
-            .iter_mut()
-            .find(|server| server.id == id)
-            .expect("just added");
-        launch.validate(&server.args, true)?;
-        server.launch = Some(launch);
-        server.enabled = false;
-        let profile = registry.default_access_id();
-        if apply_server_enabled(registry, &profile, &id, true, false).is_ok() {
-            let _ = registry.set_access_server(&profile, &id, true);
-        }
-        Ok(id)
-    })?;
-    Ok(registry)
-}
-
 /// The result of adding a server from a pasted config snippet.
 #[derive(Debug)]
 pub struct SnippetAddOutcome {
@@ -2005,6 +1982,57 @@ pub fn create_profile(name: &str) -> Result<Registry, String> {
     Ok(registry)
 }
 
+/// What still uses an access set, for the confirmation before deleting it:
+/// clients connected with it, scoped HTTP clients, and project folders routed to
+/// it. Each would see no servers once it is gone (a dangling reference fails
+/// closed), so both shells name them first.
+pub fn access_set_references(registry: &Registry, profile_id: &str) -> Vec<String> {
+    let Some(profile) = registry.profiles.iter().find(|p| p.id == profile_id) else {
+        return Vec::new();
+    };
+    let uses = |reference: &str| {
+        let reference = reference.trim();
+        !reference.is_empty()
+            && registry
+                .canonical_profile_id(reference)
+                .is_ok_and(|id| id == profile.id)
+    };
+    let mut clients: Vec<String> = registry
+        .client_scopes
+        .iter()
+        .filter(|(_, scope)| uses(scope))
+        .map(|(client, _)| client.clone())
+        .collect();
+    clients.sort();
+    let http = registry
+        .http_clients
+        .iter()
+        .filter(|client| uses(&client.profile))
+        .filter(|client| {
+            client
+                .id
+                .strip_prefix("client:")
+                .is_none_or(|id| !clients.iter().any(|c| c == id))
+        })
+        .map(|client| {
+            if client.label.trim().is_empty() {
+                client.id.clone()
+            } else {
+                client.label.clone()
+            }
+        })
+        .collect::<Vec<_>>();
+    let folders = registry
+        .folder_profiles
+        .iter()
+        .filter(|folder| uses(&folder.profile))
+        .map(|folder| folder.path.clone())
+        .collect::<Vec<_>>();
+    clients.extend(http);
+    clients.extend(folders);
+    clients
+}
+
 pub fn delete_profile(profile_id: &str) -> Result<Registry, String> {
     let (registry, ()) = registry::update(|registry| apply_delete_profile(registry, profile_id))?;
     cleanup_deleted_profile_reviews(profile_id, &registry);
@@ -2190,11 +2218,13 @@ pub fn disconnect_client_stdio_with(
         );
     }
     let _lock = acquire_auth_lock(&format!("client-config:{client_id}"))?;
-    let outcome = clients::uninstall_gateway(client_id)?;
-    let mut result = finish_client_config_mutation(outcome, write_registry)?;
-    let warnings = clients::finish_uninstall_with_warnings(client_id, &result.outcome)?;
-    result.outcome.warnings.extend(warnings);
-    Ok(result)
+    clients::with_disconnect_read_limit(|| {
+        let outcome = clients::uninstall_gateway(client_id)?;
+        let mut result = finish_client_config_mutation(outcome, write_registry)?;
+        let warnings = clients::finish_uninstall_with_warnings(client_id, &result.outcome)?;
+        result.outcome.warnings.extend(warnings);
+        Ok(result)
+    })
 }
 
 fn read_registry_exact() -> Result<Registry, String> {
@@ -2346,7 +2376,7 @@ fn apply_add_http_client(
     Ok(())
 }
 
-fn apply_remove_http_client(registry: &mut Registry, id: &str) -> Result<(), String> {
+pub(crate) fn apply_remove_http_client(registry: &mut Registry, id: &str) -> Result<(), String> {
     if id.starts_with("client:") {
         return Err("disconnect this managed client from the Clients page".into());
     }
@@ -3618,14 +3648,16 @@ pub(crate) fn disconnect_client_with(
     }
 
     let _lock = acquire_auth_lock(&format!("client-config:{client_id}"))?;
-    let outcome = clients::uninstall_gateway(client_id)?;
-    let mut result = finish_client_config_mutation(outcome, |_| {
-        update_registry(&|registry| {
-            registry.set_client_scope(client_id, None);
-            registry.clear_client_managed_entry(client_id);
-            // The row is what authenticates the bearer, so dropping it in the
-            // same write as the scope revokes the token atomically.
-            registry.http_clients.retain(|row| row.id != http_id);
+    let mut result = clients::with_disconnect_read_limit(|| {
+        let outcome = clients::uninstall_gateway(client_id)?;
+        finish_client_config_mutation(outcome, |_| {
+            update_registry(&|registry| {
+                registry.set_client_scope(client_id, None);
+                registry.clear_client_managed_entry(client_id);
+                // The row is what authenticates the bearer, so dropping it in the
+                // same write as the scope revokes the token atomically.
+                registry.http_clients.retain(|row| row.id != http_id);
+            })
         })
     })?;
     finish_http_disconnect(client_id, &mut result, revoke)?;
@@ -8569,6 +8601,46 @@ API_KEY = "synthetic-first-origin"
         apply_remove_http_client(&mut registry, "external").unwrap();
         assert_eq!(registry.http_clients.len(), 1);
         assert_eq!(registry.http_clients[0].id, "client:cursor");
+    }
+
+    #[test]
+    fn access_set_references_name_clients_http_clients_and_folders() {
+        let mut registry: Registry = serde_json::from_value(serde_json::json!({
+            "version": 3,
+            "servers": [],
+            "profiles": [
+                {"id": "billing", "name": "Billing", "enabledServerIds": []},
+                {"id": "default", "name": "Default", "enabledServerIds": []}
+            ],
+            "clientScopes": {"zed": "billing", "cursor": "BILLING", "codex": "default", "vscode": " "},
+            "folderProfiles": [
+                {"path": "/work/a", "profile": "billing"},
+                {"path": "/work/b", "profile": "default"}
+            ]
+        }))
+        .unwrap();
+        for (id, label, profile) in [
+            ("client:cursor", "Cursor", "Billing"),
+            ("webui", "", "billing"),
+            ("other", "Other", ""),
+        ] {
+            registry.http_clients.push(crate::registry::HttpClient {
+                id: id.into(),
+                label: label.into(),
+                token_sha256: String::new(),
+                profile: profile.into(),
+                unknown_fields: Default::default(),
+            });
+        }
+        assert_eq!(
+            access_set_references(&registry, "billing"),
+            ["cursor", "zed", "webui", "/work/a"]
+        );
+        assert_eq!(
+            access_set_references(&registry, "default"),
+            ["codex", "/work/b"]
+        );
+        assert!(access_set_references(&registry, "missing").is_empty());
     }
 
     #[test]

@@ -611,9 +611,15 @@ export function teamInstructionsStatus(): Promise<InstructionsStatusView | null>
   return invoke<InstructionsStatusView | null>("team_instructions_status");
 }
 
+export interface TeamDisconnected {
+  registry: Registry;
+  /** The team is gone, but its keychain token could not be removed. */
+  warning: string | null;
+}
+
 /** Leave the team: remove its merged servers and clear the saved token. */
-export function teamDisconnect(): Promise<Registry> {
-  return invoke<Registry>("team_disconnect");
+export function teamDisconnect(): Promise<TeamDisconnected> {
+  return invoke<TeamDisconnected>("team_disconnect");
 }
 
 export interface ShareDefinitionPreview {
