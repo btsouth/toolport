@@ -1950,3 +1950,44 @@ fn codebuddy_code_connect_starts_the_primary_file() {
     finish_uninstall("codebuddy-code", &outcome).unwrap();
     assert!(!file.exists() || read(&file)["mcpServers"].get("toolport").is_none());
 }
+
+/// If Connect wrote `~/.codebuddy.json` and the user later creates `~/.codebuddy/.mcp.json`,
+/// Disconnect cleans both so removing `.mcp.json` does not resurrect a leftover entry.
+#[test]
+fn codebuddy_code_disconnect_cleans_earlier_candidate_after_switch() {
+    let fixture = Fixture::new("codebuddy-switch");
+    let dir = fixture.home.join(".codebuddy");
+    std::fs::create_dir_all(&dir).unwrap();
+    let legacy = fixture.home.join(".codebuddy.json");
+    let legacy_original = "{\"mcpServers\": {\"existing\": {\"command\": \"npx\"}}}\n";
+    std::fs::write(&legacy, legacy_original).unwrap();
+
+    install_gateway("codebuddy-code", None).unwrap();
+    assert!(read(&legacy)["mcpServers"].get("toolport").is_some());
+
+    // A higher-precedence file appears later.
+    let primary = dir.join(".mcp.json");
+    let primary_original = "{\"mcpServers\": {\"newer\": {\"command\": \"uvx\"}}}\n";
+    std::fs::write(&primary, primary_original).unwrap();
+
+    // Disconnecting directly without reconnecting cleans the earlier candidate too.
+    let outcome = uninstall_gateway("codebuddy-code").unwrap();
+    finish_uninstall("codebuddy-code", &outcome).unwrap();
+    assert_eq!(std::fs::read_to_string(&primary).unwrap(), primary_original);
+    assert_eq!(std::fs::read_to_string(&legacy).unwrap(), legacy_original);
+
+    // Reconnecting when both exist cleans any stale Toolport entry from the lower file
+    // without disturbing unrelated settings.
+    std::fs::remove_file(&primary).unwrap();
+    install_gateway("codebuddy-code", None).unwrap();
+    assert!(read(&legacy)["mcpServers"].get("toolport").is_some());
+    std::fs::write(&primary, primary_original).unwrap();
+    install_gateway("codebuddy-code", None).unwrap();
+    assert!(read(&primary)["mcpServers"].get("toolport").is_some());
+    assert_eq!(std::fs::read_to_string(&legacy).unwrap(), legacy_original);
+
+    let outcome = uninstall_gateway("codebuddy-code").unwrap();
+    finish_uninstall("codebuddy-code", &outcome).unwrap();
+    assert_eq!(std::fs::read_to_string(&primary).unwrap(), primary_original);
+    assert_eq!(std::fs::read_to_string(&legacy).unwrap(), legacy_original);
+}
