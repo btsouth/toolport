@@ -1123,6 +1123,31 @@ fn backup_file(client: &crate::clients::PurgeBackupClient, name: &str) -> bool {
         })
 }
 
+/// A settings copy `toolport hook` wrote before it used the sealed backup
+/// store: `<agent folder>-<milliseconds>-<settings file>`.
+pub(crate) fn plain_hook_backup(name: &str) -> bool {
+    ["settings.json", "hooks.json", "config.toml"]
+        .iter()
+        .any(|file| {
+            name.strip_suffix(file)
+                .and_then(|rest| rest.strip_suffix('-'))
+                .and_then(|rest| rest.rsplit_once('-'))
+                .is_some_and(|(_, stamp)| decimal(stamp))
+        })
+}
+
+/// A file in one gateway's `result-spill/<pid>` folder: its lock, the staged
+/// name the lock is created under, or a sealed result.
+fn spill_file(name: &str) -> bool {
+    name == "owner.lock"
+        || name.strip_prefix("owner.lock.").is_some_and(decimal)
+        || generated_file_name(name, |name| {
+            name.strip_prefix('r')
+                .and_then(|rest| rest.strip_suffix(".sealed"))
+                .is_some_and(decimal)
+        })
+}
+
 fn export_file(name: &str) -> bool {
     [
         ("rules-", ".md"),
@@ -1223,6 +1248,7 @@ fn owned_data_entry_with_backups(
                     | "oauth-locks"
                     | "search-vectors"
                     | "backup-vault"
+                    | "result-spill"
             ) =>
         {
             return Some(DataEntry::Directory)
@@ -1230,6 +1256,13 @@ fn owned_data_entry_with_backups(
         [name] => owned_data_name(name, legacy),
         ["bin", name] => bin_file(name),
         ["broker", name] => matches!(*name, "owner.lock" | "approval.sock"),
+        // Plain settings copies from `toolport hook` before it used the sealed store.
+        ["backups", "hooks"] => return Some(DataEntry::Directory),
+        ["backups", "hooks", name] => plain_hook_backup(name),
+        // One folder per gateway process. A gateway that crashed leaves its
+        // sealed results behind until the next one starts.
+        ["result-spill", pid] if decimal(pid) => return Some(DataEntry::Directory),
+        ["result-spill", pid, name] => decimal(pid) && spill_file(name),
         ["backups", client] if backup_client(client).is_some() => {
             return Some(DataEntry::Directory)
         }
@@ -2878,6 +2911,49 @@ mod tests {
             "exports/rules-notes.md",
             "oauth-locks/notes.lock",
             "children/notes.json",
+        ] {
+            assert!(owned_data_entry(Path::new(path)).is_none(), "{path}");
+        }
+    }
+
+    #[test]
+    fn purge_owns_plain_hook_backups_and_spilled_results() {
+        for path in [
+            "backups/hooks",
+            "backups/hooks/claude-1764300000000-settings.json",
+            "backups/hooks/claude-work-1764300000000-settings.json",
+            "backups/hooks/codex-1764300000000-hooks.json",
+            "backups/hooks/codex-1764300000000-config.toml",
+            "backups/hooks/-1764300000000-settings.json",
+            "backups/claude-code/1764300000000-settings.json",
+            "backups/codex/1764300000000-hooks.json",
+            "backups/codex/1764300000000-config.toml",
+            "result-spill",
+            "result-spill/4242",
+            "result-spill/4242/owner.lock",
+            "result-spill/4242/owner.lock.4242",
+            "result-spill/4242/r17.sealed",
+            "result-spill/4242/r17.sealed.4242.3.conduit-tmp",
+        ] {
+            assert!(owned_data_entry(Path::new(path)).is_some(), "{path}");
+        }
+        for path in [
+            "backups/hooks/notes.txt",
+            "backups/hooks/settings.json",
+            "backups/hooks/claude-settings.json",
+            "backups/hooks/claude-notes-settings.json",
+            "backups/hooks/claude-1764300000000-settings.json.bak",
+            "backups/hooks/claude-1764300000000-other.json",
+            "backups/hooks/nested/claude-1764300000000-settings.json",
+            "backups/codex/1764300000000-notes.json",
+            "result-spill/notes",
+            "result-spill/notes/r1.sealed",
+            "result-spill/4242/notes.txt",
+            "result-spill/4242/r.sealed",
+            "result-spill/4242/rx.sealed",
+            "result-spill/4242/r17.sealed.bak",
+            "result-spill/4242/owner.lock.notes",
+            "result-spill/4242/nested/r1.sealed",
         ] {
             assert!(owned_data_entry(Path::new(path)).is_none(), "{path}");
         }

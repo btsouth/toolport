@@ -6130,6 +6130,9 @@ impl PurgeBackupClient {
             "amp" => &["settings.jsonc"],
             "codebuddy-code" => &["mcp.json", ".codebuddy.json"],
             "amazon-q" => &["default.json"],
+            // The hook settings files `toolport hook` backs up before editing.
+            "claude-code" => &["settings.json"],
+            "codex" => &["hooks.json"],
             _ => &[],
         };
         basenames.extend(alternates.iter().map(|name| name.to_string()));

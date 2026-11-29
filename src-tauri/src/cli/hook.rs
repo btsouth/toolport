@@ -246,32 +246,39 @@ pub fn remove_hook(text: &str) -> Result<(String, usize), String> {
     Ok((root.to_string(), removed))
 }
 
-fn backup(path: &Path) -> Result<Option<PathBuf>, String> {
-    if !path.is_file() {
-        return Ok(None);
+/// Keep the file as it was before an edit, in the same sealed, owner-only and
+/// pruned store every other client config backup uses. An agent's settings can
+/// hold credentials (`[mcp_servers.*.env]`, an `env` block), so a plain copy
+/// would outlive the secret `toolport fix` later moves into the vault.
+fn backup(agent: Agent, path: &Path) -> Result<(), String> {
+    let client = match agent {
+        Agent::ClaudeCode => "claude-code",
+        Agent::Codex => "codex",
+    };
+    crate::clients::backup_config(client, path)?;
+    remove_plain_backups();
+    Ok(())
+}
+
+/// Earlier versions copied the settings file, unsealed, into `backups/hooks`
+/// and never removed a copy. Nothing reads them back, so once the file is kept
+/// in the sealed store they go. Best effort: purge owns what is left.
+fn remove_plain_backups() {
+    let Ok(dir) = super::data_dir().map(|data| data.join("backups").join("hooks")) else {
+        return;
+    };
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let plain_copy = name.to_str().is_some_and(crate::purge::plain_hook_backup);
+        if plain_copy && entry.file_type().is_ok_and(|kind| kind.is_file()) {
+            let _ = std::fs::remove_file(entry.path());
+        }
     }
-    let dir = super::data_dir()
-        .map_err(|e| e.message)?
-        .join("backups")
-        .join("hooks");
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "settings.json".into());
-    let parent = path
-        .parent()
-        .and_then(|p| p.file_name())
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let dest = dir.join(format!(
-        "{}-{}-{}",
-        parent.trim_start_matches('.'),
-        super::now_ms(),
-        name
-    ));
-    std::fs::copy(path, &dest).map_err(|e| e.to_string())?;
-    Ok(Some(dest))
+    // Only when empty: anything else in the folder is not ours.
+    let _ = std::fs::remove_dir(&dir);
 }
 
 /// A settings file's text: empty when it doesn't exist yet, an error when it exists but
@@ -303,7 +310,7 @@ fn enable_codex_hooks(config: &Path) -> Result<bool, String> {
     if codex_hooks_on(&doc) {
         return Ok(false);
     }
-    backup(config)?;
+    backup(Agent::Codex, config)?;
     if !doc.contains_key("features") {
         doc["features"] = toml_edit::table();
     }
@@ -406,7 +413,7 @@ fn apply_target(
             }
         )),
         Ok(Some(new)) => (|| {
-            backup(&path)?;
+            backup(a, &path)?;
             crate::registry::atomic_write(&path, &new)?;
             if let Some(config) = &codex_config {
                 if enable_codex_hooks(config)? {

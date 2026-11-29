@@ -149,6 +149,15 @@ fn hook_install_and_uninstall_touch_only_toolports_entry() {
     )
     .unwrap();
 
+    // A plain copy an earlier version left behind, with a credential in it.
+    let plain = f.data.join("backups/hooks/codex-1764300000000-config.toml");
+    std::fs::create_dir_all(plain.parent().unwrap()).unwrap();
+    std::fs::write(
+        &plain,
+        format!("[mcp_servers.x.env]\nTOKEN = \"{SECRET}\"\n"),
+    )
+    .unwrap();
+
     // Not on a terminal and no --yes: refuse and write nothing. A dry run writes nothing.
     let untouched = f.read(&settings);
     let out = f.run(&["hook", "install"]);
@@ -163,6 +172,7 @@ fn hook_install_and_uninstall_touch_only_toolports_entry() {
     );
     assert_eq!(f.read(&settings), untouched);
     assert!(!codex_hooks.exists());
+    assert!(plain.exists(), "a refused or dry run removes nothing");
 
     let out = f.run(&["hook", "install", "--yes"]);
     assert!(out.status.success(), "{}{}", stdout(&out), stderr(&out));
@@ -197,7 +207,37 @@ fn hook_install_and_uninstall_touch_only_toolports_entry() {
     assert!(text.contains("// keep me") && text.contains("echo mine"));
     let codex = f.read(&codex_hooks);
     assert!(!codex.contains("hook check"));
-    assert!(f.data.join("backups/hooks").read_dir().unwrap().count() >= 2);
+    // Each edited file was kept first, in the sealed client backup store that
+    // prunes its generations and that purge removes, never as a plain copy.
+    assert!(
+        !f.data.join("backups/hooks").exists(),
+        "plain copies are gone"
+    );
+    let kept = |client: &str, file: &str| {
+        let dir = f.data.join("backups").join(client);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700, "{} is owner-only", dir.display());
+        }
+        dir.read_dir()
+            .unwrap()
+            .flatten()
+            .filter(|entry| {
+                entry.file_name().to_str().is_some_and(|name| {
+                    name.split_once('-').is_some_and(|(stamp, kept)| {
+                        kept == file && stamp.bytes().all(|byte| byte.is_ascii_digit())
+                    })
+                })
+            })
+            .count()
+    };
+    // Install and uninstall each edited settings.json; hooks.json existed only
+    // for the uninstall; config.toml changed once.
+    assert_eq!(kept("claude-code", "settings.json"), 2);
+    assert_eq!(kept("codex", "hooks.json"), 1);
+    assert_eq!(kept("codex", "config.toml"), 1);
 }
 
 #[test]
