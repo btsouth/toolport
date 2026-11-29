@@ -1198,8 +1198,9 @@ pub const TEAM_MANAGED: &str =
     crate::i18n::msg("Managed by your team. Ask an admin to change or remove it.");
 
 /// Refuse an edit that changes what a team-managed server is. The values a
-/// member supplies on their own machine (environment values and launch inputs,
-/// which a team sync keeps) are not part of that definition.
+/// member supplies on their own machine (environment and launch input values
+/// and where a secret is read from, which a team sync keeps) are not part of
+/// that definition; which keys, inputs and bindings exist is.
 fn refuse_team_definition_change(
     registry: &Registry,
     before: &ServerEntry,
@@ -1211,8 +1212,16 @@ fn refuse_team_definition_change(
     let definition = |server: &ServerEntry| {
         let mut server = server.clone();
         server.enabled = false;
-        server.env.clear();
-        server.launch = None;
+        for entry in &mut server.env {
+            entry.value = None;
+            entry.unknown_fields.remove("source");
+        }
+        if let Some(launch) = &mut server.launch {
+            for input in &mut launch.inputs {
+                input.value = None;
+                input.unknown_fields.remove("source");
+            }
+        }
         server
     };
     if definition(before) == definition(after) {
@@ -9084,6 +9093,51 @@ API_KEY = "synthetic-first-origin"
         local.env[0].value = Some("us".into());
         apply_update_entry(&mut registry, local).unwrap();
         assert_eq!(registry.servers[0].env[0].value.as_deref(), Some("us"));
+
+        // A team server with launch inputs, as a team sync stores it.
+        registry.servers[0].args = vec!["<launch-input>".into()];
+        registry.servers[0].launch = Some(
+            serde_json::from_value(serde_json::json!({
+                "inputs": [{ "key": "PROJECT", "label": "Project", "secret": false, "value": "acme" }],
+                "bindings": [{ "index": 0, "parts": [{ "kind": "input", "key": "PROJECT" }] }]
+            }))
+            .unwrap(),
+        );
+        let managed = registry.servers[0].clone();
+        // Which environment keys and launch inputs exist is the team's too.
+        let mut extra_env = managed.clone();
+        extra_env.env.push(
+            serde_json::from_value(serde_json::json!({
+                "key": "NODE_OPTIONS", "value": "--require ./x.js", "secret": false
+            }))
+            .unwrap(),
+        );
+        assert_eq!(
+            apply_update_entry(&mut registry, extra_env).unwrap_err(),
+            TEAM_MANAGED
+        );
+        let mut no_launch = registry.servers[0].clone();
+        no_launch.launch = None;
+        assert_eq!(
+            apply_update_entry(&mut registry, no_launch).unwrap_err(),
+            TEAM_MANAGED
+        );
+        let mut relabeled = registry.servers[0].clone();
+        relabeled.launch.as_mut().unwrap().inputs[0].label = "Other".into();
+        assert_eq!(
+            apply_update_entry(&mut registry, relabeled).unwrap_err(),
+            TEAM_MANAGED
+        );
+        assert_eq!(registry.servers[0], managed, "nothing was changed");
+        let mut local = managed.clone();
+        local.launch.as_mut().unwrap().inputs[0].value = Some("other-project".into());
+        apply_update_entry(&mut registry, local).unwrap();
+        assert_eq!(
+            registry.servers[0].launch.as_ref().unwrap().inputs[0]
+                .value
+                .as_deref(),
+            Some("other-project")
+        );
 
         // The user's own servers are untouched by the rule.
         apply_update_server_fields(&mut registry, "mine", fields("Mine", "stdio")).unwrap();
