@@ -1208,5 +1208,6 @@
   "Import as {value0}": "{value0}(으)로 가져오기",
   "Open the review to check whether this is already in Toolport.": "검토를 열어 이미 Toolport에 있는지 확인하세요.",
   "{value0} is already in Toolport.": "{value0}은(는) 이미 Toolport에 있습니다.",
-  "Paste a setup to review it.": "검토하려면 설정을 붙여넣으세요."
+  "Paste a setup to review it.": "검토하려면 설정을 붙여넣으세요.",
+  "Left the team, but its access token could not be removed from the keychain: {value1}. It is not used while you are not on a team, and joining again replaces it.": "팀에서 나갔지만 액세스 토큰을 키체인에서 제거하지 못했습니다: {value1}. 팀에 속해 있지 않은 동안에는 사용되지 않으며, 다시 참여하면 교체됩니다."
 }

@@ -548,7 +548,7 @@ fn get_json<T: serde::de::DeserializeOwned>(url: &str, block_private: bool) -> R
         .map_err(|e| e.to_string())?
         .into_body()
         .with_config()
-        .limit(u64::MAX)
+        .limit(MAX_RESPONSE_BYTES)
         .read_json::<T>()
         .map_err(|e| e.to_string())
 }
@@ -568,7 +568,7 @@ fn get_optional_discovery_json<T: serde::de::DeserializeOwned>(
     response
         .into_body()
         .with_config()
-        .limit(u64::MAX)
+        .limit(MAX_RESPONSE_BYTES)
         .read_json::<T>()
         .map(Some)
         .map_err(|e| format!("metadata response was not valid JSON: {e}"))
@@ -1222,7 +1222,7 @@ fn register_client(
         .map_err(|e| e.to_string())?
         .into_body()
         .with_config()
-        .limit(u64::MAX)
+        .limit(MAX_RESPONSE_BYTES)
         .read_json()
         .map_err(|e| e.to_string())?;
     Ok(resp.client_id)
@@ -1274,14 +1274,35 @@ pub fn build_authorize_url(
     url
 }
 
+/// Largest OAuth metadata, registration or token response read. Real ones are a
+/// few KB; the bound keeps a misbehaving endpoint from exhausting memory.
+const MAX_RESPONSE_BYTES: u64 = 1024 * 1024;
+
 #[derive(Deserialize)]
 struct TokenResponse {
     access_token: String,
     refresh_token: Option<String>,
     /// Access-token lifetime in seconds, when the server reports it. Converted
     /// to an absolute expiry so later processes can refresh before the deadline.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_lifetime")]
     expires_in: Option<u64>,
+}
+
+/// `expires_in` as a number or a numeric string (`"3600"`), as some providers
+/// send it. Anything else is an unknown lifetime, not a failed sign-in.
+fn lenient_lifetime<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<u64>, D::Error> {
+    Ok(match serde_json::Value::deserialize(deserializer)? {
+        serde_json::Value::Number(number) => number.as_u64().or_else(|| {
+            number
+                .as_f64()
+                .filter(|f| f.is_finite() && *f >= 0.0)
+                .map(|f| f as u64)
+        }),
+        serde_json::Value::String(text) => text.trim().parse::<u64>().ok(),
+        _ => None,
+    })
 }
 
 impl TokenResponse {
@@ -1338,7 +1359,7 @@ fn exchange_code(
         .map_err(|e| e.to_string())?
         .into_body()
         .with_config()
-        .limit(u64::MAX)
+        .limit(MAX_RESPONSE_BYTES)
         .read_json()
         .map_err(|e| e.to_string())?;
     debug_log(&format!(
@@ -1384,7 +1405,7 @@ pub fn refresh(
                 if response
                     .into_body()
                     .with_config()
-                    .limit(u64::MAX)
+                    .limit(MAX_RESPONSE_BYTES)
                     .read_json::<serde_json::Value>()
                     .ok()
                     .and_then(|body| {
@@ -1404,7 +1425,7 @@ pub fn refresh(
         })?
         .into_body()
         .with_config()
-        .limit(u64::MAX)
+        .limit(MAX_RESPONSE_BYTES)
         .read_json()
         .map_err(|e| e.to_string())?;
     debug_log(&format!(
@@ -1471,7 +1492,7 @@ pub fn client_credentials_token(
         .map_err(|e| redact_secret(&e.to_string(), client_secret))?
         .into_body()
         .with_config()
-        .limit(u64::MAX)
+        .limit(MAX_RESPONSE_BYTES)
         .read_json()
         .map_err(|e| redact_secret(&e.to_string(), client_secret))?;
     debug_log(&format!(
@@ -2557,6 +2578,49 @@ mod tests {
         assert_eq!(tokens.issued_at, 1_000);
         assert_eq!(tokens.expires_at, Some(4_600));
         assert_eq!(tokens.refresh_token.as_deref(), Some("refresh"));
+    }
+
+    #[test]
+    fn token_response_accepts_a_string_lifetime_and_ignores_a_bad_one() {
+        for (lifetime, expected) in [
+            (serde_json::json!(3600), Some(4_600)),
+            (serde_json::json!("3600"), Some(4_600)),
+            (serde_json::json!(" 60 "), Some(1_060)),
+            (serde_json::json!(3600.0), Some(4_600)),
+            (serde_json::json!("soon"), None),
+            (serde_json::json!(-5), None),
+            (serde_json::json!(null), None),
+            (serde_json::json!({"seconds": 1}), None),
+        ] {
+            let response: TokenResponse = serde_json::from_value(serde_json::json!({
+                "access_token": "access",
+                "expires_in": lifetime,
+            }))
+            .unwrap();
+            assert_eq!(response.into_tokens(1_000).expires_at, expected);
+        }
+        let response: TokenResponse =
+            serde_json::from_value(serde_json::json!({"access_token": "access"})).unwrap();
+        assert_eq!(response.into_tokens(1_000).expires_at, None);
+    }
+
+    #[test]
+    fn oauth_responses_are_read_with_a_bound() {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/meta", server.server_addr().to_ip().unwrap());
+        let worker = std::thread::spawn(move || {
+            for size in [1024usize, MAX_RESPONSE_BYTES as usize + 1] {
+                let request = server.recv().unwrap();
+                let body = format!("{{\"pad\":\"{}\"}}", "x".repeat(size));
+                request
+                    .respond(tiny_http::Response::from_string(body))
+                    .unwrap();
+            }
+        });
+        let small: serde_json::Value = get_json(&url, false).unwrap();
+        assert_eq!(small["pad"].as_str().map(str::len), Some(1024));
+        assert!(get_json::<serde_json::Value>(&url, false).is_err());
+        worker.join().unwrap();
     }
 
     #[test]

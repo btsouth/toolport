@@ -1359,11 +1359,11 @@ l10n::bind_dialog_body(&dialog, msg("Unchanged configs return to their original 
                     && Some(&profile.id) != registry.default_access_profile_id.as_ref()
                     && Some(&profile.id) != registry.default_access_context_id.as_ref(),
             );
-            let (pid, page) = (profile.id.clone(), self.clone());
-            delete.connect_clicked(move |_| {
-                let pid = pid.clone();
-                page.mutate_access(move || crate::registry_controller::delete_profile(&pid));
-            });
+            let (pid, name, page) = (profile.id.clone(), profile.name.clone(), self.clone());
+            let references =
+                crate::registry_controller::access_set_references(&registry, &profile.id);
+            delete
+                .connect_clicked(move |_| page.confirm_delete_access_set(&pid, &name, &references));
             head.append(&delete);
             card.append(&head);
             for server in &servers {
@@ -1445,6 +1445,42 @@ l10n::bind_dialog_body(&dialog, msg("Unchanged configs return to their original 
             }
             self.access_list.append(&card);
         }
+    }
+
+    /// Deleting an access set cannot be undone, and whatever used it sees no
+    /// servers afterwards, so say who that is first, as React does.
+    fn confirm_delete_access_set(&self, profile_id: &str, name: &str, references: &[String]) {
+        let parent = self.root.root().and_downcast::<gtk::Window>();
+        let body = if references.is_empty() {
+            tr("No client or project folder uses it. This can't be undone.")
+        } else {
+            trf(
+                "Used by {value1}. They will see no servers until you choose another access set for them. This can't be undone.",
+                &[("value1", &references.join(", "))],
+            )
+        };
+        #[allow(deprecated)]
+        let dialog = adw::MessageDialog::new(
+            parent.as_ref(),
+            Some(&trf("Delete {value1}?", &[("value1", name)])),
+            Some(&body),
+        );
+        dialog.add_response("cancel", &tr("Cancel"));
+        l10n::bind_dialog_response(&dialog, "cancel", msg("Cancel"));
+        dialog.add_response("delete", &tr("Delete access set"));
+        l10n::bind_dialog_response(&dialog, "delete", msg("Delete access set"));
+        dialog.set_close_response("cancel");
+        dialog.set_default_response(Some("cancel"));
+        dialog.set_response_appearance("delete", adw::ResponseAppearance::Destructive);
+        let (pid, page) = (profile_id.to_string(), self.clone());
+        dialog.connect_response(None, move |dialog, response| {
+            if response == "delete" {
+                let pid = pid.clone();
+                page.mutate_access(move || crate::registry_controller::delete_profile(&pid));
+            }
+            dialog.close();
+        });
+        dialog.present();
     }
 
     fn mutate_access(

@@ -283,5 +283,8 @@
   "Add a config folder for a client Toolport did not find on its own": "Ajouter un dossier de configuration pour un client que Toolport n’a pas détecté automatiquement",
   "Check servers again": "Vérifier à nouveau les serveurs",
   "Connect a local command or a remote endpoint once; every client gets it.": "Connectez une commande locale ou un point de terminaison distant une seule fois ; chaque client en profite.",
-  "Per-server breakdown": "Détail par serveur"
+  "Per-server breakdown": "Détail par serveur",
+  "Delete {value1}?": "Supprimer {value1} ?",
+  "No client or project folder uses it. This can't be undone.": "Aucun client ni dossier de projet ne l'utilise. Cette action est irréversible.",
+  "Used by {value1}. They will see no servers until you choose another access set for them. This can't be undone.": "Utilisé par {value1}. Ils ne verront aucun serveur tant que vous ne leur aurez pas choisi un autre ensemble d'accès. Cette action est irréversible."
 }

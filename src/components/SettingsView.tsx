@@ -43,6 +43,8 @@ import { ErrorCallout } from "@/components/ui/status-card";
 import { EmptyState } from "@/components/ui/empty-state";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
+import { ConfirmDialog } from "@/components/ConfirmDialog";
+import { accessSetReferences } from "@/lib/accessSetReferences";
 import { cn } from "@/lib/utils";
 import { ServerLogo } from "@/components/ServerLogo";
 import {
@@ -1741,26 +1743,47 @@ export function SettingsView({
                           {count}{" "}
                           {count === 1 ? translate("server") : translate("servers")}
                         </span>
-                        <Button
-                          variant="ghost"
-                          size="icon-sm"
-                          aria-label={translate("Delete access set")}
-                          title={translate("Delete access set")}
-                          disabled={
-                            profiles.length <= 1 ||
-                            p.id === registry?.defaultAccessProfileId ||
-                            p.id === registry?.defaultAccessContextId
-                          }
-                          onClick={async () => {
+                        <ConfirmDialog
+                          destructive
+                          title={translate("Delete {value1}?", { value1: p.name })}
+                          description={(() => {
+                            const references = registry
+                              ? accessSetReferences(registry, p.id)
+                              : [];
+                            return references.length === 0
+                              ? translate(
+                                  "No client or project folder uses it. This can't be undone.",
+                                )
+                              : translate(
+                                  "Used by {value1}. They will see no servers until you choose another access set for them. This can't be undone.",
+                                  { value1: references.join(", ") },
+                                );
+                          })()}
+                          confirmLabel={translate("Delete access set")}
+                          onConfirm={async () => {
                             try {
                               onRegistryChange(await deleteProfile(p.id));
                             } catch (e) {
                               toastError(`${e}`);
+                              throw e;
                             }
                           }}
-                        >
-                          <Trash2 />
-                        </Button>
+                          trigger={
+                            <Button
+                              variant="ghost"
+                              size="icon-sm"
+                              aria-label={translate("Delete access set")}
+                              title={translate("Delete access set")}
+                              disabled={
+                                profiles.length <= 1 ||
+                                p.id === registry?.defaultAccessProfileId ||
+                                p.id === registry?.defaultAccessContextId
+                              }
+                            >
+                              <Trash2 />
+                            </Button>
+                          }
+                        />
                       </div>
                       {registry && (
                         <ProfileToolScope
@@ -1805,16 +1828,26 @@ export function SettingsView({
                             c.profile ||
                             translate("Full connected set")}
                       </span>
-                      <button
-                        type="button"
-                        onClick={() => removeClient(c.id)}
-                        aria-label={translate("Revoke {value1}", {
-                          value1: String(c.label),
-                        })}
-                        className="ml-auto shrink-0 rounded p-1 text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
-                      >
-                        <Trash2 className="size-3.5" />
-                      </button>
+                      {c.id.startsWith("client:") ? (
+                        <Badge
+                          variant="success"
+                          className="ml-auto shrink-0"
+                          title={translate("Disconnect this token from the Clients page")}
+                        >
+                          {translate("Managed client")}
+                        </Badge>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => removeClient(c.id)}
+                          aria-label={translate("Revoke {value1}", {
+                            value1: String(c.label),
+                          })}
+                          className="ml-auto shrink-0 rounded p-1 text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
+                        >
+                          <Trash2 className="size-3.5" />
+                        </button>
+                      )}
                     </li>
                   ))}
                 </ul>

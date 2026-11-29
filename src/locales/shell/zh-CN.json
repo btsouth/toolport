@@ -283,5 +283,8 @@
   "Add a config folder for a client Toolport did not find on its own": "为 Toolport 未自动找到的客户端添加配置文件夹",
   "Check servers again": "再次检查服务器",
   "Connect a local command or a remote endpoint once; every client gets it.": "只需连接一次本地命令或远程端点，所有客户端都能使用。",
-  "Per-server breakdown": "按服务器明细"
+  "Per-server breakdown": "按服务器明细",
+  "Delete {value1}?": "删除 {value1}？",
+  "No client or project folder uses it. This can't be undone.": "没有客户端或项目文件夹使用此访问集。此操作无法撤销。",
+  "Used by {value1}. They will see no servers until you choose another access set for them. This can't be undone.": "{value1} 正在使用此访问集。在为它们选择其他访问集之前，它们将看不到任何服务器。此操作无法撤销。"
 }

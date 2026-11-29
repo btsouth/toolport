@@ -75,7 +75,7 @@ pub(crate) fn secret_env(key: &str, value: Option<&str>) -> bool {
         return false;
     }
     let words = key.split(|c: char| !c.is_ascii_alphanumeric());
-    if words.clone().any(|word| word == "PAT")
+    let by_name = words.clone().any(|word| word == "PAT")
         || words
             .filter(|word| !matches!(*word, "KEYBOARD" | "MONKEY" | "COMPASS"))
             .any(|word| {
@@ -83,13 +83,36 @@ pub(crate) fn secret_env(key: &str, value: Option<&str>) -> bool {
                     .iter()
                     .filter(|needle| **needle != "PAT")
                     .any(|needle| word.contains(needle))
-            })
-    {
-        return true;
-    }
+            });
     let Some(value) = value else {
-        return false;
+        return by_name;
     };
+    if by_name {
+        // An empty or placeholder value is a credential still to be filled in.
+        if !provided(value) {
+            return true;
+        }
+        // A switch or flag (`AUTH_ENABLED=true`, `NODE_TLS_REJECT_UNAUTHORIZED=0`)
+        // is a setting: vaulting it would redact every `true` or `0` in output.
+        if switch_value(value) {
+            return false;
+        }
+        // `API_KEY`, `DB_PASSWORD`: the name alone is enough for any other value.
+        if secret_word_is_last(&key) {
+            return true;
+        }
+        // `TOKEN_TYPE`, `AUTH_METHOD`, `TOKENIZERS_PARALLELISM` only qualify a
+        // credential word, so the value must look like one too (below).
+        let trimmed = value.trim();
+        if crate::secret_refs::credential_shaped(trimmed)
+            && crate::secret_refs::looks_random(trimmed)
+            || ["Bearer ", "Basic ", "Token "].iter().any(|scheme| {
+                trimmed.len() > scheme.len() && trimmed[..scheme.len()].eq_ignore_ascii_case(scheme)
+            })
+        {
+            return true;
+        }
+    }
     if ["sk-", "ghp_", "github_pat_", "xox", "AKIA", "-----BEGIN"]
         .iter()
         .any(|prefix| value.starts_with(prefix))
@@ -120,6 +143,16 @@ pub(crate) fn secret_env(key: &str, value: Option<&str>) -> bool {
         })
         .sum::<f64>();
     entropy >= 4.0
+}
+
+/// A switch, flag or tiny count, never a credential on its own.
+fn switch_value(value: &str) -> bool {
+    const SWITCHES: [&str; 15] = [
+        "0", "1", "-1", "true", "false", "yes", "no", "on", "off", "y", "n", "enabled", "disabled",
+        "null", "none",
+    ];
+    let value = value.trim();
+    SWITCHES.iter().any(|word| value.eq_ignore_ascii_case(word))
 }
 
 /// Vault changes are prepared before registry/config locks and undone on every error.
@@ -908,6 +941,42 @@ mod tests {
                 "{key} was falsely vaulted"
             );
         }
+    }
+
+    #[test]
+    fn switch_and_flag_values_are_not_vaulted_by_name() {
+        for (key, value) in [
+            ("NODE_TLS_REJECT_UNAUTHORIZED", "0"),
+            ("TOKENIZERS_PARALLELISM", "false"),
+            ("AUTH_ENABLED", "true"),
+            ("AUTH_REQUIRED", "yes"),
+            ("API_KEY", "off"),
+            ("AUTH_METHOD", "oauth"),
+            ("TOKEN_TYPE", "bearer"),
+            ("KEY_FILE", "/home/me/key.pem"),
+            ("TOKEN_TTL", "3600"),
+        ] {
+            assert!(!secret_env(key, Some(value)), "{key}={value} was vaulted");
+        }
+        for (key, value) in [
+            ("API_KEY", "small"),
+            ("AUTH_TOKEN", "abc"),
+            ("PASSWORD", "hunter2"),
+            ("GITHUB_TOKEN", "ghp_0123456789abcdefghij"),
+            ("AUTH_HEADER", "Bearer opaque"),
+            ("TOKEN_VALUE", "a1b2c3d4e5f6g7h8i9j0"),
+            ("AUTH_URL", "https://user:pw@host/x"),
+            ("OPENAI", "sk-proj-0123456789"),
+            ("API_KEY", ""),
+            ("API_KEY", "${API_KEY}"),
+            // A credential still to be filled in, even under a qualifying name.
+            ("AUTH_HEADER", ""),
+            ("TOKEN_VALUE", "${TOKEN_VALUE}"),
+        ] {
+            assert!(secret_env(key, Some(value)), "{key}={value} was left plain");
+        }
+        // Name-only checks still flag the name.
+        assert!(secret_env("AUTH_ENABLED", None));
     }
 
     #[test]

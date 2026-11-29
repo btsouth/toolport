@@ -160,6 +160,15 @@ pub(super) fn restore_path(
     format: Format,
     managed: Option<&ManagedEntry>,
 ) -> Result<Vec<String>, String> {
+    with_disconnect_read_limit(|| restore_path_bounded(id, path, format, managed))
+}
+
+fn restore_path_bounded(
+    id: &str,
+    path: &Path,
+    format: Format,
+    managed: Option<&ManagedEntry>,
+) -> Result<Vec<String>, String> {
     backup_storage::reset_missing();
     recovery_values::reset_progress();
     let (revision, used_move_record) = restore::run(id, path, format, || {
@@ -395,6 +404,50 @@ mod tests {
         );
         std::fs::remove_dir_all(dir).unwrap();
     }
+    #[test]
+    fn disconnect_reads_a_config_past_the_normal_size_limit() {
+        let _lock = crate::registry::data_dir_test_lock();
+        let dir = std::env::temp_dir().join(format!(
+            "toolport-oversized-{}-{}",
+            std::process::id(),
+            epoch_millis()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let _data = crate::registry::DataDirOverride::set(dir.join("data"));
+        let path = dir.join(".claude.json");
+        let entry: ServerEntry = serde_json::from_value(serde_json::json!({"id":"toolport", "name":"toolport", "transport":"stdio", "command":"/fixture/toolport-gateway"})).unwrap();
+        std::fs::write(&path, r#"{"mcpServers":{}}"#).unwrap();
+        write_format(Format::JsonMcpServers, &path, &[entry], true).unwrap();
+        // Grow the file past the normal limit with project history, as Claude Code does.
+        let mut root = parse_json_value(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        root["projects"] = serde_json::json!({
+            "history": "x".repeat(MAX_CONFIG_BYTES as usize + 1024)
+        });
+        std::fs::write(&path, serde_json::to_string(&root).unwrap()).unwrap();
+        assert!(std::fs::metadata(&path).unwrap().len() > MAX_CONFIG_BYTES);
+        // Other edits still refuse it.
+        assert!(crate::registry::client_file::read(&path).is_err());
+        assert!(read_config_file(&path)
+            .unwrap_err()
+            .contains("config limit"));
+        assert!(backup_file("claude-code", &path).unwrap().is_none());
+
+        restore_path("claude-code", &path, Format::JsonMcpServers, None).unwrap();
+        let left = parse_json_value(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(
+            left["mcpServers"].get("toolport").is_none(),
+            "{}",
+            left["mcpServers"]
+        );
+        assert_eq!(
+            left["projects"]["history"].as_str().map(str::len),
+            Some(MAX_CONFIG_BYTES as usize + 1024)
+        );
+        // The larger bound ends with the Disconnect.
+        assert_eq!(config_read_limit(), MAX_CONFIG_BYTES);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn legacy_secondary_path_restores_without_the_apps_profile_environment() {
         let _lock = crate::registry::data_dir_test_lock();

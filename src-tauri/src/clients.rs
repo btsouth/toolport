@@ -6167,6 +6167,39 @@ fn epoch_millis() -> u128 {
 /// check, so this only guards against an abnormally huge regular file.
 pub(crate) const MAX_CONFIG_BYTES: u64 = 64 * 1024 * 1024;
 
+/// The larger bound a Disconnect reads under. A whole-app-state file such as
+/// `~/.claude.json` can outgrow [`MAX_CONFIG_BYTES`], and refusing it would leave
+/// Toolport's entry in that client with no way to take it out. Still bounded, so
+/// a runaway file cannot exhaust memory.
+pub(crate) const MAX_DISCONNECT_CONFIG_BYTES: u64 = 512 * 1024 * 1024;
+
+thread_local! {
+    static DISCONNECT_READS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The size limit for client config reads on this thread: the larger
+/// Disconnect bound inside [`with_disconnect_read_limit`], else
+/// [`MAX_CONFIG_BYTES`].
+pub(crate) fn config_read_limit() -> u64 {
+    if DISCONNECT_READS.with(std::cell::Cell::get) {
+        MAX_DISCONNECT_CONFIG_BYTES
+    } else {
+        MAX_CONFIG_BYTES
+    }
+}
+
+/// Run a Disconnect with the larger read bound, on this thread only.
+pub(crate) fn with_disconnect_read_limit<T>(run: impl FnOnce() -> T) -> T {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            DISCONNECT_READS.with(|slot| slot.set(self.0));
+        }
+    }
+    let _reset = Reset(DISCONNECT_READS.with(|slot| slot.replace(true)));
+    run()
+}
+
 /// Read authenticated, byte-exact rollback data bound to this client config.
 pub(crate) fn read_client_backup(path: &Path, source: &Path) -> Result<String, String> {
     backup_storage::read_exact(path, source)
@@ -6234,12 +6267,12 @@ fn read_config_file_unnamed(path: &Path) -> Result<String, String> {
             path.display()
         ));
     }
-    if meta.len() > MAX_CONFIG_BYTES {
+    let limit = config_read_limit();
+    if meta.len() > limit {
         return Err(format!(
-            "{} is {} bytes, larger than the {}-byte config limit",
+            "{} is {} bytes, larger than the {limit}-byte config limit",
             path.display(),
             meta.len(),
-            MAX_CONFIG_BYTES
         ));
     }
     let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
@@ -6294,7 +6327,7 @@ fn backup_file_named(
     backup_name: &str,
 ) -> Result<Option<PathBuf>, String> {
     match std::fs::metadata(path) {
-        Ok(meta) if meta.is_file() && meta.len() <= MAX_CONFIG_BYTES => {}
+        Ok(meta) if meta.is_file() && meta.len() <= config_read_limit() => {}
         // Genuinely missing: nothing to back up yet, and the caller may create
         // the file from scratch. Special file or oversized: deliberately nothing
         // safe to back up (kept from the original behaviour).
@@ -10084,6 +10117,10 @@ fn keep_only_missing_codex_settings(
 /// any servers "Move into gateway" took out of it (UX-03). Restoring first means
 /// a failure in between leaves the client with both, never with neither.
 pub fn uninstall_gateway(client_id: &str) -> Result<WriteOutcome, String> {
+    with_disconnect_read_limit(|| uninstall_gateway_bounded(client_id))
+}
+
+fn uninstall_gateway_bounded(client_id: &str) -> Result<WriteOutcome, String> {
     backup_storage::reset_missing();
     recovery_values::reset_progress();
     let def = find_def(client_id).ok_or_else(|| format!("Unknown client '{client_id}'"))?;

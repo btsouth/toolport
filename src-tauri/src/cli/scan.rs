@@ -1058,10 +1058,10 @@ pub fn command(ctx: &Ctx, args: &Args) -> Result<i32, CliError> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    fn client(id: &str, servers: Vec<McpServer>) -> DetectedClient {
+    pub(crate) fn client(id: &str, servers: Vec<McpServer>) -> DetectedClient {
         DetectedClient {
             id: id.into(),
             name: id.into(),

@@ -1208,5 +1208,6 @@
   "Import as {value0}": "Importar como {value0}",
   "Open the review to check whether this is already in Toolport.": "Abre la revisión para comprobar si ya está en Toolport.",
   "{value0} is already in Toolport.": "{value0} ya está en Toolport.",
-  "Paste a setup to review it.": "Pegue una configuración para revisarla."
+  "Paste a setup to review it.": "Pegue una configuración para revisarla.",
+  "Left the team, but its access token could not be removed from the keychain: {value1}. It is not used while you are not on a team, and joining again replaces it.": "Saliste del equipo, pero su token de acceso no se pudo quitar del llavero: {value1}. No se usa mientras no estés en un equipo, y al volver a unirte se reemplaza."
 }

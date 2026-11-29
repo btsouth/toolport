@@ -16286,24 +16286,13 @@ fn open_server_editor_prefilled(
                         }
                         Ok((registry, Vec::new(), Vec::new()))
                     }
-                    None if env.is_empty() => {
-                        let mut registry = if !binding_changed {
-                            match launch_definition {
-                                Some(launch) => crate::registry_controller::add_server_with_launch(
-                                    fields, launch,
-                                )?,
-                                None => crate::registry_controller::add_server(fields)?,
-                            }
-                        } else {
-                            crate::registry_controller::add_server(fields)?
-                        };
-                        if !binding_changed {
-                            if let Some(id) =
-                                registry.servers.last().map(|server| server.id.clone())
-                            {
-                                registry = save_launch_entries(&id, &launch_values, registry)?;
-                            }
-                        }
+                    None if plain_add(
+                        env.is_empty(),
+                        binding_changed,
+                        launch_definition.is_some(),
+                    ) =>
+                    {
+                        let registry = crate::registry_controller::add_server(fields)?;
                         Ok((registry, Vec::new(), Vec::new()))
                     }
                     None => {
@@ -16425,6 +16414,14 @@ fn apply_launch_probe_value(input: &mut crate::registry::LaunchInput, value: &st
 /// `launch` with the editor's values in its inputs, as React's dialog sends it:
 /// a typed value in the input (a secret one moves to the keychain on save), a
 /// password manager reference in its source.
+/// Whether a new server has nothing to save beside its fields. Pasted rows or
+/// kept launch inputs go through `add_server_with_values` instead, so their
+/// keychain writes and the server land together or not at all: a separate
+/// second step that failed left a half-saved server, and the retry added `name-2`.
+fn plain_add(no_rows: bool, binding_changed: bool, has_launch: bool) -> bool {
+    no_rows && (binding_changed || !has_launch)
+}
+
 fn launch_with_values(
     mut launch: crate::registry::LaunchConfig,
     values: &[(crate::registry::LaunchInput, String)],
@@ -21314,6 +21311,65 @@ mod tests {
             }
             let saved = serde_json::to_string(&server).unwrap();
             assert!(!saved.contains("typed-launch-secret") && !saved.contains("pasted-row-value"));
+        });
+    }
+
+    /// A new server with launch inputs and no pasted rows saves in one step, so
+    /// a keychain failure saves nothing and a retry adds the server once, not
+    /// beside a half-saved copy as `demo-2`.
+    #[test]
+    fn only_a_server_with_nothing_beside_its_fields_is_a_plain_add() {
+        assert!(super::plain_add(true, false, false));
+        assert!(super::plain_add(true, true, true));
+        // Kept launch inputs, or pasted rows, save in one step with the server.
+        assert!(!super::plain_add(true, false, true));
+        assert!(!super::plain_add(false, false, false));
+        assert!(!super::plain_add(false, true, true));
+    }
+
+    #[test]
+    fn launch_inputs_without_rows_save_all_or_nothing() {
+        crate::secrets::tests::with_isolated_vault(|| {
+            let entry: crate::registry::ServerEntry = serde_json::from_value(serde_json::json!({
+                "id": "", "enabled": false, "name": "demo", "transport": "stdio",
+                "command": "npx", "args": ["-y", "example-server", "<launch-input>"],
+                "launch": {
+                    "inputs": [{"key": "SECRET", "label": "Secret", "secret": true,
+                                "required": true, "value": null}],
+                    "bindings": [{"index": 2, "parts": [{"kind": "input", "key": "SECRET"}]}]
+                },
+                "env": [], "url": null, "source": "catalog:curated", "cwd": null,
+                "inheritEnv": true, "hidePrompts": false, "initializeTimeoutMs": 45000
+            }))
+            .unwrap();
+            let save = || {
+                let (fields, rows, mut extras) =
+                    crate::registry_controller::values_from_entry(entry.clone()).unwrap();
+                assert!(rows.is_empty());
+                let launch = extras.launch.take().unwrap();
+                let values = vec![super::launch_editor_value(
+                    &launch.inputs[0],
+                    "typed-launch-secret",
+                    None,
+                )];
+                extras.launch = Some(super::launch_with_values(launch, &values));
+                crate::registry_controller::add_server_with_values(fields, rows, extras)
+            };
+            let failed = crate::secrets::tests::with_failed_write("SECRET", save);
+            assert!(failed.is_err());
+            assert!(crate::registry::load().unwrap().servers.is_empty());
+            let outcome = save().unwrap();
+            let servers = crate::registry::load().unwrap().servers;
+            assert_eq!(
+                servers.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
+                ["demo"]
+            );
+            assert_eq!(
+                crate::secrets::get_secret_result(&outcome.id, "SECRET")
+                    .unwrap()
+                    .as_deref(),
+                Some("typed-launch-secret")
+            );
         });
     }
 

@@ -283,5 +283,8 @@
   "Add a config folder for a client Toolport did not find on its own": "Add a config folder for a client Toolport did not find on its own",
   "Check servers again": "Check servers again",
   "Connect a local command or a remote endpoint once; every client gets it.": "Connect a local command or a remote endpoint once; every client gets it.",
-  "Per-server breakdown": "Per-server breakdown"
+  "Per-server breakdown": "Per-server breakdown",
+  "Delete {value1}?": "Delete {value1}?",
+  "No client or project folder uses it. This can't be undone.": "No client or project folder uses it. This can't be undone.",
+  "Used by {value1}. They will see no servers until you choose another access set for them. This can't be undone.": "Used by {value1}. They will see no servers until you choose another access set for them. This can't be undone."
 }

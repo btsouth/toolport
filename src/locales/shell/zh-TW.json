@@ -283,5 +283,8 @@
   "Add a config folder for a client Toolport did not find on its own": "為 Toolport 未自動找到的用戶端新增設定資料夾",
   "Check servers again": "再次檢查伺服器",
   "Connect a local command or a remote endpoint once; every client gets it.": "只要連線一次本機命令或遠端端點，所有用戶端都能使用。",
-  "Per-server breakdown": "各伺服器明細"
+  "Per-server breakdown": "各伺服器明細",
+  "Delete {value1}?": "刪除 {value1}？",
+  "No client or project folder uses it. This can't be undone.": "沒有用戶端或專案資料夾使用此存取集。此操作無法復原。",
+  "Used by {value1}. They will see no servers until you choose another access set for them. This can't be undone.": "{value1} 正在使用此存取集。在為它們選擇其他存取集之前，它們將看不到任何伺服器。此操作無法復原。"
 }

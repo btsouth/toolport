@@ -1198,7 +1198,7 @@ pub fn register_inline_secrets(server: &ServerEntry) {
 /// random: 16 or more characters with both a letter and a digit. A value
 /// flagged `secret`, one with a known token prefix, and one read from the
 /// vault are always registered.
-fn credential_shaped(value: &str) -> bool {
+pub(crate) fn credential_shaped(value: &str) -> bool {
     let value = value.trim();
     if value.chars().count() < 8 {
         return false;
@@ -1238,7 +1238,7 @@ fn credential_shaped(value: &str) -> bool {
 
 /// At least 16 characters with both a letter and a digit, for a value whose
 /// name only qualifies a credential word ([`credential_shaped`]).
-fn looks_random(value: &str) -> bool {
+pub(crate) fn looks_random(value: &str) -> bool {
     let value = value.trim();
     value.chars().count() >= 16
         && value.chars().any(|c| c.is_ascii_alphabetic())

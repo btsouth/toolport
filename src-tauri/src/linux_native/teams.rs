@@ -1340,7 +1340,11 @@ impl TeamsPage {
                 let page = page.clone();
                 gtk::glib::spawn_future_local(async move {
                     match gtk::gio::spawn_blocking(crate::teams::disconnect).await {
-                        Ok(Ok(())) => page.refresh(),
+                        Ok(Ok(None)) => page.refresh(),
+                        Ok(Ok(Some(warning))) => {
+                            page.refresh();
+                            page.show_error(&warning);
+                        }
                         Ok(Err(error)) => page.show_error(&error),
                         Err(_) => page.show_error(&tr("the team disconnect stopped unexpectedly")),
                     }
