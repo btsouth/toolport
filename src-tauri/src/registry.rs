@@ -1356,14 +1356,21 @@ pub struct Registry {
     pub legacy_lazy_discovery: bool,
     /// Server-side "code mode": advertise the `toolport_run_script` meta-tool so an
     /// agent can orchestrate many downstream tool calls in one sandboxed JS script (a single
-    /// round-trip). Off by default: each in-script call still hits the same
-    /// scope / approval gates as `toolport_call_tool`, and Settings is the kill switch.
+    /// round-trip). On by default: each in-script call still hits the same scope,
+    /// approval, content-defense and redaction gates as `toolport_call_tool`, and
+    /// Settings is the kill switch.
     /// Code mode is not a security boundary (agent-supplied JS). Shared/HTTP multi-tenant
     /// operators who do not want the surface can turn it off in Settings or set
     /// `"codeMode": false` in the registry. `TOOLPORT_CODE_MODE=1` (legacy
     /// `CONDUIT_CODE_MODE`) still force-enables regardless of the toggle.
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub code_mode: bool,
+    /// Set once the one-time 2.x desktop Code mode default-on upgrade has run (or
+    /// on fresh installs, 1.x upgrades, and explicit Settings toggles). Prevents
+    /// re-enabling Code mode after a user opts out, while keeping schema version 3
+    /// so older 2.x builds preserve it via `unknown_fields`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub code_mode_default_migrated: bool,
     /// Replace PII in tool results with stable pseudonyms before they reach the model,
     /// re-hydrating them on the way back out (SBS-346). OFF by default: it rewrites tool
     /// output, and unlike content defense a missed value fails OPEN, so it is a reduction
@@ -1731,7 +1738,8 @@ impl Default for Registry {
             legacy_lazy_discovery: false,
             gateway_instructions: None,
             discovery_mode: None,
-            code_mode: false,
+            code_mode: true,
+            code_mode_default_migrated: true,
             block_on_injection: false,
             injection_block_exempt: HashMap::new(),
             live_inspect: false,
@@ -2820,6 +2828,38 @@ impl Registry {
     /// Set lazy discovery mode (gateway exposes meta-tools vs the full catalog).
     pub fn set_lazy_discovery(&mut self, lazy: bool) {
         self.lazy_discovery = lazy;
+    }
+
+    /// Record an explicit Code mode choice from Settings so the one-time 2.x
+    /// desktop default-on upgrade never overrides it later.
+    pub fn set_code_mode(&mut self, enabled: bool) {
+        self.code_mode = enabled;
+        self.code_mode_default_migrated = true;
+    }
+
+    /// One-time desktop upgrade for existing 2.0-2.4.3 registries where Code mode
+    /// defaulted to `false`. Installs upgraded from 1.x (where Code mode was
+    /// already on by default) keep `false` as an explicit 1.x opt-out. Returns
+    /// `true` when the registry changed and should be saved.
+    pub(crate) fn apply_desktop_code_mode_default_upgrade(&mut self) -> bool {
+        if self.code_mode_default_migrated || self.code_mode {
+            return false;
+        }
+        let from_v1 = self.legacy_lazy_discovery
+            || self.default_access_legacy_policy
+            || self.kept_v1_safety.is_some()
+            || self.unknown_fields.contains_key("removedFeaturesNotice")
+            || self
+                .unknown_fields
+                .contains_key("accessUpgradeNoticePending")
+            || self
+                .unknown_fields
+                .contains_key("accessUpgradeNoticeDismissed");
+        if !from_v1 {
+            self.code_mode = true;
+        }
+        self.code_mode_default_migrated = true;
+        true
     }
 
     /// Set the discovery-mode override. `"lazy"`/`"grouped"`/`"full"` are honored;
@@ -4702,6 +4742,41 @@ pub fn load() -> Result<Registry, String> {
     let mut registry = load_resolved()?;
     crate::personal_sync::attach_status(&mut registry);
     Ok(registry)
+}
+
+/// Load the registry for a desktop app launch (Tauri or GTK), applying the
+/// one-time 2.x Code mode default-on upgrade to existing desktop registries
+/// that inherited 2.0-2.4.3's off default. Headless/gateway loads never call
+/// this, so an operator's explicit `"codeMode": false` is never altered.
+pub fn load_for_desktop_startup() -> Result<Registry, String> {
+    let (mut registry, source) = load_resolved_with_source()?;
+    if source == LoadSource::File && !registry.code_mode_default_migrated && !registry.code_mode {
+        match apply_desktop_code_mode_default_upgrade_on_disk() {
+            Ok(Some(updated)) => registry = updated,
+            Ok(None) => {}
+            Err(error) => {
+                eprintln!("toolport: could not save Code mode default upgrade: {error}");
+            }
+        }
+    }
+    crate::personal_sync::attach_status(&mut registry);
+    Ok(registry)
+}
+
+fn apply_desktop_code_mode_default_upgrade_on_disk() -> Result<Option<Registry>, String> {
+    let path = resolved_path().ok_or("Could not resolve registry path")?;
+    let lock = lock_for(&path, registry_lock_timeout())?;
+    let (mut reg, source) = load_from_locked_with_source(&path, &lock)?;
+    if source != LoadSource::File {
+        return Ok(None);
+    }
+    let before = reg.clone();
+    if !reg.apply_desktop_code_mode_default_upgrade() {
+        return Ok(None);
+    }
+    crate::personal_sync::record(&before, &mut reg)?;
+    save_to(&path, &reg)?;
+    Ok(Some(reg))
 }
 
 pub fn save(registry: &Registry) -> Result<(), String> {
@@ -9767,5 +9842,117 @@ mod safety_level_tests {
         let registry: Registry =
             serde_json::from_value(serde_json::json!({"servers": [], "profiles": []})).unwrap();
         assert_eq!(registry.safety_level_effective(), SafetyLevel::Off);
+    }
+
+    #[test]
+    fn desktop_startup_upgrades_2x_default_off_code_mode_once_and_respects_opt_outs() {
+        let _lock = data_dir_test_lock();
+        let _env_lock = REGISTRY_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!(
+            "toolport-code-mode-desktop-upgrade-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let _override = DataDirOverride::set(&dir);
+        let path = dir.join("registry.json");
+
+        // 1. FirstRun leaves disk untouched and starts on + already marked migrated.
+        let first = load_for_desktop_startup().unwrap();
+        assert!(first.code_mode);
+        assert!(first.code_mode_default_migrated);
+        assert!(!path.exists());
+
+        // 2. Existing 2.0-2.4.3 desktop install (version 3, codeMode: false, no v1
+        //    markers): headless load keeps false, desktop startup flips to true once.
+        let legacy_2x = serde_json::json!({
+            "version": 3,
+            "servers": [],
+            "profiles": [],
+            "codeMode": false
+        });
+        std::fs::write(&path, serde_json::to_string_pretty(&legacy_2x).unwrap()).unwrap();
+        let (headless, src) = load_resolved_with_source().unwrap();
+        assert_eq!(src, LoadSource::File);
+        assert!(!headless.code_mode);
+        assert!(!headless.code_mode_default_migrated);
+
+        let upgraded = load_for_desktop_startup().unwrap();
+        assert!(upgraded.code_mode);
+        assert!(upgraded.code_mode_default_migrated);
+        let on_disk = load_from(&path).unwrap();
+        assert!(on_disk.code_mode);
+        assert!(on_disk.code_mode_default_migrated);
+
+        // 3. After an explicit opt-out in Settings, later desktop launches keep it off.
+        update(|reg| {
+            reg.set_code_mode(false);
+            Ok(())
+        })
+        .unwrap();
+        let opted_out = load_for_desktop_startup().unwrap();
+        assert!(!opted_out.code_mode);
+        assert!(opted_out.code_mode_default_migrated);
+
+        // 4. A 1.x-upgraded install with codeMode: false kept an explicit 1.x opt-out;
+        //    desktop startup preserves false and marks it migrated for every 1.x marker,
+        //    including accessUpgradeNoticePending after other markers are cleared.
+        for (label, extra_key, extra_val) in [
+            (
+                "defaultAccessLegacyPolicy",
+                "defaultAccessLegacyPolicy",
+                serde_json::json!(true),
+            ),
+            (
+                "legacyLazyDiscovery",
+                "legacyLazyDiscovery",
+                serde_json::json!(true),
+            ),
+            (
+                "keptV1Safety",
+                "keptV1Safety",
+                serde_json::json!({"denyDestructive": true}),
+            ),
+            (
+                "removedFeaturesNotice",
+                "removedFeaturesNotice",
+                serde_json::json!({"features": ["routines"]}),
+            ),
+            (
+                "accessUpgradeNoticePending",
+                "accessUpgradeNoticePending",
+                serde_json::json!(true),
+            ),
+            (
+                "accessUpgradeNoticeDismissed",
+                "accessUpgradeNoticeDismissed",
+                serde_json::json!(true),
+            ),
+        ] {
+            let mut from_v1 = serde_json::json!({
+                "version": 3,
+                "servers": [],
+                "profiles": [],
+                "codeMode": false
+            });
+            from_v1[extra_key] = extra_val;
+            std::fs::write(&path, serde_json::to_string_pretty(&from_v1).unwrap()).unwrap();
+            let kept_off = load_for_desktop_startup().unwrap();
+            assert!(!kept_off.code_mode, "{label} should preserve 1.x opt-out");
+            assert!(kept_off.code_mode_default_migrated, "{label}");
+        }
+
+        // 5. Corrupt primary recovered from backup must not flip codeMode or stamp migrated.
+        let backup = dir.join("registry.json.bak");
+        std::fs::write(&backup, serde_json::to_string_pretty(&legacy_2x).unwrap()).unwrap();
+        std::fs::write(&path, "{corrupt").unwrap();
+        let recovered = load_for_desktop_startup().unwrap();
+        assert!(!recovered.code_mode);
+        assert!(!recovered.code_mode_default_migrated);
+        let on_disk = load_from(&path).unwrap();
+        assert!(!on_disk.code_mode);
+        assert!(!on_disk.code_mode_default_migrated);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

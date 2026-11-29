@@ -13,6 +13,13 @@ Entries before the rename below shipped under the project's former name, Conduit
   `~/.codebuddy.json` you already have, and `CODEBUDDY_CONFIG_DIR`), keeps the
   file's comments, and imports the servers already set up there. (#1451)
 
+### Changed
+
+- Code mode is now on by default for new installs, existing 2.0-2.4.3 desktop
+  installs (preserving explicit 1.x opt-outs and any opt-out in Settings), and
+  headless registries that omit `codeMode`. Headless and shared HTTP operators
+  who want Code mode off can set `"codeMode": false` in the registry.
+
 ## [2.4.3] - 2026-11-26
 
 Toolport 2.4.3 fixes client backups breaking gnome-keyring's unencrypted

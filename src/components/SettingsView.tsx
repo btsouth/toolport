@@ -736,8 +736,8 @@ export function SettingsView({
     }
   };
   const lazyDiscovery = registry?.lazyDiscovery ?? true;
-  // Match the registry default when the field is absent or still loading.
-  const codeMode = registry?.codeMode ?? false;
+  // Default on only for a loaded registry without the field; a null registry stays off.
+  const codeMode = registry ? (registry.codeMode ?? true) : false;
   const piiRedaction = registry?.piiRedaction ?? false;
   const liveInspect = registry?.liveInspect ?? false;
   const safetyLevels = ["off", "ask", "strict"] as const;

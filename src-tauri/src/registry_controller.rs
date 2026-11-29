@@ -2361,7 +2361,7 @@ pub fn set_essential_setting(
     let (registry, ()) = registry::update(|registry| {
         match setting {
             EssentialSetting::LazyDiscovery => registry.set_lazy_discovery(enabled),
-            EssentialSetting::CodeMode => registry.code_mode = enabled,
+            EssentialSetting::CodeMode => registry.set_code_mode(enabled),
             EssentialSetting::LiveInspect => registry.set_live_inspect(enabled),
             EssentialSetting::PiiRedaction => registry.pii_redaction = enabled,
         }
@@ -8504,6 +8504,10 @@ API_KEY = "synthetic-first-origin"
         assert!(!settings.lazy_discovery);
         assert!(!settings.code_mode);
         assert!(settings.live_inspect);
+
+        // Fresh default registry starts with Code mode on in GTK settings too.
+        let default_settings = EssentialSettings::from_registry(&Registry::default());
+        assert!(default_settings.code_mode);
     }
 
     #[test]

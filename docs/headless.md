@@ -273,7 +273,6 @@ server's MCP endpoint:
 {
   "version": 3,
   "safetyLevel": "off",
-  "codeMode": false,
   "servers": [
     {
       "id": "example-remote",
@@ -293,8 +292,10 @@ server's MCP endpoint:
 `"safetyLevel": "off"` allows calls without human approval, including destructive
 calls. New 2.0 installs otherwise default to Ask: destructive calls fail closed
 without the desktop approval broker. Choose Off only when that is your intended
-policy; team minimum safety still applies. A 1.x registry keeps its old Safety
-and Code Mode settings; see the [upgrade guide](migration.md).
+policy; team minimum safety still applies. Code Mode is on unless the registry
+sets `"codeMode": false`; add that line on a shared gateway that should not
+offer `toolport_run_script`. A 1.x registry keeps its old Safety and Code Mode
+settings; see the [upgrade guide](migration.md).
 
 Stdio servers inside the container need their runtimes (`node`/`npx`, `uv`,
 etc.) installed in the image or reached via another container on the same
@@ -452,12 +453,13 @@ headless and Docker configs do not break on upgrade.
 - **Client config writers** (Cursor/Claude local JSON) still need the desktop
   app or a one-time manual URL in the client config, which is what sandboxed
   setups usually want anyway.
-- **Code Mode** (`toolport_run_script`) is **off by default**. Upgrades keep the
-  1.x choice. Enable it under Settings > Tools, with `"codeMode": true`,
-  or with `TOOLPORT_CODE_MODE=1`. It is not a security boundary:
-  agents supply JS that can call many tools in one round-trip; each call still
-  hits the same scope and approval gates. Shared multi-tenant gateways that do
-  not want the surface should set `"codeMode": false` in the registry.
+- **Code Mode** (`toolport_run_script`) is **on by default**. Upgrades keep the
+  1.x choice. It is not a security boundary: agents supply JS that can call
+  many tools in one round-trip; each call still hits the same scope, approval,
+  content-defense and redaction gates. Shared multi-tenant HTTP gateways that
+  do not want the surface should turn it off under Settings > Tools or set
+  `"codeMode": false` in the registry. `TOOLPORT_CODE_MODE=1` force-enables it
+  even when the registry has it off.
 - Open WebUI details: [openwebui.md](./openwebui.md).
 
 ## Remove client connections

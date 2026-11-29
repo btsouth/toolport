@@ -46,7 +46,7 @@ using it. Use the folder that contains your actual registry.
   replaces those extra protections. New installs start at Ask. Team policy can
   require a higher level.
 - **Code Mode and environment.** Your Code Mode choice remains; if absent in a
-  v1 registry it stays on, as in 1.x. New installs start with it off. Existing
+  v1 registry it stays on, as in 1.x. New installs start with it on too. Existing
   local servers keep full shell environment inheritance unless already set
   explicitly. New local servers use an environment allowlist by default.
 - **Discovery.** Explicit per-client and global choices remain, including the

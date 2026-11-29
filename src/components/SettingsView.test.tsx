@@ -635,12 +635,12 @@ it("keeps a stronger member choice when the team lowers its floor", () => {
   expect(screen.getByRole("radio", { name: "Off" })).not.toBeDisabled();
 });
 
-it("keeps Code Mode off by default under Advanced and persists opt-in", async () => {
+it("shows Code Mode on by default and persists the opt-out", async () => {
   const user = userEvent.setup();
   const onRegistryChange = vi.fn();
   const absent = { ...registry, codeMode: undefined };
   vi.mocked(setCodeMode).mockReset();
-  vi.mocked(setCodeMode).mockResolvedValueOnce({ ...absent, codeMode: true });
+  vi.mocked(setCodeMode).mockResolvedValueOnce({ ...absent, codeMode: false });
   render(
     <ThemeProvider>
       <SettingsView page="tools" registry={absent} onRegistryChange={onRegistryChange} />
@@ -648,12 +648,34 @@ it("keeps Code Mode off by default under Advanced and persists opt-in", async ()
   );
   expect(screen.queryByText("Advanced")).not.toBeInTheDocument();
   const control = screen.getByRole("switch", { name: /code mode/i });
-  expect(control).not.toBeChecked();
+  expect(control).toBeChecked();
   await user.click(control);
-  expect(setCodeMode).toHaveBeenCalledWith(true);
+  expect(setCodeMode).toHaveBeenCalledWith(false);
   await waitFor(() =>
-    expect(onRegistryChange).toHaveBeenCalledWith({ ...absent, codeMode: true }),
+    expect(onRegistryChange).toHaveBeenCalledWith({ ...absent, codeMode: false }),
   );
+});
+
+it("keeps an explicit Code Mode opt-out off", () => {
+  render(
+    <ThemeProvider>
+      <SettingsView
+        page="tools"
+        registry={{ ...registry, codeMode: false }}
+        onRegistryChange={vi.fn()}
+      />
+    </ThemeProvider>,
+  );
+  expect(screen.getByRole("switch", { name: /code mode/i })).not.toBeChecked();
+});
+
+it("keeps Code Mode off while the registry is unavailable", () => {
+  render(
+    <ThemeProvider>
+      <SettingsView page="tools" registry={null} onRegistryChange={vi.fn()} />
+    </ThemeProvider>,
+  );
+  expect(screen.getByRole("switch", { name: /code mode/i })).not.toBeChecked();
 });
 
 describe("SettingsView setting merges", () => {

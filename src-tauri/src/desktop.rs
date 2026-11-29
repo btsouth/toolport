@@ -2077,7 +2077,7 @@ fn set_lazy_discovery(state: State<RegistryState>, lazy: bool) -> Result<Registr
 #[tauri::command]
 fn set_code_mode(state: State<RegistryState>, enabled: bool) -> Result<Registry, String> {
     let (reg, _) = write_registry(state.inner(), |reg| {
-        reg.code_mode = enabled;
+        reg.set_code_mode(enabled);
         Ok(())
     })?;
     Ok(reg)
@@ -4795,7 +4795,7 @@ pub fn run() {
     // collide at codegen ("symbol is already defined"). Both startup paths share
     // this one Context; exactly one of them consumes it.
     let context = tauri::generate_context!();
-    let registry = match registry::load() {
+    let registry = match registry::load_for_desktop_startup() {
         Ok(registry) => registry,
         Err(error) => {
             run_registry_startup_failure(error, context);

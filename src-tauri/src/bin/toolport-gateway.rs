@@ -1920,15 +1920,17 @@ fn mode_from_name(name: &str) -> Option<DiscoveryMode> {
 
 /// The code-mode flag a registry load seeds (WS2-5).
 ///
-/// A successful load copies `registry.code_mode`, which is the value a host's flag starts
-/// from (see [`HostState::code_mode_enabled`]). A load failure must fail closed (`false`)
-/// rather than seed from the [`Registry::default`] fallback, so a corrupt registry can
-/// never turn code mode on. The watcher already fails safe by not touching the flag
-/// when a reload fails.
-fn seed_code_mode_after_registry_load(loaded: Result<&Registry, ()>) -> bool {
+/// An authoritative load copies `registry.code_mode`, which is the value a host's
+/// flag starts from (see [`HostState::code_mode_enabled`]). A load failure or
+/// non-authoritative backup recovery fails closed (`false`), so a corrupt
+/// registry or pre-opt-out backup can never turn code mode on. The watcher also
+/// keeps the last good flag when a reload fails.
+fn seed_code_mode_after_registry_load(
+    loaded: Result<(&Registry, registry::LoadSource), ()>,
+) -> bool {
     match loaded {
-        Ok(reg) => reg.code_mode,
-        Err(()) => false,
+        Ok((reg, source)) if source.is_authoritative() => reg.code_mode,
+        _ => false,
     }
 }
 
@@ -13577,7 +13579,8 @@ fn watch_tick(
         host.set_discovery_mode(new_mode);
         // Refresh code mode from the freshly-loaded registry so a Settings toggle takes
         // effect without restarting the client (same live-refresh path as discovery mode).
-        host.set_code_mode(new_reg.code_mode);
+        // Fail closed when the reload fell back to a non-authoritative backup.
+        host.set_code_mode(new_source.is_authoritative() && new_reg.code_mode);
         // A team-metadata-only rewrite (usage watermark, sync version/etag, role) from
         // the desktop sync loop changes nothing the router depends on. Update the stored
         // copy but skip the rebuild, so a team sync never re-spawns every stdio server
@@ -15378,8 +15381,8 @@ impl HostState {
 
     /// The host's Code Mode switch (the `toolport_run_script` meta-tool in every mode).
     ///
-    /// Policy: off by default via the registry's `code_mode` field (Advanced Settings
-    /// switch, synced into this host's flag). Code mode runs agent-supplied JS and is not a
+    /// Policy: on by default via the registry's `code_mode` field (Advanced Settings
+    /// switch, synced into this host's flag; `"codeMode": false` opts out). Code mode runs agent-supplied JS and is not a
     /// security boundary; each host call still passes the same scope / human-approval gates
     /// as `toolport_call_tool`. `TOOLPORT_CODE_MODE=1` (or legacy `CONDUIT_CODE_MODE`) still
     /// force-enables for power users and tests.
@@ -23784,8 +23787,9 @@ fn gateway_main(cli_args: Vec<String>) {
     // Backup recovery can return an incomplete HTTP client list (SBS-900).
     let load_outcome = registry::load_resolved_with_source();
     // The watcher also keeps the last good code-mode flag when a reload fails.
-    let code_mode_seed =
-        seed_code_mode_after_registry_load(load_outcome.as_ref().map(|(r, _)| r).map_err(|_| ()));
+    let code_mode_seed = seed_code_mode_after_registry_load(
+        load_outcome.as_ref().map(|(r, s)| (r, *s)).map_err(|_| ()),
+    );
     let (loaded, registry_loaded) = match load_outcome {
         Ok((r, source)) => {
             glog(&format!(
@@ -31741,15 +31745,15 @@ mod tests {
     }
 
     #[test]
-    fn code_mode_defaults_off_and_preserves_explicit_v1_values() {
-        // Keep explicit v1 values until the v2 migration. Only absent values
-        // and newly created registries default off.
-        assert!(!Registry::default().code_mode);
+    fn code_mode_defaults_on_and_preserves_explicit_values() {
+        // Absent values and newly created registries default on; an explicit
+        // `"codeMode": false` opt-out always stays off.
+        assert!(Registry::default().code_mode);
         let minimal = r#"{"version":1,"servers":[],"profiles":[]}"#;
         let parsed: Registry = serde_json::from_str(minimal).unwrap();
         assert!(
-            !parsed.code_mode,
-            "missing codeMode field should default false"
+            parsed.code_mode,
+            "missing codeMode field should default true"
         );
         let explicit_off: Registry =
             serde_json::from_str(r#"{"version":1,"servers":[],"profiles":[],"codeMode":false}"#)
@@ -31779,6 +31783,16 @@ mod tests {
             ..Default::default()
         };
         assert!(reg.code_mode, "the request fixture explicitly opts in");
+        // Non-authoritative backup recovery must also fail closed, while an
+        // authoritative load reflects the registry setting.
+        assert!(!seed_code_mode_after_registry_load(Ok((
+            &reg,
+            registry::LoadSource::Backup
+        ))));
+        assert!(seed_code_mode_after_registry_load(Ok((
+            &reg,
+            registry::LoadSource::File
+        ))));
 
         let list_req = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" });
         let list = handle_request(
@@ -51293,8 +51307,12 @@ mod tests {
     #[test]
     fn discovery_surface_token_measurement() {
         let _env = DataDirTestEnv::new("discovery-token-cost");
+        // Measures the surface with Code Mode off, so the fixture opts out explicitly.
         let host = dispatch_host(false);
-        let reg = Registry::default();
+        let reg = Registry {
+            code_mode: false,
+            ..Registry::default()
+        };
         let router = Router::new();
         // A fixed small eager-client fixture. This is serialized MCP catalog cost,
         // not the prompt cost after a vendor's own deferral or caching.
