@@ -815,6 +815,7 @@ fn refresh_token_under_lock(
             return Ok(token);
         }
     }
+    let exchanged_state = source_state.clone();
     let state: OAuthState = decode_vaulted_json(Ok(source_state), "OAuth state")?
         .ok_or("no stored OAuth state to refresh")?;
     let rt = state
@@ -866,7 +867,11 @@ fn refresh_token_under_lock(
             ))
         })
         .ok();
-    if let Some(current) = superseded_refresh(server_id, source_vaulted_state.as_deref()) {
+    if let Some(current) = superseded_refresh(
+        server_id,
+        source_vaulted_state.as_deref(),
+        exchanged_state.as_deref(),
+    ) {
         credentials.pending = None;
         credentials.read_vault(server_id)?;
         return current;
@@ -919,15 +924,18 @@ fn refresh_token_under_lock(
 }
 
 /// The credential to use instead of a refresh that finished after the user
-/// changed this server's sign-in, or `None` while the vault still holds the
-/// OAuth state the refresh started from. A vault that cannot be read is not
-/// treated as changed: the refreshed state is then saved as before.
+/// changed this server's sign-in, or `None` while the vault still holds either
+/// the vaulted state or the pending state the refresh started from. A vault
+/// state read failure is not treated as changed, so the refreshed state is
+/// saved as before; once a state change is seen, an access-token read failure
+/// returns an error rather than overwriting the newer sign-in.
 fn superseded_refresh(
     server_id: &str,
-    source_state: Option<&str>,
+    source_vaulted_state: Option<&str>,
+    exchanged_state: Option<&str>,
 ) -> Option<Result<RefreshedToken, String>> {
     let state = secrets::get_secret_result(server_id, STATE_KEY).ok()?;
-    if state.as_deref() == source_state {
+    if state.as_deref() == source_vaulted_state || state.as_deref() == exchanged_state {
         return None;
     }
     warn("OAuth sign-in changed during a token refresh; the refreshed token was discarded.");
