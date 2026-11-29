@@ -1182,10 +1182,53 @@ pub fn import_client_servers_inputs(
     })
 }
 
+/// A server an admin manages for the team. It is synced as `team:<id>`, so a
+/// member's local edit or removal would only last until the next sync. Personal
+/// sync keeps the user's own servers under the same tag; those stay theirs.
+pub fn team_managed(registry: &Registry, server: &ServerEntry) -> bool {
+    server
+        .source
+        .as_deref()
+        .is_some_and(|source| source.starts_with("team:"))
+        && !crate::personal_sync::is_personal(registry)
+}
+
+/// What a member is told when they try to change a server their team manages.
+pub const TEAM_MANAGED: &str =
+    crate::i18n::msg("Managed by your team. Ask an admin to change or remove it.");
+
+/// Refuse an edit that changes what a team-managed server is. The values a
+/// member supplies on their own machine (environment values and launch inputs,
+/// which a team sync keeps) are not part of that definition.
+fn refuse_team_definition_change(
+    registry: &Registry,
+    before: &ServerEntry,
+    after: &ServerEntry,
+) -> Result<(), String> {
+    if !team_managed(registry, before) {
+        return Ok(());
+    }
+    let definition = |server: &ServerEntry| {
+        let mut server = server.clone();
+        server.enabled = false;
+        server.env.clear();
+        server.launch = None;
+        server
+    };
+    if definition(before) == definition(after) {
+        Ok(())
+    } else {
+        Err(crate::i18n::lookup(TEAM_MANAGED))
+    }
+}
+
 pub fn apply_update_entry(registry: &mut Registry, entry: ServerEntry) -> Result<(), String> {
     crate::secret_refs::validate_server(&entry).map_err(|e| e.to_string())?;
     if let Some(launch) = &entry.launch {
         launch.validate(&entry.args, true)?;
+    }
+    if let Some(current) = registry.servers.iter().find(|s| s.id == entry.id) {
+        refuse_team_definition_change(registry, current, &entry)?;
     }
     registry.update_server(entry)
 }
@@ -1196,11 +1239,26 @@ pub fn apply_update_server_fields(
     fields: ServerFields,
 ) -> Result<(), String> {
     let fields = fields.normalized()?;
-    let server = registry
+    let before = registry
+        .servers
+        .iter()
+        .find(|server| server.id == server_id)
+        .ok_or_else(|| format!("No server with id '{server_id}'"))?
+        .clone();
+    let mut edited = before.clone();
+    apply_fields(&mut edited, fields)?;
+    refuse_team_definition_change(registry, &before, &edited)?;
+    if let Some(server) = registry
         .servers
         .iter_mut()
         .find(|server| server.id == server_id)
-        .ok_or_else(|| format!("No server with id '{server_id}'"))?;
+    {
+        *server = edited;
+    }
+    Ok(())
+}
+
+fn apply_fields(server: &mut ServerEntry, fields: ServerFields) -> Result<(), String> {
     if server.command != fields.command || server.args != fields.args || fields.transport != "stdio"
     {
         if server.launch.is_some() {
@@ -1232,7 +1290,17 @@ pub fn apply_update_server_fields(
     Ok(())
 }
 
+/// Remove a server at the user's request. Leaving a team and team sync remove
+/// team servers through [`Registry::remove_server`], which this does not gate.
 pub fn apply_remove_server(registry: &mut Registry, server_id: &str) -> Result<(), String> {
+    if registry
+        .servers
+        .iter()
+        .find(|server| server.id == server_id)
+        .is_some_and(|server| team_managed(registry, server))
+    {
+        return Err(crate::i18n::lookup(TEAM_MANAGED));
+    }
     registry.remove_server(server_id)
 }
 
@@ -8930,6 +8998,112 @@ API_KEY = "synthetic-first-origin"
         assert!(result.is_err());
         assert_eq!(std::fs::read(&path).unwrap(), original);
         cleanup(&path);
+    }
+
+    /// A registry holding one server its team manages.
+    fn team_registry(role: &str, personal_sync: bool) -> Registry {
+        let mut registry = Registry::default();
+        let mut managed = server("managed");
+        managed.source = Some("team:acme".into());
+        managed.env = vec![serde_json::from_value(serde_json::json!({
+            "key": "REGION", "value": "eu", "secret": false
+        }))
+        .unwrap()];
+        registry.servers.push(managed);
+        registry.servers.push(server("mine"));
+        registry.team = Some(
+            serde_json::from_value(serde_json::json!({
+                "serverUrl": "https://teams.example.com",
+                "teamId": "acme",
+                "role": role,
+                "accountStatus": { "personalSync": personal_sync }
+            }))
+            .unwrap(),
+        );
+        registry
+    }
+
+    fn unchanged_fields(server: &ServerEntry) -> ServerFields {
+        ServerFields {
+            sync_local_only: false,
+            initialize_timeout_ms: None,
+            name: server.name.clone(),
+            transport: server.transport.clone(),
+            command: server.command.clone(),
+            args: server.args.clone(),
+            url: server.url.clone(),
+            cwd: server.cwd.clone(),
+            inherit_env: None,
+            hide_prompts: None,
+            prefer_modern: None,
+        }
+    }
+
+    /// React disables Edit and Remove on a team server. The controller refuses
+    /// them too, so no shell or caller can change what the team manages.
+    #[test]
+    fn a_member_cannot_edit_or_remove_a_server_the_team_manages() {
+        let mut registry = team_registry("member", false);
+        let managed = registry.servers[0].clone();
+        assert!(team_managed(&registry, &managed));
+        assert!(!team_managed(&registry, &registry.servers[1]));
+
+        let refused = apply_remove_server(&mut registry, "managed").unwrap_err();
+        assert_eq!(refused, TEAM_MANAGED);
+        assert!(registry.servers.iter().any(|s| s.id == "managed"));
+
+        let mut renamed = unchanged_fields(&managed);
+        renamed.name = "Renamed".into();
+        assert_eq!(
+            apply_update_server_fields(&mut registry, "managed", renamed).unwrap_err(),
+            TEAM_MANAGED
+        );
+        let mut repointed = unchanged_fields(&managed);
+        repointed.command = Some("other-tool".into());
+        assert_eq!(
+            apply_update_server_fields(&mut registry, "managed", repointed).unwrap_err(),
+            TEAM_MANAGED
+        );
+        let mut ambient = unchanged_fields(&managed);
+        ambient.inherit_env = Some(true);
+        assert_eq!(
+            apply_update_server_fields(&mut registry, "managed", ambient).unwrap_err(),
+            TEAM_MANAGED
+        );
+        let mut entry = managed.clone();
+        entry.args = vec!["--other".into()];
+        assert_eq!(
+            apply_update_entry(&mut registry, entry).unwrap_err(),
+            TEAM_MANAGED
+        );
+        assert_eq!(registry.servers[0], managed, "nothing was changed");
+
+        // The values a member supplies on this machine are still theirs to set.
+        apply_update_server_fields(&mut registry, "managed", unchanged_fields(&managed)).unwrap();
+        let mut local = managed.clone();
+        local.env[0].value = Some("us".into());
+        apply_update_entry(&mut registry, local).unwrap();
+        assert_eq!(registry.servers[0].env[0].value.as_deref(), Some("us"));
+
+        // The user's own servers are untouched by the rule.
+        apply_update_server_fields(&mut registry, "mine", fields("Mine", "stdio")).unwrap();
+        apply_remove_server(&mut registry, "mine").unwrap();
+        // Leaving the team still removes its servers.
+        registry.remove_server("managed").unwrap();
+    }
+
+    /// Personal sync keeps the user's own servers under the `team:` tag.
+    #[test]
+    fn personal_sync_servers_stay_editable_and_removable() {
+        let mut registry = team_registry("admin", true);
+        let synced = registry.servers[0].clone();
+        assert!(!team_managed(&registry, &synced));
+        let mut renamed = unchanged_fields(&synced);
+        renamed.name = "Renamed".into();
+        apply_update_server_fields(&mut registry, "managed", renamed).unwrap();
+        assert_eq!(registry.servers[0].name, "Renamed");
+        apply_remove_server(&mut registry, "managed").unwrap();
+        assert!(!registry.servers.iter().any(|s| s.id == "managed"));
     }
 
     #[test]
