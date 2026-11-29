@@ -6,6 +6,82 @@ Entries before the rename below shipped under the project's former name, Conduit
 
 ## [Unreleased]
 
+## [2.4.5] - 2026-11-29
+
+Toolport 2.4.5 is a bug fix and security release. Shared setups no longer
+carry private details, imports and team servers stay inside what you agreed
+to, and the Linux app now matches the other desktop apps for team servers,
+keyboard shortcuts and bulk actions.
+
+### Upgrade note
+
+- Headless and Docker setups: a server that came from a team or a shared setup
+  no longer receives a secret through `TOOLPORT_SECRET_<KEY>` (or the bare key
+  name). Those values now reach only servers you defined yourself. Give a team
+  or shared server its own stored value instead. See `docs/headless.md`.
+  (#1461)
+
+### Security
+
+- Sharing or exporting a setup no longer includes the sync review snapshot
+  that personal sync keeps for each server, which held the full URL, arguments
+  and environment values. Only the fields a shared setup needs are written.
+  (#1461)
+- Importing a shared setup no longer accepts the sender's choice to pass your
+  environment to the server, or sync and team markers that could stand in for
+  your own consent. The import review now shows the folder a command runs in.
+  (#1461)
+- `toolport hook install` no longer leaves plain copies of agent settings files,
+  which can hold credentials, in `backups/hooks`. Backups now go to the same
+  encrypted store as other client backups, older plain copies are removed, and
+  removing all data cleans up what is left. (#1461)
+- Environment secret overrides reach only servers you defined, not a team or
+  shared server that declares the same key name. (#1461)
+- One downstream server can no longer stall resource reads with a crafted
+  resource template, and the most specific template now owns a resource
+  instead of whichever server listed a broad one first. (#1461)
+- A client limited to some servers no longer shares a resource subscription
+  with a different server, and a scoped client only matches templates of
+  servers it may use. (#1461)
+- The HTTP endpoint returns an error for a request body it could not read,
+  instead of running the tool with no arguments, and starting an HTTP session
+  no longer clears another conversation's approvals and hidden personal data.
+  (#1460)
+- Hidden personal data is now also replaced inside embedded resources, and
+  every URL in a value has its credentials redacted, not only the first. (#1460)
+
+### Fixed
+
+- A tool call no longer times out while you are still answering a server's
+  question or sampling prompt. The wait pauses for your answer, up to two
+  minutes per call. (#1461)
+- Turning skills on or off no longer overwrites a change that another app or
+  Toolport itself saved to the same client config at the same moment. (#1461)
+- Saving works again when the data folder's path contains characters that are
+  not valid UTF-8. (#1460, #1461)
+- Team servers can no longer be edited, duplicated or removed by a team member
+  in either app. Filling in your own values for a team server still works.
+  (#1462)
+- Ctrl+1 to Ctrl+5 now open the sidebar views in the order they are listed,
+  including Skills, in both apps. (#1462)
+- Linux app: Ctrl+F reaches the server search from any page, Disable all asks
+  first when more than three servers are on, and both bulk actions wait while
+  a search hides some servers. (#1462)
+- Linux app: the approval countdown shows its last second, and closing the
+  window no longer runs a pending file change. (#1460)
+- Approving a request just as its time runs out is no longer reported as
+  recorded while the call was denied, and the buttons turn off once a request
+  has expired. (#1460)
+- Personal sync no longer uploads the server list on every sync when the order
+  comes back different. `toolport-gateway --http` refuses a port number that
+  is out of range instead of using 8765. A search exclusion such as "not"
+  inside a phrase is found again. (#1460)
+
+### Thanks
+
+- CodeBuddy Code support, which shipped in 2.4.4, came from @wsj040303.
+  (#1452, #1453)
+
 ## [2.4.4] - 2026-11-28
 
 Toolport 2.4.4 moves client config backups into a local encrypted vault so
