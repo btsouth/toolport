@@ -1209,5 +1209,7 @@
   "Open the review to check whether this is already in Toolport.": "Abra a revisão para verificar se isto já está no Toolport.",
   "{value0} is already in Toolport.": "{value0} já está no Toolport.",
   "Paste a setup to review it.": "Cole uma configuração para revisá-la.",
-  "Left the team, but its access token could not be removed from the keychain: {value1}. It is not used while you are not on a team, and joining again replaces it.": "Você saiu da equipe, mas o token de acesso dela não pôde ser removido do chaveiro: {value1}. Ele não é usado enquanto você não estiver em uma equipe e é substituído ao entrar novamente."
+  "Left the team, but its access token could not be removed from the keychain: {value1}. It is not used while you are not on a team, and joining again replaces it.": "Você saiu da equipe, mas o token de acesso dela não pôde ser removido do chaveiro: {value1}. Ele não é usado enquanto você não estiver em uma equipe e é substituído ao entrar novamente.",
+  "Runs in the folder {folder}": "Executa na pasta {folder}",
+  "{file} changed while Toolport was editing it. Nothing was written. Try again.": "{file} foi alterado enquanto o Toolport o editava. Nada foi gravado. Tente novamente."
 }

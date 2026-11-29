@@ -1209,5 +1209,7 @@
   "Open the review to check whether this is already in Toolport.": "Ouvrez l'examen pour vérifier si ce serveur est déjà dans Toolport.",
   "{value0} is already in Toolport.": "{value0} est déjà dans Toolport.",
   "Paste a setup to review it.": "Collez une configuration pour la vérifier.",
-  "Left the team, but its access token could not be removed from the keychain: {value1}. It is not used while you are not on a team, and joining again replaces it.": "Vous avez quitté l'équipe, mais son jeton d'accès n'a pas pu être retiré du trousseau : {value1}. Il n'est pas utilisé tant que vous n'êtes dans aucune équipe, et il est remplacé si vous la rejoignez à nouveau."
+  "Left the team, but its access token could not be removed from the keychain: {value1}. It is not used while you are not on a team, and joining again replaces it.": "Vous avez quitté l'équipe, mais son jeton d'accès n'a pas pu être retiré du trousseau : {value1}. Il n'est pas utilisé tant que vous n'êtes dans aucune équipe, et il est remplacé si vous la rejoignez à nouveau.",
+  "Runs in the folder {folder}": "S'exécute dans le dossier {folder}",
+  "{file} changed while Toolport was editing it. Nothing was written. Try again.": "{file} a changé pendant que Toolport le modifiait. Rien n'a été écrit. Réessayez."
 }

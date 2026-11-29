@@ -1209,5 +1209,7 @@
   "Open the review to check whether this is already in Toolport.": "打开审核，检查它是否已在 Toolport 中。",
   "{value0} is already in Toolport.": "{value0} 已在 Toolport 中。",
   "Paste a setup to review it.": "粘贴设置后即可查看。",
-  "Left the team, but its access token could not be removed from the keychain: {value1}. It is not used while you are not on a team, and joining again replaces it.": "已离开团队，但无法从钥匙串中移除其访问令牌：{value1}。不在团队中时不会使用它，重新加入时会被替换。"
+  "Left the team, but its access token could not be removed from the keychain: {value1}. It is not used while you are not on a team, and joining again replaces it.": "已离开团队，但无法从钥匙串中移除其访问令牌：{value1}。不在团队中时不会使用它，重新加入时会被替换。",
+  "Runs in the folder {folder}": "在文件夹 {folder} 中运行",
+  "{file} changed while Toolport was editing it. Nothing was written. Try again.": "Toolport 编辑期间 {file} 已被更改。未写入任何内容。请重试。"
 }
