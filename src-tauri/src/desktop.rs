@@ -3258,7 +3258,7 @@ fn preview_import(state: State<RegistryState>, json: String) -> Result<Vec<Impor
                 .iter()
                 .any(|e| e.name.eq_ignore_ascii_case(&s.name));
             ImportItem {
-                reference_review: crate::secret_refs::review_lines(&s),
+                reference_review: crate::sharing_controller::import_review_lines(&s),
                 key: None,
                 name: s.name,
                 transport: s.transport,
