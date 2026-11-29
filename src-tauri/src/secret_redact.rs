@@ -35,10 +35,14 @@ use serde_json::Value;
 
 /// Secrets shorter than this (in chars) are redacted only as a whole token.
 pub const SHORT_SECRET_CHARS: usize = 6;
-/// Values shorter than this (trimmed, in chars) are never redacted from logs:
-/// a 1 to 3 character value such as `PYTHONUTF8=1` would otherwise scrub every
-/// timestamp and loopback address. Four characters (a PIN) still are, as
-/// whole tokens. Backup redaction keeps its exact match at any length.
+/// Values shorter than this (trimmed, in chars) are skipped by the shared
+/// matcher, so they are never redacted from logs or from any other output it
+/// covers (tool replies included): a 1 to 3 character value such as the `1` of
+/// `PYTHONUTF8=1` would otherwise scrub every timestamp, loopback address and
+/// matching digit in a tool's JSON. The status notes name each one. Four
+/// characters (a PIN) still are redacted, as whole tokens. Client config
+/// backups do not use this matcher: their exact redaction protects a value of
+/// any length.
 pub const MIN_LOG_REDACT_CHARS: usize = 4;
 
 fn below_log_floor(value: &str) -> bool {
@@ -46,16 +50,19 @@ fn below_log_floor(value: &str) -> bool {
 }
 
 /// `server/key` of registered values under [`MIN_LOG_REDACT_CHARS`], named
-/// (never shown) in the status notes.
-static BELOW_FLOOR: Mutex<std::collections::BTreeSet<String>> =
-    Mutex::new(std::collections::BTreeSet::new());
+/// (never shown) in the status notes, per [`Scope`] like the registry.
+static BELOW_FLOOR: std::sync::LazyLock<Mutex<HashMap<Scope, std::collections::BTreeSet<String>>>> =
+    std::sync::LazyLock::new(Default::default);
 
 /// A secret was deleted: it is no longer named as an unredacted short value.
 pub fn forget_short_value(owner: &str, key: &str) {
-    BELOW_FLOOR
+    if let Some(below) = BELOW_FLOOR
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .remove(&format!("{owner}/{key}"));
+        .get_mut(&scope_now())
+    {
+        below.remove(&format!("{owner}/{key}"));
+    }
 }
 /// Fewest digits a numeric secret needs before a JSON number equal to it is
 /// replaced (see [`Matcher::numeric_secret`]).
@@ -2867,9 +2874,10 @@ fn register_with_floor_update(owner: &str, key: &str, value: &str, update_floor:
     // Checked before any derived form (`Bearer <value>`, base64, hex, JSON).
     let short = below_log_floor(value);
     if update_floor {
-        let mut below = BELOW_FLOOR
+        let mut floor = BELOW_FLOOR
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let below = floor.entry(scope_now()).or_default();
         let id = format!("{owner}/{key}");
         if short && !owner.starts_with("__toolport_internal__") {
             below.insert(id);
@@ -4836,12 +4844,12 @@ pub fn status_notes() -> Vec<String> {
     let tiny: Vec<String> = BELOW_FLOOR
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .iter()
-        .cloned()
-        .collect();
+        .get(&scope_now())
+        .map(|below| below.iter().cloned().collect())
+        .unwrap_or_default();
     if !tiny.is_empty() {
         notes.push(format!(
-            "secret(s) shorter than {MIN_LOG_REDACT_CHARS} characters are not redacted in logs (they would match timestamps and addresses): {} (server/key). Use a longer value where the service allows it.",
+            "secret(s) shorter than {MIN_LOG_REDACT_CHARS} characters are not redacted in logs or tool output (they would match timestamps, addresses and numbers); client backups still protect them: {} (server/key). Use a longer value where the service allows it.",
             tiny.join(", ")
         ));
     }
@@ -5331,6 +5339,35 @@ mod tests {
         assert!(!notes.contains("floor-srv/SHORT"), "{notes}");
         assert!(!notes.contains("floor-srv/PYTHONUTF8"), "{notes}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Short-value notes belong to their data directory, as the registry
+    /// does: another directory neither sees nor clears them.
+    #[test]
+    fn short_value_notes_are_scoped_to_their_data_directory() {
+        let _lock = crate::registry::data_dir_test_lock();
+        let a = std::env::temp_dir().join(format!("tp-floor-a-{}", std::process::id()));
+        let b = std::env::temp_dir().join(format!("tp-floor-b-{}", std::process::id()));
+        let notes = || status_notes().join("\n");
+        {
+            let _data = crate::registry::DataDirOverride::set(&a);
+            register("scoped-srv", "FLAG", "1");
+            assert!(notes().contains("scoped-srv/FLAG"));
+        }
+        {
+            let _data = crate::registry::DataDirOverride::set(&b);
+            assert!(!notes().contains("scoped-srv/FLAG"), "{}", notes());
+            forget_short_value("scoped-srv", "FLAG");
+            register("scoped-srv", "FLAG", "long-enough-value");
+        }
+        {
+            let _data = crate::registry::DataDirOverride::set(&a);
+            assert!(notes().contains("scoped-srv/FLAG"), "{}", notes());
+            forget_short_value("scoped-srv", "FLAG");
+            assert!(!notes().contains("scoped-srv/FLAG"));
+        }
+        let _ = std::fs::remove_dir_all(&a);
+        let _ = std::fs::remove_dir_all(&b);
     }
 
     #[test]

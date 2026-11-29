@@ -1649,29 +1649,34 @@ mod platform {
         }
         let account = account(server_id, key);
         with_backup_service(|service| {
-            let entries = service
-                .search_items(std::collections::HashMap::from([
-                    ("service", SERVICE),
-                    ("username", account.as_str()),
-                ]))
-                .map_err(|error| classify(&error))?;
-            if entries.unlocked.is_empty() && !entries.locked.is_empty() {
-                return Err(State::Locked);
-            }
-            let mut values = Vec::new();
-            for item in &entries.unlocked {
-                backup_deadline()?;
-                let Ok(bytes) = item.get_secret() else {
-                    continue;
-                };
-                if let Some(text) = String::from_utf8(bytes)
-                    .ok()
-                    .and_then(|text| super::line_safe::decode(text).ok())
-                {
-                    values.push(text);
-                }
-            }
-            Ok(values)
+            super::backup_candidates_by(
+                // A property read, which never asks: KeePassXC answers a
+                // search of its locked database with its unlock dialog.
+                || match service.get_default_collection() {
+                    Ok(collection) => collection
+                        .is_locked()
+                        .map(Some)
+                        .map_err(|error| classify(&error)),
+                    Err(dbus_secret_service::Error::NoResult) => Ok(None),
+                    Err(error) => Err(classify(&error)),
+                },
+                || {
+                    service
+                        .search_items(std::collections::HashMap::from([
+                            ("service", SERVICE),
+                            ("username", account.as_str()),
+                        ]))
+                        .map(|entries| (entries.unlocked, entries.locked.len()))
+                        .map_err(|error| classify(&error))
+                },
+                |item| {
+                    backup_deadline()?;
+                    let bytes = item.get_secret().map_err(|error| classify(&error))?;
+                    String::from_utf8(bytes)
+                        .map_err(|_| State::Corrupt)
+                        .and_then(|text| super::line_safe::decode(text).map_err(|_| State::Corrupt))
+                },
+            )
         })
     }
 
@@ -2935,6 +2940,40 @@ fn would_prompt_by<E>(
     }
 }
 
+/// [`get_backup_secret_candidates`]'s plan: a locked default collection is
+/// `Locked` without a search (KeePassXC answers one with its unlock dialog).
+/// Otherwise every unlocked match is read; a candidate that fails keeps its
+/// error while the others are tried, and when none gives a value that error
+/// is the answer, so an unreadable store never reads as a missing key.
+#[cfg_attr(any(target_os = "macos", target_os = "windows"), allow(dead_code))]
+fn backup_candidates_by<I>(
+    default_locked: impl FnOnce() -> Result<Option<bool>, BackupSecretError>,
+    search: impl FnOnce() -> Result<(Vec<I>, usize), BackupSecretError>,
+    mut read: impl FnMut(&I) -> Result<String, BackupSecretError>,
+) -> Result<Vec<String>, BackupSecretError> {
+    if default_locked()? == Some(true) {
+        return Err(BackupSecretError::Locked);
+    }
+    let (unlocked, locked) = search()?;
+    if unlocked.is_empty() && locked > 0 {
+        return Err(BackupSecretError::Locked);
+    }
+    let mut values = Vec::new();
+    let mut failure = None;
+    for item in &unlocked {
+        match read(item) {
+            Ok(value) => values.push(value),
+            Err(error) => {
+                failure.get_or_insert(error);
+            }
+        }
+    }
+    match failure {
+        Some(error) if values.is_empty() => Err(error),
+        _ => Ok(values),
+    }
+}
+
 /// [`owners_with_locked_values`]'s plan: `default_locked` is a property read;
 /// open, `search` returns the accounts of the locked Toolport items it finds
 /// (in other collections), one call however large the store; locked or
@@ -3552,27 +3591,32 @@ fn retired_save(entries: &[(String, String, String)]) -> Result<(), String> {
             crate::secret_redact::scrub_value_now(server, key, value).is_err()
         })
         .count();
-    if unscrubbed > 0 {
-        crate::secret_redact::RETIRED_DROPPED
-            .fetch_add(unscrubbed, std::sync::atomic::Ordering::Relaxed);
-        eprintln!(
-            "toolport: {unscrubbed} oldest retired secret(s) left the bounded cleanup list before their log cleanup succeeded"
-        );
-    }
     let entries = kept.as_slice();
-    crate::secret_redact::RETIRED_PENDING
-        .store(entries.len(), std::sync::atomic::Ordering::Relaxed);
-    if entries.is_empty() {
-        return match read_stored(INTERNAL_SERVER_ID, RETIRED_KEY) {
+    let saved = if entries.is_empty() {
+        match read_stored(INTERNAL_SERVER_ID, RETIRED_KEY) {
             Ok(Some(_)) => delete_secret_raw(INTERNAL_SERVER_ID, RETIRED_KEY),
             _ => Ok(()),
-        };
+        }
+    } else {
+        #[cfg(test)]
+        if tests::write_is_injected_failure(RETIRED_KEY) {
+            return Err("injected secret persistence failure".into());
+        }
+        write_stored(INTERNAL_SERVER_ID, RETIRED_KEY, &retired_json(entries))
+    };
+    // Counted only once the shorter list is saved: a failed save keeps them.
+    if saved.is_ok() {
+        crate::secret_redact::RETIRED_PENDING
+            .store(entries.len(), std::sync::atomic::Ordering::Relaxed);
+        if unscrubbed > 0 {
+            crate::secret_redact::RETIRED_DROPPED
+                .fetch_add(unscrubbed, std::sync::atomic::Ordering::Relaxed);
+            eprintln!(
+                "toolport: {unscrubbed} oldest retired secret(s) left the bounded cleanup list before their log cleanup succeeded"
+            );
+        }
     }
-    #[cfg(test)]
-    if tests::write_is_injected_failure(RETIRED_KEY) {
-        return Err("injected secret persistence failure".into());
-    }
-    write_stored(INTERNAL_SERVER_ID, RETIRED_KEY, &retired_json(entries))
+    saved
 }
 
 /// The cross-process lock every read-modify-write of the retired list holds,
@@ -3655,11 +3699,16 @@ fn delete_secret_raw(server_id: &str, key: &str) -> Result<(), String> {
         return Err(locked_store::prompted(server_id, key));
     }
     scrub_previous(server_id, key, None)?;
-    crate::secret_redact::forget_short_value(server_id, key);
-    if file::active() {
-        return file::delete_secret(server_id, key);
+    let deleted = if file::active() {
+        file::delete_secret(server_id, key)
+    } else {
+        platform::delete_secret(server_id, key)
+    };
+    // A value still stored keeps its short-value note.
+    if deleted.is_ok() {
+        crate::secret_redact::forget_short_value(server_id, key);
     }
-    platform::delete_secret(server_id, key)
+    deleted
 }
 
 pub fn delete_secret(server_id: &str, key: &str) -> Result<(), String> {
@@ -4480,6 +4529,65 @@ pub(crate) mod tests {
         assert_eq!(would_prompt_by(false, || Ok(None), search), Ok(false));
         assert_eq!(would_prompt_by(true, || Ok(None), search), Ok(true));
         assert_eq!(searches.get(), 2);
+    }
+
+    /// Failure modes: a search of a locked default collection (KeePassXC asks
+    /// to unlock), and a candidate whose read failed reading as no key.
+    #[test]
+    fn root_key_candidates_never_search_a_locked_default_and_keep_read_errors() {
+        use BackupSecretError as State;
+        let searched = std::cell::Cell::new(false);
+        let search = || {
+            searched.set(true);
+            Ok((vec![1, 2], 0))
+        };
+        assert_eq!(
+            backup_candidates_by(|| Ok(Some(true)), search, |_| Ok("k".into())),
+            Err(State::Locked)
+        );
+        assert!(!searched.get());
+        // Duplicates: one fails, the other still answers.
+        assert_eq!(
+            backup_candidates_by(
+                || Ok(Some(false)),
+                || Ok((vec![1, 2], 0)),
+                |item: &i32| if *item == 1 {
+                    Err(State::Unavailable)
+                } else {
+                    Ok("k".into())
+                }
+            ),
+            Ok(vec!["k".to_string()])
+        );
+        // Every candidate fails: that error, never an empty answer.
+        assert_eq!(
+            backup_candidates_by(
+                || Ok(None),
+                || Ok((vec![1, 2], 0)),
+                |item: &i32| Err(if *item == 1 {
+                    State::Corrupt
+                } else {
+                    State::Unavailable
+                })
+            ),
+            Err(State::Corrupt)
+        );
+        assert_eq!(
+            backup_candidates_by(
+                || Ok(Some(false)),
+                || Ok((Vec::<i32>::new(), 1)),
+                |_| { Ok("k".into()) }
+            ),
+            Err(State::Locked)
+        );
+        assert_eq!(
+            backup_candidates_by(
+                || Ok(Some(false)),
+                || Ok((Vec::<i32>::new(), 0)),
+                |_| { Ok("k".into()) }
+            ),
+            Ok(vec![])
+        );
     }
 
     /// Failure mode: the background write gate asked only whether a Toolport

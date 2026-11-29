@@ -219,6 +219,22 @@ fn protect_existing_never_touches_a_fully_protected_envelope() {
             encode_backup(&path, &config(&[("API_KEY", SECRET)]), false, &f.source).unwrap();
         std::fs::write(&path, &encoded).unwrap();
         let saved = envelope(&encoded).unwrap();
+        // The payload is there but no key is cached (a new process): still
+        // no key read and no vault read.
+        forget_keys();
+        let loads = f.keychain.loads.get();
+        let ((), reads) = crate::secrets::tests::vault_reads_during(|| {
+            protect_existing().unwrap();
+        });
+        assert!(
+            !reads.iter().any(|read| read.starts_with(&saved.account)),
+            "{reads:?}"
+        );
+        assert_eq!(f.keychain.loads.get(), loads, "no backup key read");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), encoded);
+        // The key really was not cached: the first read loads it.
+        assert_eq!(decode(&encoded).unwrap(), config(&[("API_KEY", SECRET)]));
+        assert_eq!(f.keychain.loads.get(), loads + 1);
         // The payload is gone (another client's orphan, a lost key...).
         backup_vault::delete_local(&saved.account, &saved.key).unwrap();
         forget_keys();
@@ -254,6 +270,8 @@ fn a_missing_payload_never_leaves_a_new_credential_in_plain_text() {
         assert!(before.fallback.contains(LATER));
         backup_vault::delete_local(&before.account, &before.key).unwrap();
         register("a", "OTHER_TOKEN", LATER);
+        // The same value under a second name: redacted once, listed once.
+        register("b", "OTHER_TOKEN", LATER);
         protect_existing().unwrap();
         clear();
         let raw = std::fs::read_to_string(&path).unwrap();
@@ -810,4 +828,250 @@ fn scrubbing_a_retired_long_secret_keeps_short_replacement_note() {
         "short replacement note was cleared by retired scrub: {notes:?}"
     );
     crate::secret_redact::forget_short_value("srv-short-note", "FLAG");
+}
+
+/// A prior credential copy that is gone (not only damaged) stops a rewrite
+/// that cannot recover its value, so the value never reaches the fallback.
+#[test]
+fn a_missing_prior_copy_stops_the_rewrite() {
+    v2(|f| {
+        register("a", "API_KEY", SECRET);
+        let path = f.dir.join("1-mcp.json");
+        let text = config(&[("API_KEY", SECRET), ("OTHER_TOKEN", LATER)]);
+        let encoded = encode_backup(&path, &text, false, &f.source).unwrap();
+        clear();
+        std::fs::write(&path, &encoded).unwrap();
+        let saved = envelope(&encoded).unwrap();
+        backup_vault::delete_local(&saved.account, &format!("{}-credential-0", saved.key)).unwrap();
+        let changed = text
+            .replace("\"a\"", "\"renamed\"")
+            .replace("command", "cmd");
+        for strict in [true, false] {
+            let refused = encode_with(&path, &changed, Some(&f.source), Vec::new(), strict);
+            assert!(
+                refused
+                    .as_ref()
+                    .is_err_and(|e| e.contains("the saved copy is missing")),
+                "{refused:?}"
+            );
+        }
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), encoded);
+        // The marker still stands in place: nothing to leak.
+        let marked = changed.replace(SECRET, &marker(&saved, 0));
+        let kept = encode_with(&path, &marked, Some(&f.source), Vec::new(), false).unwrap();
+        assert!(!kept.contains(SECRET));
+        // The full payload spells the value out at its marker: recovered.
+        let healed = encode_with(&path, &text, Some(&f.source), Vec::new(), true).unwrap();
+        clear();
+        assert!(!healed.contains(SECRET));
+        assert_eq!(decode(&healed).unwrap(), text);
+    });
+}
+
+/// A later import adding a credential to the same payload stages its copies
+/// under new names: the published envelope keeps its own copies until the
+/// new one lands, and a failed write removes only what it staged.
+#[test]
+fn rewriting_the_same_payload_never_overwrites_published_copies() {
+    v2(|f| {
+        register("a", "API_KEY", SECRET);
+        let path = f.dir.join("1-mcp.json");
+        let text = config(&[("API_KEY", SECRET), ("OTHER_TOKEN", LATER)]);
+        let encoded = encode_backup(&path, &text, false, &f.source).unwrap();
+        clear();
+        std::fs::write(&path, &encoded).unwrap();
+        let old = envelope(&encoded).unwrap();
+        let copy = format!("{}-credential-0", old.key);
+        let before = records();
+        // The replacement is built but never published (a crash, a failed
+        // file write): the published envelope still reads exactly.
+        register("a", "OTHER_TOKEN", LATER);
+        let staged = encode_with(&path, &text, Some(&f.source), Vec::new(), true).unwrap();
+        clear();
+        let new = envelope(&staged).unwrap();
+        assert_ne!(new.key, old.key);
+        assert!(new.generations.iter().any(|(key, _)| key == &old.key));
+        assert_eq!(
+            backup_vault::status_local(&old.account, &copy)
+                .unwrap()
+                .as_deref(),
+            Some(SECRET)
+        );
+        backup_vault::delete_local(&old.account, &old.key).unwrap();
+        assert_eq!(decode(&encoded).unwrap(), text, "rebuilt from its copies");
+        assert!(!missing());
+        release_encoded(&path, &staged).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        // A write that fails partway leaves the published copies and removes
+        // only what it staged.
+        register("a", "API_KEY", SECRET);
+        let encoded = encode_backup(&path, &text, false, &f.source).unwrap();
+        clear();
+        std::fs::write(&path, &encoded).unwrap();
+        let old = envelope(&encoded).unwrap();
+        let before_failure = records();
+        assert_eq!(before_failure.len(), before.len());
+        register("a", "OTHER_TOKEN", LATER);
+        let payload: &'static str = Box::leak(format!("{}-r1", old.key).into_boxed_str());
+        let failed = crate::secrets::tests::with_failed_write(payload, || {
+            encode_with(&path, &text, Some(&f.source), Vec::new(), true)
+        });
+        clear();
+        assert!(failed.is_err(), "{failed:?}");
+        assert_eq!(records(), before_failure);
+        assert_eq!(
+            backup_vault::status_local(&old.account, &format!("{}-credential-0", old.key))
+                .unwrap()
+                .as_deref(),
+            Some(SECRET)
+        );
+        // Published: the new envelope reads exactly and owns both.
+        register("a", "OTHER_TOKEN", LATER);
+        protect_existing().unwrap();
+        clear();
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(!raw.contains(SECRET) && !raw.contains(LATER));
+        assert_eq!(decode(&raw).unwrap(), text);
+        release(&path).unwrap();
+        assert!(records().is_empty(), "{:?}", records());
+    });
+}
+
+/// A version 2 payload that fails its AEAD check is rebuilt exactly from its
+/// copies, as a missing one is; a locked store still reads as missing values.
+#[test]
+fn a_corrupt_v2_payload_is_rebuilt_from_its_copies() {
+    v2(|f| {
+        register("a", "API_KEY", SECRET);
+        let path = f.dir.join("1-mcp.json");
+        let text = config(&[("API_KEY", SECRET)]);
+        let encoded = encode_backup(&path, &text, false, &f.source).unwrap();
+        clear();
+        std::fs::write(&path, &encoded).unwrap();
+        let saved = envelope(&encoded).unwrap();
+        let record = backup_local::record_path_for_test(&saved.account, &saved.key);
+        let mut sealed: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&record).unwrap()).unwrap();
+        let engine = base64::engine::general_purpose::STANDARD;
+        let mut bytes =
+            base64::Engine::decode(&engine, sealed["ciphertext"].as_str().unwrap()).unwrap();
+        bytes[0] ^= 1;
+        sealed["ciphertext"] = base64::Engine::encode(&engine, bytes).into();
+        std::fs::write(&record, sealed.to_string()).unwrap();
+        assert_eq!(
+            backup_vault::status_local(&saved.account, &saved.key),
+            Err(crate::secrets::BackupSecretError::Corrupt)
+        );
+        reset_missing();
+        assert_eq!(decode(&encoded).unwrap(), text);
+        assert!(!missing());
+        assert_eq!(read(&path).unwrap(), text);
+        // Locked: fail closed to the template, never a guess.
+        forget_keys();
+        f.keychain
+            .state
+            .set(Some(crate::secrets::BackupSecretError::Locked));
+        reset_missing();
+        let template = decode(&encoded).unwrap();
+        assert!(missing());
+        assert!(!template.contains(SECRET));
+        f.keychain.state.set(None);
+        reset_missing();
+    });
+}
+
+/// A new credential inside a bare YAML scalar cannot be redacted, so the
+/// no-op skip must not hide it: the rewrite refuses it instead.
+#[test]
+fn a_credential_inside_a_bare_yaml_scalar_is_never_skipped() {
+    v2(|f| {
+        let text = format!(
+            "mcpServers:\n  a:\n    command: a\n    env:\n      API_KEY: {SECRET}\n    label: prefix-{LATER}-suffix\n"
+        );
+        register("a", "API_KEY", SECRET);
+        let path = f.dir.join("1-mcp.json");
+        let encoded = encode_backup(&path, &text, false, &f.source).unwrap();
+        clear();
+        std::fs::write(&path, &encoded).unwrap();
+        assert!(!encoded.contains(SECRET) && encoded.contains(LATER));
+        assert!(!appears(&envelope(&encoded).unwrap().fallback, LATER));
+        register("a", "OTHER_TOKEN", LATER);
+        let refused = protect_existing();
+        clear();
+        assert!(
+            refused
+                .as_ref()
+                .is_err_and(|e| e.contains("Could not protect every credential occurrence")),
+            "{refused:?}"
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), encoded);
+        // The same with the payload gone: the in-place redaction refuses too.
+        let saved = envelope(&encoded).unwrap();
+        backup_vault::delete_local(&saved.account, &saved.key).unwrap();
+        register("a", "OTHER_TOKEN", LATER);
+        let refused = protect_existing();
+        clear();
+        assert!(refused.is_err(), "{refused:?}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), encoded);
+    });
+}
+
+/// Sweeps read files under `backups/` with a bound, skip foreign binaries,
+/// and stop on a damaged (non-text) or oversized file that may be a receipt.
+#[test]
+fn sweep_reads_are_bounded_and_damaged_receipts_stop_them() {
+    crate::secrets::tests::with_isolated_vault(|| {
+        clear();
+        reset_missing();
+        let data = crate::registry::conduit_dir().unwrap();
+        let dir = data.join("backups/cursor");
+        std::fs::create_dir_all(&dir).unwrap();
+        register("a", "API_KEY", SECRET);
+        let path = dir.join("1-mcp.json");
+        std::fs::write(
+            &path,
+            encode(&path, &config(&[("API_KEY", SECRET)])).unwrap(),
+        )
+        .unwrap();
+        clear();
+        let swept = || {
+            let mut ran = false;
+            sweep_orphaned_keychain_backups(std::time::Duration::from_secs(1), |_, _| {
+                ran = true;
+                0
+            });
+            ran
+        };
+        let foreign = data.join("backups/foreign.bin");
+        for bytes in [
+            &b"\0\0\0\x01Bud1\xff\xfe"[..],
+            b"\x89PNG\r\n\x1a\n\xff\x00",
+            &[0xff, 0xfe, 0x00, 0x80, 0x7b],
+        ] {
+            std::fs::write(&foreign, bytes).unwrap();
+            assert_eq!(receipt_text(&foreign), Ok(None));
+            assert!(swept(), "{bytes:?} is not a receipt");
+        }
+        // A receipt with one damaged byte: not text, but plainly Toolport's.
+        let mut damaged = std::fs::read(&path).unwrap();
+        let at = damaged.len() / 2;
+        damaged[at] = 0xff;
+        std::fs::write(&foreign, &damaged).unwrap();
+        assert!(receipt_text(&foreign).is_err());
+        assert!(!swept(), "a damaged receipt stops the sweep");
+        let mut marked = b"\xff\xfe garbage ".to_vec();
+        marked.extend_from_slice(b"\"toolportBackupVersion\":2");
+        std::fs::write(&foreign, &marked).unwrap();
+        assert!(receipt_text(&foreign).is_err());
+        std::fs::remove_file(&foreign).unwrap();
+        assert!(swept());
+        // Larger than the bound: a receipt-like file stops the sweep, other
+        // text is skipped, and neither is read in full.
+        let big = data.join("backups/big.json");
+        std::fs::write(&big, std::fs::read(&path).unwrap()).unwrap();
+        assert!(receipt_text_within(&big, 16).is_err());
+        std::fs::write(&big, "just some large plain notes, not JSON at all").unwrap();
+        assert_eq!(receipt_text_within(&big, 16), Ok(None));
+        std::fs::remove_file(&big).unwrap();
+    });
 }

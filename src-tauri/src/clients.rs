@@ -6409,7 +6409,15 @@ pub(crate) mod attempt {
             for path in self.created {
                 // The file goes first, then the vault entries its text named:
                 // a file that cannot be removed keeps everything it refers to.
-                let text = std::fs::read_to_string(&path).ok();
+                // One that cannot be read stays too, so a later cleanup can
+                // still release what it names.
+                let text = match std::fs::read_to_string(&path) {
+                    Ok(text) => Some(text),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                    Err(error) => {
+                        return Err(format!("Could not read {}: {error}", path.display()))
+                    }
+                };
                 match std::fs::remove_file(&path) {
                     Ok(()) => {}
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -6427,6 +6435,44 @@ pub(crate) mod attempt {
                 }
             }
             Ok(())
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// A backup that cannot be read is kept, with its vault entries, and
+        /// the error is reported; one already gone is fine.
+        #[test]
+        fn undo_keeps_a_backup_it_cannot_read() {
+            let _data = crate::registry::DataDirTestEnv::new("attempt-undo-unreadable");
+            let dir = crate::registry::conduit_dir()
+                .unwrap()
+                .join("backups/cursor");
+            // Unreadable as text for any user, root included: a folder.
+            let path = dir.join("1-mcp.json");
+            std::fs::create_dir_all(&path).unwrap();
+            let attempt = Attempt {
+                created: vec![path.clone(), dir.join("2-gone.json")],
+                prunes: Vec::new(),
+            };
+            let refused = attempt.undo();
+            assert!(
+                refused
+                    .as_ref()
+                    .is_err_and(|e| e.contains("Could not read")),
+                "{refused:?}"
+            );
+            assert!(path.exists(), "an unreadable backup is kept");
+            std::fs::remove_dir(&path).unwrap();
+            std::fs::write(&path, "{}").unwrap();
+            let attempt = Attempt {
+                created: vec![dir.join("2-gone.json"), path.clone()],
+                prunes: Vec::new(),
+            };
+            attempt.undo().unwrap();
+            assert!(!path.exists());
         }
     }
 }

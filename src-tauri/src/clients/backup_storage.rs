@@ -452,15 +452,19 @@ fn encode_with(
                 }
                 // Without the value an earlier generation redacted, it could
                 // reach the fallback in plain text: stop and leave the file as
-                // it is. A full payload re-encode always stops; other rewrites
-                // stop unless `text` still carries the marker in its place.
-                if let Err(error) = read {
-                    let marked = recovery_values::contains_marker(text, &marker(&previous, index));
-                    if strict || !marked {
-                        return Err(format!(
-                            "Could not read a saved credential copy ({error}). Client config unchanged."
-                        ));
-                    }
+                // it is. A copy that is gone counts the same as one that cannot
+                // be read. A full payload re-encode always stops; other
+                // rewrites stop unless `text` still carries the marker in its
+                // place.
+                let error = match read {
+                    Err(error) => error,
+                    _ => "the saved copy is missing".to_string(),
+                };
+                let marked = recovery_values::contains_marker(text, &marker(&previous, index));
+                if strict || !marked {
+                    return Err(format!(
+                        "Could not read a saved credential copy ({error}). Client config unchanged."
+                    ));
                 }
             }
         }
@@ -497,10 +501,7 @@ fn encode_with(
         let marker = format!("TOOLPORT_MISSING_CREDENTIAL_{marker_index}");
         let before = fallback.clone();
         fallback = redact(&fallback, &value, &marker, 0);
-        if value.len() >= 8
-            && value.bytes().any(|byte| byte.is_ascii_alphabetic())
-            && fallback.contains(&value)
-        {
+        if checked_value(&value) && fallback.contains(&value) {
             return Err("Could not protect every credential occurrence in client recovery. Client config unchanged.".into());
         }
         if before != fallback {
@@ -546,18 +547,12 @@ fn encode_with(
         }
     };
     let hash = digest(text)?;
-    let key = format!(
-        "{}-{}{hash}",
-        crate::registry::sha256_hex(&path_identity(path)),
-        source
-            .map(|p| format!("{}-", crate::registry::sha256_hex(&p.to_string_lossy())))
-            .unwrap_or_default()
-    );
     let value_hashes = retained_values
         .iter()
         .map(|value| digest(value))
         .collect::<Result<Vec<_>, _>>()?;
-    // Names an earlier generation already owns are never rolled back.
+    // Names an earlier generation already owns are never written over or
+    // rolled back.
     let owned_before: std::collections::HashSet<String> = generations
         .iter()
         .chain(&legacy_generations)
@@ -567,6 +562,24 @@ fn encode_with(
                 .chain((0..*count).map(move |index| format!("{name}-credential-{index}")))
         })
         .collect();
+    // The same payload as an earlier generation (a later import adding a
+    // credential to it) gets names of its own: the published envelope keeps
+    // reading its own copies until this one replaces it, and a failed write
+    // rolls back only what it staged.
+    let base = format!(
+        "{}-{}{hash}",
+        crate::registry::sha256_hex(&path_identity(path)),
+        source
+            .map(|p| format!("{}-", crate::registry::sha256_hex(&p.to_string_lossy())))
+            .unwrap_or_default()
+    );
+    let key = (0..)
+        .map(|n| match n {
+            0 => base.clone(),
+            n => format!("{base}-r{n}"),
+        })
+        .find(|key| !owned_before.contains(key))
+        .expect("an unused generation name");
     let write = |name: &str, value: &str| match &local_key {
         Some(id) => backup_vault::write_local(id, &account, name, value),
         None => backup_vault::write(&account, name, value),
@@ -824,7 +837,18 @@ pub(super) fn decode(text: &str) -> Result<String, String> {
         }
         return Ok(text.into());
     };
-    match saved.read(&saved.key) {
+    // Version 2 keeps the typed state, so a record that fails its AEAD check
+    // (Corrupt) is rebuilt from its copies like a missing one; a locked or
+    // unavailable store is not.
+    let result = if saved.local() {
+        match saved.status(&saved.key) {
+            Err(crate::secrets::BackupSecretError::Corrupt) => Ok(None),
+            other => other.map_err(|e| e.to_string()),
+        }
+    } else {
+        saved.read(&saved.key)
+    };
+    match result {
         Ok(Some(payload)) if saved.payload_ok(&payload) => merge_recovery_metadata(
             payload,
             saved.recovery_dismissed,
@@ -1425,6 +1449,12 @@ pub(crate) fn upgrade_legacy_once_open(poll: std::time::Duration) -> Result<usiz
 const UNLOCK_ORIGINAL: &str =
     "Unlock the original backup vault before importing more credentials. Client config unchanged.";
 
+/// Values long and distinctive enough that one left in a fallback after
+/// redaction is refused as a plaintext copy.
+fn checked_value(value: &str) -> bool {
+    value.len() >= 8 && value.bytes().any(|byte| byte.is_ascii_alphabetic())
+}
+
 /// Whether backup redaction would change `text` for `value`.
 fn appears(text: &str, value: &str) -> bool {
     redact(text, value, "TOOLPORT_PROTECT_PROBE", 0) != text
@@ -1452,7 +1482,13 @@ pub(crate) fn protect_existing() -> Result<(), String> {
                     // can block this connect.
                     let mut fresh = imports.clone();
                     fresh.extend(vaulted.for_text(&saved.fallback)?);
-                    fresh.retain(|(_, value)| !value.is_empty() && appears(&saved.fallback, value));
+                    // A value redaction cannot replace (inside a bare YAML
+                    // scalar) still counts, so the residual check refuses it.
+                    fresh.retain(|(_, value)| {
+                        !value.is_empty()
+                            && (appears(&saved.fallback, value)
+                                || checked_value(value) && saved.fallback.contains(value.as_str()))
+                    });
                     if fresh.is_empty() {
                         continue;
                     }
@@ -1532,13 +1568,7 @@ fn redact_in_place(
             &format!("TOOLPORT_MISSING_CREDENTIAL_{index}"),
             0,
         );
-        if before == fallback {
-            continue;
-        }
-        if value.len() >= 8
-            && value.bytes().any(|byte| byte.is_ascii_alphabetic())
-            && fallback.contains(value.as_str())
-        {
+        if checked_value(value) && fallback.contains(value.as_str()) {
             for copy in &copies {
                 let _ = if saved.local() {
                     backup_vault::delete_local(&saved.account, copy)
@@ -1547,6 +1577,9 @@ fn redact_in_place(
                 };
             }
             return Err("Could not protect every credential occurrence in client recovery. Client config unchanged.".into());
+        }
+        if before == fallback {
+            continue;
         }
         // A copy beside the others, so the payload can still be rebuilt
         // exactly from copies (older envelopes authenticate them only all
@@ -1668,10 +1701,11 @@ fn every_file_under(root: &Path) -> Result<Vec<PathBuf>, String> {
 }
 
 /// Every name any file under `backups/` uses. `Ok(None)`: there is no
-/// backups folder. Non-UTF-8 files (e.g. `.DS_Store`, `Thumbs.db`, user
+/// backups folder. Foreign binary files (e.g. `.DS_Store`, `Thumbs.db`, user
 /// archives) and `atomic_write` temporaries (`*.conduit-tmp`) are skipped so
-/// foreign files or a crashed write do not disable sweeps; real I/O errors,
-/// links, and damaged or newer wrappers still fail closed.
+/// they do not disable sweeps; real I/O errors, links, damaged or newer
+/// wrappers, and non-text or oversized files that look like a receipt still
+/// fail closed. Reads are bounded by [`RECEIPT_READ_LIMIT`].
 fn live_names() -> Result<Option<LiveNames>, String> {
     let root = crate::registry::conduit_dir()
         .ok_or("no data directory")?
@@ -1691,15 +1725,77 @@ fn live_names() -> Result<Option<LiveNames>, String> {
         {
             continue;
         }
-        let text = match std::fs::read_to_string(&path) {
-            Ok(text) => text,
-            // Not text, so not a config Toolport could seal: left untouched.
-            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => continue,
-            Err(e) => return Err(format!("Could not read {}: {e}", path.display())),
+        let Some(text) = receipt_text(&path).map_err(|e| format!("{e} ({})", path.display()))?
+        else {
+            continue;
         };
         collect_live(&text, 0, &mut live).map_err(|e| format!("{e} ({})", path.display()))?;
     }
     Ok(Some(live))
+}
+
+/// The largest file under `backups/` a sweep reads in full (under the client
+/// config lock). Anything larger that could be a receipt stops the sweep.
+const RECEIPT_READ_LIMIT: u64 = 128 * 1024 * 1024;
+/// How much of a file is inspected for signs of a Toolport receipt.
+const RECEIPT_PROBE: usize = 64 * 1024;
+
+/// Whether these leading bytes could start a Toolport receipt: a JSON object,
+/// or any wrapper key.
+fn receipt_like(prefix: &[u8]) -> bool {
+    let body = prefix.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(prefix);
+    let starts_object = body
+        .iter()
+        .find(|byte| !byte.is_ascii_whitespace())
+        .is_some_and(|byte| *byte == b'{');
+    starts_object
+        || [
+            &b"toolportBackupVersion"[..],
+            b"toolportPlainBackupVersion",
+            b"vaultRecovery",
+        ]
+        .iter()
+        .any(|marker| prefix.windows(marker.len()).any(|window| window == *marker))
+}
+
+/// One file's text for a sweep. `Ok(None)`: a file that cannot be a receipt
+/// (a foreign binary such as `.DS_Store` or an image, or a large non-JSON
+/// file). Non-text or oversized bytes that look like a receipt are an error,
+/// so a damaged receipt never reads as naming nothing.
+fn receipt_text(path: &Path) -> Result<Option<String>, String> {
+    receipt_text_within(path, RECEIPT_READ_LIMIT)
+}
+fn receipt_text_within(path: &Path, max: u64) -> Result<Option<String>, String> {
+    use std::io::Read as _;
+    let file = std::fs::File::open(path).map_err(|e| format!("Could not read it: {e}"))?;
+    let size = file
+        .metadata()
+        .map_err(|e| format!("Could not read it: {e}"))?
+        .len();
+    let limit = if size > max {
+        RECEIPT_PROBE as u64
+    } else {
+        max + 1
+    };
+    let mut bytes = Vec::new();
+    file.take(limit)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("Could not read it: {e}"))?;
+    let probe = bytes.len().min(RECEIPT_PROBE);
+    if size > max || bytes.len() as u64 > max {
+        return if receipt_like(&bytes[..probe]) {
+            Err("A backup file is too large to check".into())
+        } else {
+            Ok(None)
+        };
+    }
+    match String::from_utf8(bytes) {
+        Ok(text) => Ok(Some(text)),
+        Err(error) if receipt_like(&error.as_bytes()[..probe]) => {
+            Err("A backup file is damaged (not text)".into())
+        }
+        Err(_) => Ok(None),
+    }
 }
 
 /// The local vault records a backup file still names.

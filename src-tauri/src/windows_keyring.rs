@@ -966,9 +966,17 @@ fn write_failure(error: keyring::Error) -> String {
 /// full store may hold that lock itself; the sweep then skips backups.
 const BACKUP_SWEEP_LOCK_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
 
+/// The most orphaned backup entries one sweep removes; the rest wait for the
+/// next process, like chunks past [`SWEEP_LIMITS`].
+const BACKUP_SWEEP_MAX: usize = 1_000;
+
 /// This install's `client-backup-<install>` entries that no backup file names
-/// and that are older than `min_age`, removed with their chunks.
+/// and that are older than `min_age`, removed with their chunks. Bounded by
+/// [`SWEEP_LIMITS`]`.total` and [`BACKUP_SWEEP_MAX`], so a full store's save
+/// never waits on a huge sweep. Removal never decodes a value, so an entry
+/// whose payload is damaged is reclaimed too.
 fn sweep_orphaned_backups(min_age: std::time::Duration, lock_wait: std::time::Duration) -> usize {
+    let deadline = std::time::Instant::now() + SWEEP_LIMITS.total;
     crate::clients::backup_storage::sweep_orphaned_keychain_backups(lock_wait, |account, live| {
         let Some(entries) = base_snapshot(min_age, &format!("{account}::")) else {
             return 0;
@@ -976,11 +984,14 @@ fn sweep_orphaned_backups(min_age: std::time::Duration, lock_wait: std::time::Du
         let orphaned =
             crate::clients::backup_storage::orphaned_backup_names(account, live, &entries);
         let mut removed = 0;
-        for name in orphaned {
-            match delete_secret(account, &name) {
+        for name in orphaned.into_iter().take(BACKUP_SWEEP_MAX) {
+            if std::time::Instant::now() >= deadline {
+                break;
+            }
+            match delete_backup_secret_status(account, &name) {
                 Ok(()) => removed += 1,
-                Err(error) => {
-                    eprintln!("toolport: orphaned backup credential not removed: {error}")
+                Err(state) => {
+                    eprintln!("toolport: orphaned backup credential not removed: {state:?}")
                 }
             }
         }
@@ -1259,16 +1270,47 @@ mod backup_cleanup_tests {
                 .unwrap()
                 .as_nanos()
         );
+        struct Cleanup(Vec<String>);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                for account in &self.0 {
+                    let _ = delete_entry(account);
+                }
+            }
+        }
+        // Before the first write, so a failure anywhere leaves nothing behind.
+        let mut cleanup = Cleanup(vec![account(&id, "payload")]);
         let value = "x".repeat(CHUNK_UTF16_UNITS * 3);
-        set_secret(&id, "payload", &value).unwrap();
+        let written = set_secret(&id, "payload", &value);
+        if let Ok(Some(raw)) = read_entry(&account(&id, "payload")) {
+            if let Ok(Some(manifest)) = parse_manifest(&raw) {
+                cleanup.0.extend((0..manifest.count).map(|index| {
+                    chunk_account(&account(&id, "payload"), &manifest.generation, index)
+                }));
+            }
+        }
+        written.unwrap();
         let accounts = raw_entries_for_test(&id, "payload").unwrap();
         assert!(accounts.len() > 2, "{accounts:?}");
         delete_raw_account_for_test(&accounts[2]).unwrap();
-        let state = get_backup_secret_status(&id, "payload");
-        for account in &accounts {
-            let _ = delete_raw_account_for_test(account);
-        }
-        assert_eq!(state, Err(super::super::BackupSecretError::Corrupt));
+        assert_eq!(
+            get_backup_secret_status(&id, "payload"),
+            Err(super::super::BackupSecretError::Corrupt)
+        );
+    }
+
+    /// A store failure no Credential Manager call recorded a cause for (here
+    /// keyring refuses the over-long account before any call) is Unavailable:
+    /// it may clear by itself, so it is never reported as damage.
+    #[test]
+    fn windows_backup_read_failure_without_a_recorded_cause_is_unavailable() {
+        let _data = crate::registry::DataDirTestEnv::new("windows-unrecorded-backup-failure");
+        let key = "k".repeat(600);
+        assert!(entry(&account("client-backup-unrecorded-test", &key)).is_err());
+        assert_eq!(
+            get_backup_secret_status("client-backup-unrecorded-test", &key),
+            Err(super::super::BackupSecretError::Unavailable)
+        );
     }
 
     #[test]

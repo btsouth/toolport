@@ -387,29 +387,51 @@ impl<W: Wrapper> KeyProvider for WrappedFile<W> {
     }
 
     fn repair(&self) {
-        let (primary, backup) = (Self::read(&self.primary()), Self::read(&self.backup()));
-        let good = |read: &FileRead| match read {
-            FileRead::Blob(text, blob) => {
-                matches!(self.open(blob), Ok(Some(_))).then(|| text.clone())
-            }
-            _ => None,
+        /// What one key copy is good for.
+        enum Copy {
+            /// Opens: a source for the other copy.
+            Usable(String),
+            Absent,
+            /// Nothing in it can be read as a wrapped key.
+            Damaged,
+            /// A wrapped key DPAPI rejects for good (or the wrong size).
+            Rejected,
+            /// Unreadable now, or DPAPI may open it later: left alone.
+            Unknown,
+        }
+        let classify = |path: &Path| match Self::read(path) {
+            FileRead::Absent => Copy::Absent,
+            FileRead::Damaged => Copy::Damaged,
+            FileRead::Failed => Copy::Unknown,
+            FileRead::Blob(text, blob) => match self.open(&blob) {
+                Ok(Some(_)) => Copy::Usable(text),
+                Ok(None) | Err(Unwrap::Permanent) => Copy::Rejected,
+                Err(Unwrap::Transient) => Copy::Unknown,
+            },
         };
-        // A missing copy is created new; a damaged one (nothing in it can be
-        // read) is replaced from the good one.
-        let restore = |target: &Path, read: &FileRead, text: &str| match read {
-            FileRead::Absent => {
+        let (primary, backup) = (classify(&self.primary()), classify(&self.backup()));
+        // A missing copy is created new and a damaged one replaced. One that
+        // holds a key DPAPI rejects is moved aside first, so it stays a
+        // candidate (a restored profile may open it) and is never lost.
+        let restore = |target: &Path, copy: &Copy, text: &str| match copy {
+            Copy::Absent => {
                 let _ = Self::write_new(target, text);
             }
-            FileRead::Damaged => {
+            Copy::Damaged => {
                 let _ = crate::registry::atomic_write(target, text);
             }
-            _ => {}
+            Copy::Rejected => {
+                if matches!(Self::set_aside(target), Ok(Some(_))) {
+                    let _ = Self::write_new(target, text);
+                }
+            }
+            Copy::Usable(_) | Copy::Unknown => {}
         };
-        if let Some(text) = good(&backup) {
-            restore(&self.primary(), &primary, &text);
+        if let Copy::Usable(text) = &backup {
+            restore(&self.primary(), &primary, text);
         }
-        if let Some(text) = good(&primary) {
-            restore(&self.backup(), &backup, &text);
+        if let Copy::Usable(text) = &primary {
+            restore(&self.backup(), &backup, text);
         }
     }
 }
@@ -512,6 +534,7 @@ pub(crate) mod testing {
     pub(crate) struct Override {
         pub provider: Rc<dyn KeyProvider>,
         pub cache: RefCell<Vec<Key>>,
+        pub repaired: std::cell::Cell<bool>,
     }
     thread_local! {
         pub(super) static OVERRIDE: RefCell<Option<Rc<Override>>> = const { RefCell::new(None) };
@@ -530,6 +553,7 @@ pub(crate) mod testing {
             slot.borrow_mut().replace(Rc::new(Override {
                 provider,
                 cache: RefCell::new(Vec::new()),
+                repaired: std::cell::Cell::new(false),
             }))
         });
         let _reset = Reset(previous);
@@ -542,6 +566,7 @@ pub(crate) mod testing {
         OVERRIDE.with(|slot| {
             if let Some(found) = slot.borrow().as_ref() {
                 found.cache.borrow_mut().clear();
+                found.repaired.set(false);
             }
         });
     }
@@ -730,6 +755,55 @@ fn remember(keys: &[Key]) {
     }
 }
 
+#[cfg(not(test))]
+static REPAIRED: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+/// Whether this process already repaired the key copies in this data folder.
+/// A read can cache the key from one surviving copy without repairing, so the
+/// first write afterwards still does.
+fn repaired() -> bool {
+    #[cfg(test)]
+    {
+        testing::OVERRIDE.with(|slot| slot.borrow().as_ref().is_some_and(|f| f.repaired.get()))
+    }
+    #[cfg(not(test))]
+    {
+        crate::registry::conduit_dir().is_some_and(|dir| {
+            REPAIRED
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .contains(&dir)
+        })
+    }
+}
+
+fn mark_repaired() {
+    #[cfg(test)]
+    testing::OVERRIDE.with(|slot| {
+        if let Some(found) = slot.borrow().as_ref() {
+            found.repaired.set(true);
+        }
+    });
+    #[cfg(not(test))]
+    if let Some(dir) = crate::registry::conduit_dir() {
+        let mut repaired = REPAIRED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !repaired.contains(&dir) {
+            repaired.push(dir);
+        }
+    }
+}
+
+/// Restore a missing or damaged key copy, under the key lock the caller holds.
+fn repair_copies() {
+    let _ = using_provider(|provider| {
+        provider.repair();
+        Ok(())
+    });
+    mark_repaired();
+}
+
 /// A user's action may ask to unlock the store; background work never does.
 fn may_prompt() -> bool {
     !super::backup_vault::is_noninteractive() && !crate::secrets::prompts_blocked()
@@ -828,6 +902,11 @@ pub(crate) fn sweep_orphan_records(
     let Ok(dir) = records_dir() else {
         return 0;
     };
+    // A linked vault folder may hold records this install does not own.
+    match std::fs::symlink_metadata(&dir) {
+        Ok(meta) if meta.is_dir() && !crate::purge::is_link(&meta) => {}
+        _ => return 0,
+    }
     let Ok(entries) = std::fs::read_dir(&dir) else {
         return 0;
     };
@@ -889,8 +968,16 @@ fn locked_message(state: State) -> String {
 /// no key can be created without risking records sealed earlier (Linux and
 /// macOS only), so the caller stores this backup the version 1 way.
 pub(crate) fn writing_key() -> Result<Option<String>, String> {
-    if let Some(key) = cached().first() {
-        return Ok(Some(key_id(key)));
+    if let Some(id) = cached().first().map(key_id) {
+        // Cached by a read, perhaps from the one copy left: repair once.
+        if !repaired() {
+            if let Ok(dir) = data_dir() {
+                if let Ok(_lock) = crate::registry::lock_at(&dir.join("backup-vault-key")) {
+                    repair_copies();
+                }
+            }
+        }
+        return Ok(Some(id));
     }
     let dir = data_dir().map_err(locked_message)?;
     // Fail closed: two processes must never each create a key.
@@ -900,10 +987,7 @@ pub(crate) fn writing_key() -> Result<Option<String>, String> {
     let prompt = may_prompt();
     let keys = using_provider(|provider| provider.load(prompt)).map_err(locked_message)?;
     if let Some(first) = keys.first() {
-        let _ = using_provider(|provider| {
-            provider.repair();
-            Ok(())
-        });
+        repair_copies();
         remember(&keys);
         return Ok(Some(key_id(first)));
     }
@@ -922,6 +1006,7 @@ pub(crate) fn writing_key() -> Result<Option<String>, String> {
     }
     remember(&[created]);
     remember(&back);
+    mark_repaired();
     Ok(Some(key_id(&created)))
 }
 
@@ -1302,6 +1387,116 @@ mod tests {
             assert_eq!(
                 std::fs::read_to_string(dir.join(format!("{KEY_FILE}.bak"))).unwrap(),
                 primary
+            );
+        });
+    }
+
+    /// A primary that is valid base64 but holds a key DPAPI rejects for good
+    /// is moved aside and replaced from the good copy; a transient failure
+    /// leaves every copy as it is.
+    #[test]
+    fn repair_replaces_a_rejected_primary_from_the_good_copy() {
+        crate::secrets::tests::with_isolated_vault(|| {
+            let dir = crate::registry::conduit_dir().unwrap();
+            let fail = Rc::new(std::cell::Cell::new(None));
+            let provider = wrapped(&dir, fail.clone());
+            let key = provider.create(false, false).unwrap().unwrap();
+            let good = std::fs::read_to_string(dir.join(KEY_FILE)).unwrap();
+            let other = FakeDpapi {
+                user: 0x11,
+                fail: Rc::new(std::cell::Cell::new(None)),
+            };
+            let foreign = format!(
+                "{KEY_FILE_PREFIX}{}",
+                base64::engine::general_purpose::STANDARD.encode(other.wrap(&[3u8; 32]).unwrap())
+            );
+            std::fs::write(dir.join(KEY_FILE), &foreign).unwrap();
+            assert!(WrappedFile::<FakeDpapi>::read(&dir.join(KEY_FILE)).is_blob());
+            assert_eq!(provider.load(false), Ok(vec![key]));
+            // Maybe later: nothing is touched.
+            fail.set(Some(Unwrap::Transient));
+            provider.repair();
+            assert_eq!(
+                std::fs::read_to_string(dir.join(KEY_FILE)).unwrap(),
+                foreign
+            );
+            fail.set(None);
+            provider.repair();
+            assert_eq!(std::fs::read_to_string(dir.join(KEY_FILE)).unwrap(), good);
+            assert_eq!(
+                std::fs::read_to_string(dir.join(format!("{KEY_FILE}.bak"))).unwrap(),
+                good
+            );
+            let aside: Vec<String> = std::fs::read_dir(&dir)
+                .unwrap()
+                .flatten()
+                .filter(|e| e.file_name().to_string_lossy().contains(".lost-"))
+                .map(|e| std::fs::read_to_string(e.path()).unwrap())
+                .collect();
+            assert_eq!(aside, vec![foreign], "the rejected copy stays a candidate");
+            // Both copies usable: repair changes nothing.
+            provider.repair();
+            assert_eq!(std::fs::read_to_string(dir.join(KEY_FILE)).unwrap(), good);
+        });
+    }
+
+    /// A read caches the key from the one copy left; the next write still
+    /// restores the missing copy.
+    #[test]
+    fn a_write_after_a_cached_read_repairs_the_missing_copy() {
+        crate::secrets::tests::with_isolated_vault(|| {
+            let dir = crate::registry::conduit_dir().unwrap();
+            let fail = Rc::new(std::cell::Cell::new(None));
+            let provider: Rc<dyn KeyProvider> = Rc::new(wrapped(&dir, fail));
+            with_provider(provider, || {
+                let id = writing_key().unwrap().unwrap();
+                seal(&id, "client-backup-a", "k", "v").unwrap();
+                let good = std::fs::read_to_string(dir.join(KEY_FILE)).unwrap();
+                let bak = dir.join(format!("{KEY_FILE}.bak"));
+                // Another process: the copy is gone and a read caches the key.
+                forget_keys();
+                std::fs::remove_file(&bak).unwrap();
+                assert_eq!(
+                    status("client-backup-a", "k").unwrap().as_deref(),
+                    Some("v")
+                );
+                assert!(!cached().is_empty());
+                assert!(!bak.exists());
+                assert_eq!(writing_key().unwrap().as_deref(), Some(&*id));
+                assert_eq!(std::fs::read_to_string(&bak).unwrap(), good);
+                // Once per process: a copy lost later waits for the next one.
+                std::fs::remove_file(&bak).unwrap();
+                writing_key().unwrap();
+                assert!(!bak.exists());
+                // A write that loads the key itself repairs as it loads.
+                forget_keys();
+                assert_eq!(writing_key().unwrap().as_deref(), Some(&*id));
+                assert_eq!(std::fs::read_to_string(&bak).unwrap(), good);
+            });
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_orphan_sweep_skips_a_linked_vault_folder() {
+        isolated(|_| {
+            let data = crate::registry::conduit_dir().unwrap();
+            let elsewhere = data.join("elsewhere");
+            std::fs::create_dir_all(&elsewhere).unwrap();
+            let record = elsewhere.join(format!("{}.rec", "c".repeat(64)));
+            std::fs::write(&record, "{}").unwrap();
+            let _ = std::fs::remove_dir_all(data.join(DIR_NAME));
+            std::os::unix::fs::symlink(&elsewhere, data.join(DIR_NAME)).unwrap();
+            assert_eq!(
+                sweep_orphan_records(&Default::default(), std::time::Duration::ZERO),
+                0
+            );
+            assert!(record.exists());
+            std::fs::remove_file(data.join(DIR_NAME)).unwrap();
+            std::fs::rename(&elsewhere, data.join(DIR_NAME)).unwrap();
+            assert_eq!(
+                sweep_orphan_records(&Default::default(), std::time::Duration::ZERO),
+                1
             );
         });
     }
