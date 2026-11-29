@@ -12920,9 +12920,11 @@ mod tests {
                 )
                 .unwrap();
 
+            // The client may hang up as soon as it reads the final response,
+            // so the last chunk and the terminator go out in one write.
             let line2 = "data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"ok\":true}}\n";
-            write_chunk(&mut sse, line2.as_bytes());
-            sse.write_all(b"0\r\n\r\n").unwrap();
+            sse.write_all(format!("{:x}\r\n{line2}\r\n0\r\n\r\n", line2.len()).as_bytes())
+                .unwrap();
         });
 
         fn read_http_headers(r: &mut impl Read) -> Vec<u8> {
@@ -13058,11 +13060,12 @@ mod tests {
                 )
                 .unwrap();
 
-            write_chunk(
-                &mut original,
-                "data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"ok\":true}}\n",
-            );
-            original.write_all(b"0\r\n\r\n").unwrap();
+            // The client may hang up as soon as it reads the final response,
+            // so the last chunk and the terminator go out in one write.
+            let last = "data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"ok\":true}}\n";
+            original
+                .write_all(format!("{:x}\r\n{last}\r\n0\r\n\r\n", last.len()).as_bytes())
+                .unwrap();
         });
 
         let mut transport = HttpTransport::new(&format!("http://127.0.0.1:{port}/"));
