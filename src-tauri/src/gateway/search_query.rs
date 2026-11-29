@@ -49,9 +49,13 @@ impl<'a> Query<'a> {
                 let excluded = ["do not ", "don't ", "dont ", "without ", "not "]
                     .iter()
                     .filter_map(|marker| {
+                        // The first occurrence at a word start. A marker inside a
+                        // word ("cannot read not delete") must not hide a real one
+                        // after it.
                         folded
-                            .find(marker)
-                            .filter(|position| {
+                            .match_indices(marker)
+                            .map(|(position, _)| position)
+                            .find(|position| {
                                 *position == 0
                                     || folded.as_bytes()[position - 1].is_ascii_whitespace()
                             })
@@ -123,6 +127,27 @@ mod tests {
             assert_eq!(&a.original[span.bytes.clone()], span.text);
         }
         assert_eq!(excluded[0].marker, Some("without "));
+    }
+
+    #[test]
+    fn a_marker_inside_a_word_does_not_hide_a_later_exclusion() {
+        // "cannot " ends with the marker "not "; only the second one starts a word.
+        let parsed = Query::parse("cannot read not delete");
+        assert_eq!(parsed.positive, "cannot read ");
+        let excluded: Vec<_> = parsed
+            .spans
+            .iter()
+            .filter(|span| span.polarity == Polarity::Excluded)
+            .collect();
+        assert_eq!(excluded.len(), 1);
+        assert_eq!(excluded[0].text, "not delete");
+        assert_eq!(excluded[0].marker, Some("not "));
+        // A marker only inside a word is still not an exclusion.
+        let none = Query::parse("cannot read knot files");
+        assert!(none
+            .spans
+            .iter()
+            .all(|span| span.polarity == Polarity::Positive));
     }
 
     #[test]

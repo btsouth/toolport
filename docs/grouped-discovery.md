@@ -13,9 +13,9 @@ for a standalone gateway; shared daemon sessions use their client policy. See
 | `grouped` | The core meta-tools **plus** a per-server `help_<server>` browse tool                                                                                                                                                               | Weaker / local models: an _enumerable_ server choice instead of inventing a search query |
 | `full`    | `toolport_status`, `toolport_fetch_result`, and the scoped namespaced catalog (`server__tool`)                                                                                                                                      | Debugging, or small setups where full schemas are affordable                             |
 
-These are the core definitions. Code Mode, confirmation,
-and negotiated MCP Apps settings can add or change definitions for a particular
-client. The exact measurement uses that client's resulting tool array.
+These are the core definitions. Code Mode and negotiated MCP Apps settings can
+add or change definitions for a particular client. The exact measurement uses
+that client's resulting tool array.
 
 Measured with `tiktoken o200k_base`, the four core tools measure about 500 tokens
 including the gateway's instructions, and enabling Code Mode adds `toolport_run_script`
@@ -49,10 +49,9 @@ servers, where the per-server tools approach the full catalog.
   handling. `help_<server>(query: "refund")` on Stripe returns
   `stripe__create_refund`, ready to call.
 - Tool execution still goes through `toolport_call_tool`, so the audited call
-  path is unchanged: content-defense screening, human-in-the-loop approval, the
-  destructive-tool confirm gate, per-client scope enforcement, and result
-  shaping all apply exactly as they do in lazy and full mode. Grouped mode adds
-  **no new execution surface.**
+  path is unchanged: content-defense screening, human-in-the-loop approval,
+  per-client scope enforcement, and result shaping all apply exactly as they do
+  in lazy and full mode. Grouped mode adds **no new execution surface.**
 - The `help_<server>` tools are scoped to the client's allowed servers, so a
   registered HTTP client never sees a browse tool for a server outside its
   scope.
@@ -99,7 +98,12 @@ estimates; neither includes new tokenizer measurements.
 
 ## Enabling it
 
-Per client, set the env in that client's MCP server config:
+For a connected client, open it in Clients and choose **Grouped · per-server**
+as its discovery mode. Clients share one gateway, which applies each client's own
+choice, so an env var in the client's config does not change it.
+
+A standalone gateway (headless, or one you start yourself) takes its default
+from the environment:
 
 ```
 TOOLPORT_DISCOVERY=grouped

@@ -169,11 +169,18 @@ export function PendingApprovals({
 
   if (pending.length === 0) return null;
 
+  // The broker has already denied a call whose deadline passed, and refuses a late
+  // decision with an error. The row stays until the next poll removes it, so its
+  // controls are off for that moment instead of offering a choice that cannot land.
+  const deadlineOf = (a: PendingApproval) =>
+    a.deadlineMs ?? (seenAt.current.get(a.id) ?? now) + TIMEOUT_MS;
+  const isExpired = (a: PendingApproval) => deadlineOf(a) <= now;
+
   // Escape denies the oldest still-pending item — a fail-safe keyboard shortcut (deny is
   // the safe direction; the agent just retries).
   const onKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
     if (e.key === "Escape") {
-      const first = pending.find((p) => !resolving.has(p.id));
+      const first = pending.find((p) => !resolving.has(p.id) && !isExpired(p));
       if (first) void decide(first.id, false);
     }
   };
@@ -245,7 +252,7 @@ export function PendingApprovals({
             // first-sighting + timeout only if deadlineMs is somehow absent, so the
             // timer is never blank.
             const seen = seenAt.current.get(a.id) ?? now;
-            const deadline = a.deadlineMs ?? seen + TIMEOUT_MS;
+            const deadline = deadlineOf(a);
             const remaining = Math.max(0, Math.ceil((deadline - now) / 1000));
             // Scale the bar against the ACTUAL window (deadline - first sighting), not
             // the hardcoded TIMEOUT_MS, so it stays accurate even if the gateway's
@@ -254,6 +261,7 @@ export function PendingApprovals({
             const pct = Math.max(0, Math.min(100, ((deadline - now) / totalMs) * 100));
             const urgent = remaining <= 20;
             const isBusy = resolving.has(a.id);
+            const locked = isBusy || isExpired(a);
             return (
               <li key={a.id} className="px-4 py-3.5">
                 <div className="mb-2 flex items-start justify-between gap-3">
@@ -417,7 +425,7 @@ export function PendingApprovals({
                     <Button
                       size="sm"
                       variant="destructive"
-                      disabled={isBusy}
+                      disabled={locked}
                       onClick={() => void decide(a.id, false)}
                     >
                       {isBusy ? <Loader2 className="animate-spin" /> : <X />}
@@ -438,7 +446,7 @@ export function PendingApprovals({
                     )}
                     <Button
                       size="sm"
-                      disabled={isBusy}
+                      disabled={locked}
                       onClick={() =>
                         void decide(
                           a.id,
@@ -476,7 +484,7 @@ export function PendingApprovals({
                           type="button"
                           role="radio"
                           aria-checked={selected}
-                          disabled={isBusy}
+                          disabled={locked}
                           onClick={() => setScopes((s) => ({ ...s, [a.id]: scope }))}
                           className={
                             "rounded-full border px-2 py-0.5 font-medium transition-colors disabled:opacity-50 " +

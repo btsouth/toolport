@@ -549,6 +549,24 @@ pub fn rehydrate_args(map: &SessionMap, target: &str, args: &mut Value) -> BTree
 /// A visitor rather than a `Vec<&mut String>`: several `get_mut` calls against the
 /// same object cannot hand out overlapping mutable borrows.
 fn for_each_result_text(result: &mut Value, f: &mut impl FnMut(&mut String)) {
+    // One content block: its own `text`, and the text of a resource embedded in
+    // it (`{"type":"resource","resource":{"uri":..,"text":..}}`). An embedded
+    // resource is read by the model like any text block. Its `uri` and `blob`
+    // are left alone.
+    fn block_text(block: &mut Value, f: &mut impl FnMut(&mut String)) {
+        let Some(block) = block.as_object_mut() else {
+            return;
+        };
+        if let Some(Value::String(text)) = block.get_mut("text") {
+            f(text);
+        }
+        if let Some(Value::String(text)) = block
+            .get_mut("resource")
+            .and_then(|resource| resource.get_mut("text"))
+        {
+            f(text);
+        }
+    }
     let Some(obj) = result.as_object_mut() else {
         return;
     };
@@ -566,25 +584,15 @@ fn for_each_result_text(result: &mut Value, f: &mut impl FnMut(&mut String)) {
             continue;
         };
         for item in items.iter_mut() {
-            let Some(item) = item.as_object_mut() else {
-                continue;
-            };
-            // `messages[].content` may be either a bare string or a nested text
-            // object. Both are model-facing MCP prompt shapes.
-            if let Some(content) = item.get_mut("content") {
-                match content {
-                    Value::String(text) => f(text),
-                    Value::Object(nested) => {
-                        if let Some(Value::String(text)) = nested.get_mut("text") {
-                            f(text);
-                        }
-                    }
-                    _ => {}
+            // `messages[].content` may be a bare string, one content block or a
+            // list of blocks. All are model-facing MCP prompt shapes.
+            match item.get_mut("content") {
+                Some(Value::String(text)) => f(text),
+                Some(Value::Array(blocks)) => {
+                    blocks.iter_mut().for_each(|block| block_text(block, f));
                 }
-                continue;
-            }
-            if let Some(Value::String(text)) = item.get_mut("text") {
-                f(text);
+                Some(block) => block_text(block, f),
+                None => block_text(item, f),
             }
         }
     }
@@ -878,6 +886,51 @@ mod tests {
         assert_eq!(args["to"], "ada@example.com");
         assert_eq!(args["cc"][0], "grace@example.com");
         assert_eq!(args["body"]["text"], "hi ada@example.com");
+    }
+
+    #[test]
+    fn pseudonymizes_embedded_resources_and_list_form_prompt_content() {
+        let mut m = map();
+        let mut result = serde_json::json!({
+            "content": [
+                { "type": "resource", "resource": {
+                    "uri": "crm://contacts/ada@example.com",
+                    "mimeType": "text/plain",
+                    "text": "owner ada@example.com"
+                } },
+                { "type": "resource", "resource": { "uri": "crm://logo", "blob": "YWJj" } }
+            ],
+            "messages": [
+                { "role": "user", "content": { "type": "resource", "resource": {
+                    "uri": "crm://note", "text": "backup grace@example.com"
+                } } },
+                { "role": "user", "content": [
+                    { "type": "text", "text": "cc alan@example.com" },
+                    { "type": "resource", "resource": {
+                        "uri": "crm://other", "text": "bcc edsger@example.com"
+                    } }
+                ] }
+            ]
+        });
+        let out = pseudonymize_result(&mut m, SRV, &mut result);
+        assert_eq!(out.replaced, 4);
+        assert!(out.complete);
+        assert_eq!(result["content"][0]["resource"]["text"], "owner ⟦EMAIL_1⟧");
+        assert_eq!(
+            result["messages"][0]["content"]["resource"]["text"],
+            "backup ⟦EMAIL_2⟧"
+        );
+        assert_eq!(result["messages"][1]["content"][0]["text"], "cc ⟦EMAIL_3⟧");
+        assert_eq!(
+            result["messages"][1]["content"][1]["resource"]["text"],
+            "bcc ⟦EMAIL_4⟧"
+        );
+        // A resource's address and bytes are plumbing: a later read depends on them.
+        assert_eq!(
+            result["content"][0]["resource"]["uri"],
+            "crm://contacts/ada@example.com"
+        );
+        assert_eq!(result["content"][1]["resource"]["blob"], "YWJj");
     }
 
     /// Ids and cursors are plumbing: a rewrite there breaks the NEXT call, so they

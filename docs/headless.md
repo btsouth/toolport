@@ -424,6 +424,7 @@ headless and Docker configs do not break on upgrade.
 | Name                             | Purpose                                                                                             | Default          | Where it applies          |
 | -------------------------------- | --------------------------------------------------------------------------------------------------- | ---------------- | ------------------------- |
 | `TOOLPORT_ALLOW_BARE_SECRET_ENV` | Opt-in to read bare secret keys (e.g. `STRIPE_KEY`) from the environment.                           | None             | Headless                  |
+| `TOOLPORT_ATTRIBUTION_ID`        | Display-only client identity added by repairs and plugin launches. Never selects access.            | None             | Clients                   |
 | `TOOLPORT_CLIENT_ID`             | Identifies the client to the gateway for live profile resolution.                                   | None             | Clients                   |
 | `TOOLPORT_DATA_DIR`              | Override the full path to the Toolport config directory.                                            | OS config root   | Everywhere                |
 | `TOOLPORT_DEBUG`                 | Enable trace and debug logging.                                                                     | None             | Everywhere                |
@@ -434,9 +435,12 @@ headless and Docker configs do not break on upgrade.
 | `TOOLPORT_EMBED_KEY`             | API key for the semantic search embedding endpoint.                                                 | None             | Gateway / semantic search |
 | `TOOLPORT_EMBED_MODEL`           | Semantic search embedding model name.                                                               | Registry setting | Gateway / semantic search |
 | `TOOLPORT_HTTP`                  | Direct port override or boolean flag to enable HTTP.                                                | None             | Gateway                   |
+| `TOOLPORT_HTTP_ALLOWED_ORIGINS`  | Comma-separated hosts whose browser `Origin` may call a gateway bound to a wildcard address.        | None             | Gateway (HTTP mode)       |
 | `TOOLPORT_HTTP_HOST`             | Host IP to bind for the HTTP endpoint.                                                              | `127.0.0.1`      | Gateway                   |
+| `TOOLPORT_HTTP_MAX_CONNECTIONS`  | Most HTTP connections served at once. More are refused.                                             | `1024`           | Gateway (HTTP mode)       |
 | `TOOLPORT_HTTP_PORT`             | Port for the HTTP endpoint (when `TOOLPORT_HTTP` is a boolean).                                     | `8765`           | Gateway                   |
 | `TOOLPORT_HTTP_TOKEN`            | Bearer token for HTTP authentication.                                                               | None             | Gateway                   |
+| `TOOLPORT_LOCK_TIMEOUT_MS`       | How long to wait for the registry file lock, in milliseconds.                                       | `5000`           | Everywhere                |
 | `TOOLPORT_METRICS`               | Opt-in Prometheus `GET /metrics` (`1` / `true` / `yes`). Off by default.                            | Off              | Gateway (HTTP mode)       |
 | `TOOLPORT_PROFILE`               | Initial profile value for a scoped client install; live scope is resolved via `TOOLPORT_CLIENT_ID`. | None             | Clients                   |
 | `TOOLPORT_REGISTRY`              | Override the path to `registry.json`.                                                               | Config root      | Everywhere                |
