@@ -187,6 +187,26 @@ CLIENTS = [
         "doc": "https://kiro.dev/docs/mcp/configuration/ (~/.kiro/settings/mcp.json, mcpServers)",
         "seed": {"mcpServers": {"filesystem": {**USER_SERVER, "disabled": False}}},
     },
+    {
+        "id": "codebuddy-code",
+        "name": "CodeBuddy Code",
+        "path": ".codebuddy/.mcp.json",
+        "format": "jsonc-mcpServers",
+        # @tencent-ai/codebuddy-code 2.187.0 reads user scope from the first existing of
+        # ~/.codebuddy/.mcp.json, ~/.codebuddy/mcp.json and ~/.codebuddy.json as JSONC.
+        "doc": "https://www.codebuddy.cn/docs/cli/mcp (user scope ~/.codebuddy/.mcp.json, then mcp.json and ~/.codebuddy.json; mcpServers, JSONC)",
+        "seed_text": (
+            "// CodeBuddy user MCP servers\n"
+            "{\n"
+            '  "mcpServers": {\n'
+            '    "filesystem": {\n'
+            '      "command": "npx",\n'
+            '      "args": ["-y", "@modelcontextprotocol/server-filesystem", "/Users/runner/Documents"],\n'
+            "    },\n"
+            "  },\n"
+            "}\n"
+        ),
+    },
 ]
 
 BY_ID = {c["id"]: c for c in CLIENTS}
@@ -293,7 +313,7 @@ def entry_of(client, data):
     """Return (entry_for_mcp_call, problems) from a parsed config."""
     fmt = client["format"]
     problems = []
-    if fmt in ("json-mcpServers", "json-copilot"):
+    if fmt in ("json-mcpServers", "jsonc-mcpServers", "json-copilot"):
         e = (data.get("mcpServers") or {}).get("toolport")
         if e is None:
             return None, ["no mcpServers.toolport entry"]
@@ -365,6 +385,7 @@ def entry_of(client, data):
 
 USER_TABLES = {
     "json-mcpServers": "mcpServers",
+    "jsonc-mcpServers": "mcpServers",
     "json-copilot": "mcpServers",
     "json-vscode": "servers",
     "toml-codex": "mcp_servers",

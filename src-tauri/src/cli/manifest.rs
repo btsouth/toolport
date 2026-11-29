@@ -772,6 +772,7 @@ const CODING_AGENTS: &[&str] = &[
     "kiro",
     "junie",
     "antigravity",
+    "codebuddy-code",
 ];
 
 #[derive(Debug, Clone, Serialize)]

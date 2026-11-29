@@ -6,7 +6,7 @@ owners. Their use does not imply endorsement.
 
 ## Lobe Icons
 
-Selected client and server icons are adapted from
+Selected client and server icons, including the CodeBuddy Code mark, are adapted from
 [`@lobehub/icons-static-svg`](https://github.com/lobehub/lobe-icons), licensed
 under the MIT License.
 

@@ -106,6 +106,7 @@ const clients = {
     env: () => ({ CMD_LOCAL_ONLY: "1" }),
     config: servers(".commandcode/mcp.json"),
   },
+  "codebuddy-code": { args: ["mcp", "list"], config: servers(".codebuddy/.mcp.json") },
   "kimi-code": {
     args: ["acp"],
     driver: "acp",

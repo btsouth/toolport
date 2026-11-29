@@ -65,6 +65,7 @@ pub(super) fn resolve_legacy_config_paths(
         ("reasonix", _) if env("REASONIX_HOME").is_none() => {
             reasonix_legacy_configs(home, platform, env)
         }
+        ("codebuddy-code", _) => codebuddy_candidates(home, env).into_iter().collect(),
         _ => Vec::new(),
     }
 }
@@ -470,6 +471,12 @@ pub(super) fn resolve_old_file_status(
         // then reads only that folder (hermes_constants.py@v0.23.1).
         ("hermes", Platform::Windows) if env("HERMES_HOME").is_some_and(|v| !v.is_empty()) => {
             OldFile::Unread("HERMES_HOME is set, so Hermes reads only that folder")
+        }
+        // CodeBuddy Code reads only the first existing file in its candidate order
+        // (PathUtils.getMcpCandidatePaths in @tencent-ai/codebuddy-code 2.187.0),
+        // so lower-precedence candidates are ignored once a higher one exists.
+        ("codebuddy-code", _) => {
+            OldFile::Unread("CodeBuddy Code reads only the first existing candidate file")
         }
         // LM Studio's home pointer is written by lmstudio-js (the CLI and SDK);
         // the closed-source app may predate it and read ~/.lmstudio. Reasonix

@@ -93,6 +93,7 @@ const CLIENT_LOGO: Record<string, string> = {
   zcode: "zcode",
   workbuddy: "workbuddy",
   "workbuddy-ai": "workbuddy",
+  "codebuddy-code": "codebuddy-code",
 };
 
 /** Initials for the monogram fallback: two letters for multi-word names, else two chars. */
