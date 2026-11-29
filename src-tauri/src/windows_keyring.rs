@@ -286,10 +286,11 @@ pub fn get_backup_secret_status(
     key: &str,
 ) -> Result<Option<String>, super::BackupSecretError> {
     BACKUP_ERROR.with(|s| s.set(None));
-    get_secret_result(server_id, key).map_err(|_| {
-        BACKUP_ERROR
-            .with(|s| s.get())
-            .unwrap_or(super::BackupSecretError::Corrupt)
+    // A broken manifest, a missing chunk or a failed checksum is damage, so
+    // recovery can heal around it; a store failure with no known cause may
+    // clear by itself and is never reported as damage.
+    read_secret(server_id, key).map_err(|failure| {
+        super::credman::backup_read_state(&failure, BACKUP_ERROR.with(|s| s.get()))
     })
 }
 pub fn delete_backup_secret_status(
@@ -914,6 +915,12 @@ fn sweep_once() {
                 .name("toolport-credential-sweep".into())
                 .spawn(|| {
                     let (min_age, scope, limits) = production_sweep();
+                    let backups = sweep_orphaned_backups(min_age, BACKUP_SWEEP_LOCK_WAIT);
+                    if backups > 0 {
+                        eprintln!(
+                            "toolport: removed {backups} orphaned client backup credential(s)"
+                        );
+                    }
                     let removed = sweep_orphaned_chunks(min_age, scope, limits);
                     if removed > 0 {
                         eprintln!(
@@ -945,8 +952,112 @@ pub fn production_sweep_is_whole_vault_with_production_limits() -> bool {
         && SWEEP_LIMITS.batch < std::time::Duration::from_millis(LOCK_TIMEOUT_MS as u64)
 }
 
+fn write_failure(error: keyring::Error) -> String {
+    let code = match &error {
+        keyring::Error::PlatformFailure(e) | keyring::Error::NoStorageAccess(e) => {
+            e.downcast_ref::<keyring::windows::Error>().map(|e| e.0)
+        }
+        _ => None,
+    };
+    super::credman::write_message(code, || error.to_string())
+}
+
+/// How long a sweep waits for the client config lock. The thread that hit a
+/// full store may hold that lock itself; the sweep then skips backups.
+const BACKUP_SWEEP_LOCK_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// The most orphaned backup entries one sweep removes; the rest wait for the
+/// next process, like chunks past [`SWEEP_LIMITS`].
+const BACKUP_SWEEP_MAX: usize = 1_000;
+
+/// This install's `client-backup-<install>` entries that no backup file names
+/// and that are older than `min_age`, removed with their chunks. Bounded by
+/// [`SWEEP_LIMITS`]`.total` and [`BACKUP_SWEEP_MAX`], so a full store's save
+/// never waits on a huge sweep. Removal never decodes a value, so an entry
+/// whose payload is damaged is reclaimed too.
+fn sweep_orphaned_backups(min_age: std::time::Duration, lock_wait: std::time::Duration) -> usize {
+    let deadline = std::time::Instant::now() + SWEEP_LIMITS.total;
+    crate::clients::backup_storage::sweep_orphaned_keychain_backups(lock_wait, |account, live| {
+        let Some(entries) = base_snapshot(min_age, &format!("{account}::")) else {
+            return 0;
+        };
+        let orphaned =
+            crate::clients::backup_storage::orphaned_backup_names(account, live, &entries);
+        let mut removed = 0;
+        for name in orphaned.into_iter().take(BACKUP_SWEEP_MAX) {
+            if std::time::Instant::now() >= deadline {
+                break;
+            }
+            match delete_backup_secret_status(account, &name) {
+                Ok(()) => removed += 1,
+                Err(state) => {
+                    eprintln!("toolport: orphaned backup credential not removed: {state:?}")
+                }
+            }
+        }
+        removed
+    })
+}
+
+/// Every generic Toolport base entry under `scope` (chunks excluded), with
+/// whether it was last written at least `min_age` ago. `None` on failure.
+fn base_snapshot(min_age: std::time::Duration, scope: &str) -> Option<Vec<(String, bool)>> {
+    use windows_sys::Win32::Foundation::{GetLastError, ERROR_NOT_FOUND};
+    use windows_sys::Win32::Security::Credentials::{
+        CredEnumerateW, CredFree, CREDENTIALW, CRED_TYPE_GENERIC,
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|since| since.as_nanos() as u64 / 100 + 116_444_736_000_000_000)
+        .ok()?;
+    let min_ticks = min_age.as_nanos() as u64 / 100;
+    let filter: Vec<u16> = format!("{scope}*").encode_utf16().chain([0]).collect();
+    let mut count = 0;
+    let mut entries: *mut *mut CREDENTIALW = std::ptr::null_mut();
+    if unsafe { CredEnumerateW(filter.as_ptr(), 0, &mut count, &mut entries) } == 0 {
+        return (unsafe { GetLastError() } == ERROR_NOT_FOUND).then(Vec::new);
+    }
+    let mut found = Vec::new();
+    for entry in unsafe { std::slice::from_raw_parts(entries, count as usize) } {
+        let entry = unsafe { &**entry };
+        if entry.Type != CRED_TYPE_GENERIC {
+            continue;
+        }
+        let (Some(target), Some(user)) = (unsafe { wide_string(entry.TargetName) }, unsafe {
+            wide_string(entry.UserName)
+        }) else {
+            continue;
+        };
+        if target != format!("{user}.{SERVICE}") || parse_chunk_account(&user).is_some() {
+            continue;
+        }
+        let written = (u64::from(entry.LastWritten.dwHighDateTime) << 32)
+            | u64::from(entry.LastWritten.dwLowDateTime);
+        found.push((user, now.saturating_sub(written) >= min_ticks));
+    }
+    unsafe { CredFree(entries.cast()) };
+    Some(found)
+}
+
+/// A full store: free what is provably orphaned (old chunks, old backup
+/// entries of this install), within the usual bounds, before one retry.
+fn reclaim_space() -> usize {
+    sweep_orphaned_backups(ORPHAN_MIN_AGE, BACKUP_SWEEP_LOCK_WAIT)
+        + sweep_orphaned_chunks(ORPHAN_MIN_AGE, None, SWEEP_LIMITS)
+}
+
 pub fn set_secret(server_id: &str, key: &str, value: &str) -> Result<(), String> {
     sweep_once();
+    super::credman::retry_when_full(
+        || set_secret_once(server_id, key, value),
+        || {
+            let freed = reclaim_space();
+            eprintln!("toolport: Credential Manager was full; freed {freed} orphaned entries");
+        },
+    )
+}
+
+fn set_secret_once(server_id: &str, key: &str, value: &str) -> Result<(), String> {
     let _lock = credential_lock();
     let base = account(server_id, key);
     let previous_manifest =
@@ -965,9 +1076,7 @@ pub fn set_secret(server_id: &str, key: &str, value: &str) -> Result<(), String>
 
     let direct = direct_value(value);
     if direct.encode_utf16().count() <= CHUNK_UTF16_UNITS {
-        entry(&base)?
-            .set_password(&direct)
-            .map_err(|error| error.to_string())?;
+        entry(&base)?.set_password(&direct).map_err(write_failure)?;
         if let Some(previous) = previous_manifest {
             cleanup_chunks(&base, &previous);
         }
@@ -984,7 +1093,7 @@ pub fn set_secret(server_id: &str, key: &str, value: &str) -> Result<(), String>
     for (index, chunk) in chunks.iter().enumerate() {
         let result = entry(&chunk_account(&base, &manifest.generation, index))?
             .set_password(chunk)
-            .map_err(|error| error.to_string());
+            .map_err(write_failure);
         if let Err(error) = result {
             for cleanup_index in 0..written {
                 if let Err(cleanup_error) =
@@ -1002,7 +1111,7 @@ pub fn set_secret(server_id: &str, key: &str, value: &str) -> Result<(), String>
 
     if let Err(error) = entry(&base)?
         .set_password(&manifest_value(&manifest))
-        .map_err(|error| error.to_string())
+        .map_err(write_failure)
     {
         cleanup_chunks(&base, &manifest);
         return Err(error);
@@ -1148,6 +1257,62 @@ pub fn raw_entry_exists_for_test(account: &str) -> Result<bool, String> {
 #[cfg(test)]
 mod backup_cleanup_tests {
     use super::*;
+    /// #1450: a chunked backup missing a chunk is damage (recovery heals
+    /// around it), never "unavailable", which would block Connect for good.
+    #[test]
+    fn windows_backup_with_a_missing_chunk_reads_as_corrupt() {
+        let _data = crate::registry::DataDirTestEnv::new("windows-missing-chunk-backup");
+        let id = format!(
+            "client-backup-chunk-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        struct Cleanup(Vec<String>);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                for account in &self.0 {
+                    let _ = delete_entry(account);
+                }
+            }
+        }
+        // Before the first write, so a failure anywhere leaves nothing behind.
+        let mut cleanup = Cleanup(vec![account(&id, "payload")]);
+        let value = "x".repeat(CHUNK_UTF16_UNITS * 3);
+        let written = set_secret(&id, "payload", &value);
+        if let Ok(Some(raw)) = read_entry(&account(&id, "payload")) {
+            if let Ok(Some(manifest)) = parse_manifest(&raw) {
+                cleanup.0.extend((0..manifest.count).map(|index| {
+                    chunk_account(&account(&id, "payload"), &manifest.generation, index)
+                }));
+            }
+        }
+        written.unwrap();
+        let accounts = raw_entries_for_test(&id, "payload").unwrap();
+        assert!(accounts.len() > 2, "{accounts:?}");
+        delete_raw_account_for_test(&accounts[2]).unwrap();
+        assert_eq!(
+            get_backup_secret_status(&id, "payload"),
+            Err(super::super::BackupSecretError::Corrupt)
+        );
+    }
+
+    /// A store failure no Credential Manager call recorded a cause for (here
+    /// keyring refuses the over-long account before any call) is Unavailable:
+    /// it may clear by itself, so it is never reported as damage.
+    #[test]
+    fn windows_backup_read_failure_without_a_recorded_cause_is_unavailable() {
+        let _data = crate::registry::DataDirTestEnv::new("windows-unrecorded-backup-failure");
+        let key = "k".repeat(600);
+        assert!(entry(&account("client-backup-unrecorded-test", &key)).is_err());
+        assert_eq!(
+            get_backup_secret_status("client-backup-unrecorded-test", &key),
+            Err(super::super::BackupSecretError::Unavailable)
+        );
+    }
+
     #[test]
     fn windows_backup_discard_deletes_a_corrupt_blob_and_all_owned_chunks() {
         let _data = crate::registry::DataDirTestEnv::new("windows-corrupt-backup-discard");

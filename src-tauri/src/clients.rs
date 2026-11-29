@@ -15,6 +15,7 @@ use serde::Serialize;
 
 use crate::registry::{ManagedEntry, ServerEntry};
 
+pub(crate) mod backup_local;
 #[cfg(windows)]
 pub(crate) mod backup_permissions;
 pub(crate) mod backup_storage;
@@ -6383,15 +6384,19 @@ fn backup_file_named(
         }
         stamp += 1;
     };
-    crate::registry::atomic_write(
+    let encoded = backup_storage::encode_backup(
         &dest,
-        &backup_storage::encode_backup(
-            &dest,
-            &read_config_file(path)?,
-            mutation::is_disconnecting(),
-            path,
-        )?,
+        &read_config_file(path)?,
+        mutation::is_disconnecting(),
+        path,
     )?;
+    if let Err(error) = crate::registry::atomic_write(&dest, &encoded) {
+        // The vault entries it sealed belong to no file: release them.
+        if let Err(release) = backup_storage::release_encoded(&dest, &encoded) {
+            eprintln!("toolport: unwritten client backup entries left for cleanup: {release}");
+        }
+        return Err(error);
+    }
     if !attempt::created(&dest, &dir, backup_name) {
         prune_backups(&dir, backup_name);
     }
@@ -6464,6 +6469,17 @@ pub(crate) mod attempt {
             let data = crate::registry::conduit_dir().ok_or("Could not resolve data dir")?;
             let _lock = crate::registry::lock_at(&data.join("client-config-mutation"))?;
             for path in self.created {
+                // The file goes first, then the vault entries its text named:
+                // a file that cannot be removed keeps everything it refers to.
+                // One that cannot be read stays too, so a later cleanup can
+                // still release what it names.
+                let text = match std::fs::read_to_string(&path) {
+                    Ok(text) => Some(text),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                    Err(error) => {
+                        return Err(format!("Could not read {}: {error}", path.display()))
+                    }
+                };
                 match std::fs::remove_file(&path) {
                     Ok(()) => {}
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -6471,8 +6487,54 @@ pub(crate) mod attempt {
                         return Err(format!("Could not remove {}: {error}", path.display()))
                     }
                 }
+                if let Some(text) = text {
+                    if let Err(error) = super::backup_storage::release_encoded(&path, &text) {
+                        eprintln!(
+                            "toolport: entries of undone backup {} left for cleanup: {error}",
+                            path.display()
+                        );
+                    }
+                }
             }
             Ok(())
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// A backup that cannot be read is kept, with its vault entries, and
+        /// the error is reported; one already gone is fine.
+        #[test]
+        fn undo_keeps_a_backup_it_cannot_read() {
+            let _data = crate::registry::DataDirTestEnv::new("attempt-undo-unreadable");
+            let dir = crate::registry::conduit_dir()
+                .unwrap()
+                .join("backups/cursor");
+            // Unreadable as text for any user, root included: a folder.
+            let path = dir.join("1-mcp.json");
+            std::fs::create_dir_all(&path).unwrap();
+            let attempt = Attempt {
+                created: vec![path.clone(), dir.join("2-gone.json")],
+                prunes: Vec::new(),
+            };
+            let refused = attempt.undo();
+            assert!(
+                refused
+                    .as_ref()
+                    .is_err_and(|e| e.contains("Could not read")),
+                "{refused:?}"
+            );
+            assert!(path.exists(), "an unreadable backup is kept");
+            std::fs::remove_dir(&path).unwrap();
+            std::fs::write(&path, "{}").unwrap();
+            let attempt = Attempt {
+                created: vec![dir.join("2-gone.json"), path.clone()],
+                prunes: Vec::new(),
+            };
+            attempt.undo().unwrap();
+            assert!(!path.exists());
         }
     }
 }
@@ -13202,6 +13264,43 @@ mod tests {
             });
             attempt.keep();
             assert_eq!(files().len(), CONFIG_BACKUP_GENERATIONS);
+        });
+    }
+
+    /// H2: undoing a refused try releases the vault entries of the backups it
+    /// wrote, so nothing is left that no file names.
+    #[test]
+    fn an_undone_try_releases_the_vault_entries_of_its_backups() {
+        crate::secrets::tests::with_isolated_vault(|| {
+            let keychain = std::rc::Rc::new(backup_local::testing::FakeKeychain::default());
+            backup_local::testing::with_provider(keychain, || {
+                let dir = backup_dir("cursor").unwrap();
+                std::fs::create_dir_all(&dir).unwrap();
+                let config = crate::registry::conduit_dir().unwrap().join("mcp.json");
+                let secret = "sk-undone-try-fixture-secret";
+                std::fs::write(
+                    &config,
+                    format!(r#"{{"mcpServers":{{"a":{{"env":{{"API_KEY":"{secret}"}}}}}}}}"#),
+                )
+                .unwrap();
+                backup_storage::register("a", "API_KEY", secret);
+                let vault = crate::registry::conduit_dir()
+                    .unwrap()
+                    .join(backup_local::DIR_NAME);
+                let records = || {
+                    std::fs::read_dir(&vault)
+                        .map(|entries| entries.flatten().count())
+                        .unwrap_or(0)
+                };
+                let ((), attempt) = attempt::recorded(|| {
+                    backup_file("cursor", &config).unwrap();
+                });
+                backup_storage::clear();
+                assert_eq!(records(), 2, "payload and credential copy");
+                attempt.undo().unwrap();
+                assert_eq!(records(), 0);
+                assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+            });
         });
     }
 

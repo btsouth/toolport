@@ -52,13 +52,82 @@ struct Envelope {
     published_hash: Option<String>,
     #[serde(default)]
     exact_eligible: Option<bool>,
+    /// Version 2: the local vault key its records and HMACs use.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    key_id: Option<String>,
+    /// Version 2: earlier generations a version 1 envelope at this path left
+    /// in the OS keychain, released from there.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    legacy_generations: Vec<(String, usize)>,
+    /// Version 1: earlier version 2 generations at this path (a key that was
+    /// lost made this one fall back), released from the local vault.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    local_generations: Vec<(String, usize)>,
 }
+/// Version 1 keeps its payload in the OS keychain (or `secrets.enc`); version
+/// 2 in the local backup vault. Toolport 2.4.3 and older read only version 1
+/// and skip a version 2 file as a damaged wrapper, so a downgrade never asks
+/// to unlock a vault it cannot read.
 fn envelope(text: &str) -> Option<Envelope> {
     let value: serde_json::Value = serde_json::from_str(text).ok()?;
-    if value.get("toolportBackupVersion")?.as_u64()? != 1 {
+    let saved: Envelope = match value.get("toolportBackupVersion")?.as_u64()? {
+        1 | 2 => serde_json::from_value(value).ok()?,
+        _ => return None,
+    };
+    if saved.local() && saved.key_id.is_none() {
         return None;
     }
-    serde_json::from_value(value).ok()
+    Some(saved)
+}
+/// `(key, credential copy count)` per generation.
+type Generations = Vec<(String, usize)>;
+impl Envelope {
+    fn local(&self) -> bool {
+        self.toolport_backup_version == 2
+    }
+    /// One of this envelope's records, from the store it was written to.
+    fn status(&self, key: &str) -> Result<Option<String>, crate::secrets::BackupSecretError> {
+        if self.local() {
+            backup_vault::status_local(&self.account, key)
+        } else {
+            backup_vault::status(&self.account, key)
+        }
+    }
+    fn read(&self, key: &str) -> Result<Option<String>, String> {
+        if self.local() {
+            backup_vault::status_local(&self.account, key).map_err(|e| e.to_string())
+        } else {
+            backup_vault::read(&self.account, key)
+        }
+    }
+    /// SHA-256 (version 1) or keyed HMAC (version 2). `None`: the key is not here.
+    fn digest(&self, text: &str) -> Option<String> {
+        if self.local() {
+            backup_local::mac(self.key_id.as_deref()?, text)
+                .ok()
+                .flatten()
+        } else {
+            Some(crate::registry::sha256_hex(text))
+        }
+    }
+    fn authenticates(&self, text: &str, expected: &str) -> bool {
+        self.digest(text).as_deref() == Some(expected)
+    }
+    fn payload_ok(&self, payload: &str) -> bool {
+        self.authenticates(payload, &self.hash)
+    }
+    /// Every generation this envelope owns, current one included, as (in the
+    /// local vault, in the keychain).
+    fn stored_generations(&self) -> (Generations, Generations) {
+        let mut own = self.generations.clone();
+        own.push((self.key.clone(), self.references.len()));
+        let own: Vec<_> = merged_generations(own).into_iter().collect();
+        if self.local() {
+            (own, self.legacy_generations.clone())
+        } else {
+            (self.local_generations.clone(), own)
+        }
+    }
 }
 
 /// A timestamped backup with nothing to vault. Its text is the exact config
@@ -323,11 +392,27 @@ fn encode_internal(
     disconnecting: bool,
     source: Option<&Path>,
 ) -> Result<String, String> {
+    let vaulted = if !missing() || !disconnecting {
+        vaulted_credentials(text)?
+    } else {
+        Vec::new()
+    };
+    encode_with(path, text, source, vaulted, false)
+}
+/// `strict`: `text` is the full payload of the envelope already at `path`
+/// (a re-encode), so a saved credential copy that cannot be read stops it.
+fn encode_with(
+    path: &Path,
+    text: &str,
+    source: Option<&Path>,
+    vaulted: Vec<(Reference, String)>,
+    strict: bool,
+) -> Result<String, String> {
     let mut values = IMPORTS.with(|v| v.borrow().clone());
-    if !missing() || !disconnecting {
-        values.extend(vaulted_credentials(text)?);
-    }
-    let mut generations = Vec::new();
+    values.extend(vaulted);
+    // Earlier generations at this path, by the store they live in.
+    // (in the local vault, in the keychain)
+    let mut prior_stored = (Vec::new(), Vec::new());
     // Rewrites of an existing snapshot must retain its protection even outside
     // the original import transaction.
     if let Ok(previous) = std::fs::read_to_string(path) {
@@ -337,19 +422,49 @@ fn encode_internal(
                 .and_then(|record| record["vaultRecovery"].as_str().and_then(envelope))
         });
         if let Some(previous) = prior {
-            generations = previous.generations;
-            if !generations.iter().any(|(key, _)| key == &previous.key) {
-                generations.push((previous.key.clone(), previous.references.len()));
-            }
-            for (index, reference) in previous.references.into_iter().enumerate() {
-                if let Some(value) = backup_vault::read(
-                    &previous.account,
-                    &format!("{}-credential-{index}", previous.key),
-                )
-                .ok()
-                .flatten()
+            prior_stored = previous.stored_generations();
+            for (index, reference) in previous.references.iter().enumerate() {
+                let copy = format!("{}-credential-{index}", previous.key);
+                // Only a copy its recorded hash authenticates; another value
+                // under that name counts as unreadable.
+                let read = match previous.read(&copy) {
+                    Ok(Some(value))
+                        if !previous
+                            .value_hashes
+                            .get(index)
+                            .is_none_or(|hash| previous.authenticates(&value, hash)) =>
+                    {
+                        Err("the saved copy failed its integrity check".to_string())
+                    }
+                    other => other,
+                };
+                if let Ok(Some(value)) = &read {
+                    values.push((reference.clone(), value.clone()));
+                    continue;
+                }
+                // Where `text` still spells the value out at the earlier
+                // marker, it is known exactly and redacted again.
+                if let Some(value) =
+                    infer_value(&previous.fallback, text, &marker(&previous, index))
                 {
-                    values.push((reference, value));
+                    values.push((reference.clone(), value));
+                    continue;
+                }
+                // Without the value an earlier generation redacted, it could
+                // reach the fallback in plain text: stop and leave the file as
+                // it is. A copy that is gone counts the same as one that cannot
+                // be read. A full payload re-encode always stops; other
+                // rewrites stop unless `text` still carries the marker in its
+                // place.
+                let error = match read {
+                    Err(error) => error,
+                    _ => "the saved copy is missing".to_string(),
+                };
+                let marked = recovery_values::contains_marker(text, &marker(&previous, index));
+                if strict || !marked {
+                    return Err(format!(
+                        "Could not read a saved credential copy ({error}). Client config unchanged."
+                    ));
                 }
             }
         }
@@ -386,10 +501,7 @@ fn encode_internal(
         let marker = format!("TOOLPORT_MISSING_CREDENTIAL_{marker_index}");
         let before = fallback.clone();
         fallback = redact(&fallback, &value, &marker, 0);
-        if value.len() >= 8
-            && value.bytes().any(|byte| byte.is_ascii_alphabetic())
-            && fallback.contains(&value)
-        {
+        if checked_value(&value) && fallback.contains(&value) {
             return Err("Could not protect every credential occurrence in client recovery. Client config unchanged.".into());
         }
         if before != fallback {
@@ -404,31 +516,109 @@ fn encode_internal(
             None => Ok(text.into()),
         };
     }
-    let hash = crate::registry::sha256_hex(text);
     let account = install_account(
         path.parent()
             .and_then(Path::parent)
             .and_then(Path::parent)
             .ok_or("Invalid backup path")?,
     );
-    let key = format!(
+    // The local vault, unless the headless file vault holds backups or no key
+    // can be made without risking older records (then the keychain, as before).
+    let local_key = if backup_local::active() {
+        backup_local::writing_key()?
+    } else {
+        None
+    };
+    // Each earlier generation stays listed under the store it lives in, so a
+    // release always finds it, whichever version this envelope is.
+    let (prior_local, prior_keychain) = prior_stored;
+    let (generations, legacy_generations, local_generations) = match &local_key {
+        Some(_) => (prior_local, prior_keychain, Vec::new()),
+        None => (prior_keychain, Vec::new(), prior_local),
+    };
+    let digest = |value: &str| -> Result<String, String> {
+        match &local_key {
+            Some(id) => backup_local::mac(id, value)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| {
+                    "The backup vault key is unavailable. Client config unchanged.".into()
+                }),
+            None => Ok(crate::registry::sha256_hex(value)),
+        }
+    };
+    let hash = digest(text)?;
+    let value_hashes = retained_values
+        .iter()
+        .map(|value| digest(value))
+        .collect::<Result<Vec<_>, _>>()?;
+    // Names an earlier generation already owns are never written over or
+    // rolled back.
+    let owned_before: std::collections::HashSet<String> = generations
+        .iter()
+        .chain(&legacy_generations)
+        .chain(&local_generations)
+        .flat_map(|(name, count)| {
+            std::iter::once(name.clone())
+                .chain((0..*count).map(move |index| format!("{name}-credential-{index}")))
+        })
+        .collect();
+    // The same payload as an earlier generation (a later import adding a
+    // credential to it) gets names of its own: the published envelope keeps
+    // reading its own copies until this one replaces it, and a failed write
+    // rolls back only what it staged.
+    let base = format!(
         "{}-{}{hash}",
         crate::registry::sha256_hex(&path_identity(path)),
         source
             .map(|p| format!("{}-", crate::registry::sha256_hex(&p.to_string_lossy())))
             .unwrap_or_default()
     );
+    let key = (0..)
+        .map(|n| match n {
+            0 => base.clone(),
+            n => format!("{base}-r{n}"),
+        })
+        .find(|key| !owned_before.contains(key))
+        .expect("an unused generation name");
+    let write = |name: &str, value: &str| match &local_key {
+        Some(id) => backup_vault::write_local(id, &account, name, value),
+        None => backup_vault::write(&account, name, value),
+    };
     // The complete byte spelling lives only in the vault. Publish the fallback
     // only after a verified vault write, before modifying the client's file.
-    for (index, value) in retained_values.iter().enumerate() {
-        backup_vault::write(&account, &format!("{key}-credential-{index}"), value)?;
-    }
-    backup_vault::write(&account, &key, text)?;
-    if backup_vault::read(&account, &key)?.as_deref() != Some(text) {
-        return Err("Could not verify vaulted client backup. Client config unchanged.".into());
+    let mut written = Vec::new();
+    let stored = (|| -> Result<(), String> {
+        for (index, value) in retained_values.iter().enumerate() {
+            let name = format!("{key}-credential-{index}");
+            written.push(name.clone());
+            write(&name, value)?;
+        }
+        written.push(key.clone());
+        write(&key, text)?;
+        let back = match &local_key {
+            Some(_) => backup_vault::status_local(&account, &key).map_err(|e| e.to_string())?,
+            None => backup_vault::read(&account, &key)?,
+        };
+        if back.as_deref() != Some(text) {
+            return Err("Could not verify vaulted client backup. Client config unchanged.".into());
+        }
+        Ok(())
+    })();
+    if let Err(error) = stored {
+        // A partial write leaves nothing behind that no backup file names.
+        for name in written.iter().filter(|name| !owned_before.contains(*name)) {
+            let removed = match &local_key {
+                Some(_) => backup_vault::delete_local(&account, name),
+                None => backup_vault::delete(&account, name, false),
+            };
+            if removed.is_err() {
+                eprintln!("toolport: a partly written client backup entry was left for cleanup");
+            }
+        }
+        return Err(error);
     }
     serde_json::to_string(&Envelope {
-        toolport_backup_version: 1,
+        toolport_backup_version: if local_key.is_some() { 2 } else { 1 },
         account,
         hash,
         key,
@@ -437,13 +627,13 @@ fn encode_internal(
         references,
         reference_markers,
         source_config_path: source.map(|p| p.to_string_lossy().into_owned()),
-        value_hashes: retained_values
-            .iter()
-            .map(|value| crate::registry::sha256_hex(value))
-            .collect(),
+        value_hashes,
         recovery_dismissed: None,
         published_hash: None,
         exact_eligible: None,
+        key_id: local_key,
+        legacy_generations,
+        local_generations,
     })
     .map_err(|e| e.to_string())
 }
@@ -647,15 +837,24 @@ pub(super) fn decode(text: &str) -> Result<String, String> {
         }
         return Ok(text.into());
     };
-    match backup_vault::read(&saved.account, &saved.key) {
-        Ok(Some(payload)) if crate::registry::sha256_hex(&payload) == saved.hash => {
-            merge_recovery_metadata(
-                payload,
-                saved.recovery_dismissed,
-                saved.published_hash.as_deref(),
-                saved.exact_eligible,
-            )
+    // Version 2 keeps the typed state, so a record that fails its AEAD check
+    // (Corrupt) is rebuilt from its copies like a missing one; a locked or
+    // unavailable store is not.
+    let result = if saved.local() {
+        match saved.status(&saved.key) {
+            Err(crate::secrets::BackupSecretError::Corrupt) => Ok(None),
+            other => other.map_err(|e| e.to_string()),
         }
+    } else {
+        saved.read(&saved.key)
+    };
+    match result {
+        Ok(Some(payload)) if saved.payload_ok(&payload) => merge_recovery_metadata(
+            payload,
+            saved.recovery_dismissed,
+            saved.published_hash.as_deref(),
+            saved.exact_eligible,
+        ),
         result => {
             // A missing/damaged full payload can still be reconstructed exactly
             // from its independent copies. The full hash authenticates legacy
@@ -714,31 +913,36 @@ pub(super) fn decode(text: &str) -> Result<String, String> {
 fn verified_copy_payload(saved: &Envelope) -> Option<String> {
     let mut payload = saved.fallback.clone();
     for (index, reference) in saved.references.iter().enumerate() {
-        let copy =
-            backup_vault::status(&saved.account, &format!("{}-credential-{index}", saved.key))
-                .ok()
-                .flatten();
+        let copy = saved
+            .status(&format!("{}-credential-{index}", saved.key))
+            .ok()
+            .flatten();
+        // A value without its own hash (an older envelope, or one added
+        // while the key was away) is taken only because the whole rebuilt
+        // payload must still match the envelope's hash below.
+        let unhashed = saved.value_hashes.get(index).is_none_or(String::is_empty);
         let value = copy
             .filter(|value| {
                 saved
                     .value_hashes
                     .get(index)
-                    .is_none_or(|hash| crate::registry::sha256_hex(value) == *hash)
+                    .is_none_or(|hash| hash.is_empty() || saved.authenticates(value, hash))
             })
             .or_else(|| {
                 backup_vault::status(&reference.server, &reference.key)
                     .ok()
                     .flatten()
                     .filter(|v| {
-                        saved
-                            .value_hashes
-                            .get(index)
-                            .is_some_and(|h| crate::registry::sha256_hex(v) == *h)
+                        unhashed
+                            || saved
+                                .value_hashes
+                                .get(index)
+                                .is_some_and(|h| saved.authenticates(v, h))
                     })
             })?;
         payload = redact(&payload, &marker(saved, index), &value, 0);
     }
-    (crate::registry::sha256_hex(&payload) == saved.hash).then_some(payload)
+    saved.payload_ok(&payload).then_some(payload)
 }
 
 pub(super) fn read(path: &Path) -> Result<String, std::io::Error> {
@@ -775,9 +979,9 @@ pub(super) fn read_exact(path: &Path, source: &Path) -> Result<String, String> {
     };
     crate::secrets::with_backup_batch(|| {
         use crate::secrets::BackupSecretError;
-        let result = backup_vault::status(&saved.account, &saved.key);
+        let result = saved.status(&saved.key);
         if let Ok(Some(payload)) = &result {
-            if crate::registry::sha256_hex(payload) == saved.hash {
+            if saved.payload_ok(payload) {
                 return Ok(payload.clone());
             }
         }
@@ -833,58 +1037,73 @@ fn release_owned(path: &Path, discard_all: bool) -> Result<(), String> {
         Err(e) if e.kind() == std::io::ErrorKind::InvalidData => return Ok(()),
         Err(_) => return Err("Could not read the recovery file; saved copies retained".into()),
     };
-    fn release_text(
-        path: &Path,
-        text: &str,
-        depth: usize,
-        discard_all: bool,
-    ) -> Result<(), String> {
-        if depth > 8 {
-            return Err("Client recovery metadata is nested too deeply".into());
+    release_text(path, &text, 0, discard_all)
+}
+/// Release the entries `encoded` (just made by `encode_backup` for `path`)
+/// wrote, when it never reached the disk.
+pub(super) fn release_encoded(path: &Path, encoded: &str) -> Result<(), String> {
+    release_text(path, encoded, 0, false)
+}
+fn merged_generations(
+    generations: impl IntoIterator<Item = (String, usize)>,
+) -> std::collections::BTreeMap<String, usize> {
+    let mut merged = std::collections::BTreeMap::<String, usize>::new();
+    for (key, count) in generations {
+        merged
+            .entry(key)
+            .and_modify(|old| *old = (*old).max(count))
+            .or_insert(count);
+    }
+    merged
+}
+fn release_text(path: &Path, text: &str, depth: usize, discard_all: bool) -> Result<(), String> {
+    if depth > 8 {
+        return Err("Client recovery metadata is nested too deeply".into());
+    }
+    if let Some(saved) = envelope(text) {
+        let fallback = saved.fallback.clone();
+        let Some(dir) = path.parent().and_then(Path::parent).and_then(Path::parent) else {
+            return Ok(());
+        };
+        let prefix = format!("{}-", crate::registry::sha256_hex(&path_identity(path)));
+        // A copied backup can refer to another install or config's vault.
+        // Restoring a copy never grants permission to delete its source.
+        if saved.account != install_account(dir) || !saved.key.starts_with(&prefix) {
+            return Ok(());
         }
-        if let Some(mut saved) = envelope(text) {
-            let fallback = saved.fallback.clone();
-            let Some(dir) = path.parent().and_then(Path::parent).and_then(Path::parent) else {
-                return Ok(());
+        // Each generation is released from the store it lives in.
+        let (in_vault, in_keychain) = saved.stored_generations();
+        let stores = [
+            (true, merged_generations(in_vault)),
+            (false, merged_generations(in_keychain)),
+        ];
+        for (local, generations) in stores {
+            let delete = |name: &str| {
+                if local {
+                    // A plain file: no key and no keyring needed.
+                    backup_vault::delete_local(&saved.account, name)
+                } else {
+                    backup_vault::delete(&saved.account, name, discard_all)
+                }
+                .map_err(|e| recovery::next_step(e, discard_all))
             };
-            let prefix = format!("{}-", crate::registry::sha256_hex(&path_identity(path)));
-            // A copied backup can refer to another install or config's vault.
-            // Restoring a copy never grants permission to delete its source.
-            if saved.account != install_account(dir) || !saved.key.starts_with(&prefix) {
-                return Ok(());
-            }
-            saved.generations.push((saved.key, saved.references.len()));
-            let mut generations = std::collections::BTreeMap::<String, usize>::new();
-            for (key, count) in saved.generations {
-                generations
-                    .entry(key)
-                    .and_modify(|old| *old = (*old).max(count))
-                    .or_insert(count);
-            }
             for (key, count) in generations {
                 if !key.starts_with(&prefix) {
                     continue;
                 }
-                backup_vault::delete(&saved.account, &key, discard_all)
-                    .map_err(|e| recovery::next_step(e, discard_all))?;
+                delete(&key)?;
                 for index in 0..count {
-                    backup_vault::delete(
-                        &saved.account,
-                        &format!("{key}-credential-{index}"),
-                        discard_all,
-                    )
-                    .map_err(|e| recovery::next_step(e, discard_all))?;
+                    delete(&format!("{key}-credential-{index}"))?;
                 }
             }
-            release_text(path, &fallback, depth + 1, discard_all)?;
-        } else if let Ok(value) = serde_json::from_str::<serde_json::Value>(text) {
-            if let Some(inner) = value["vaultRecovery"].as_str() {
-                release_text(path, inner, depth + 1, discard_all)?;
-            }
         }
-        Ok(())
+        release_text(path, &fallback, depth + 1, discard_all)?;
+    } else if let Ok(value) = serde_json::from_str::<serde_json::Value>(text) {
+        if let Some(inner) = value["vaultRecovery"].as_str() {
+            release_text(path, inner, depth + 1, discard_all)?;
+        }
     }
-    release_text(path, &text, 0, discard_all)
+    Ok(())
 }
 
 fn owned_backup_paths() -> Result<Vec<PathBuf>, String> {
@@ -1057,41 +1276,67 @@ fn legacy_credentials(text: &str, client: &str) -> Vec<(Reference, String)> {
 // Import transactions register new values before the registry is saved. Later
 // connects must also protect credentials already moved into this install's vault.
 fn vaulted_credentials(text: &str) -> Result<Vec<(Reference, String)>, String> {
-    let registry = crate::registry::resolved_path()
-        .and_then(|path| std::fs::read(path).ok())
-        .and_then(|raw| serde_json::from_slice::<crate::registry::Registry>(&raw).ok());
-    let mut values = Vec::new();
-    let credentials_visible = !legacy_credentials(text, "client").is_empty();
-    for server in registry.into_iter().flat_map(|registry| registry.servers) {
-        let keys = server
-            .env
-            .iter()
-            .filter(|env| env.secret)
-            .map(|env| &env.key)
-            .chain(
-                server
-                    .launch
-                    .iter()
-                    .flat_map(|launch| &launch.inputs)
-                    .filter(|input| input.secret)
-                    .map(|input| &input.key),
-            );
-        for key in keys {
-            if !text.contains(key) && !credentials_visible {
-                continue;
-            }
-            if let Some(value) = backup_vault::read(&server.id, key)? {
-                values.push((
-                    Reference {
-                        server: server.id.clone(),
-                        key: key.clone(),
-                    },
-                    value,
-                ));
-            }
+    Vaulted::load().for_text(text)
+}
+/// The registry read once, and each server secret read at most once, for a
+/// pass over many backup files.
+struct Vaulted {
+    registry: Option<crate::registry::Registry>,
+    read: std::collections::HashMap<(String, String), Option<String>>,
+}
+impl Vaulted {
+    fn load() -> Self {
+        let registry = crate::registry::resolved_path()
+            .and_then(|path| std::fs::read(path).ok())
+            .and_then(|raw| serde_json::from_slice::<crate::registry::Registry>(&raw).ok());
+        Self {
+            registry,
+            read: Default::default(),
         }
     }
-    Ok(values)
+    fn for_text(&mut self, text: &str) -> Result<Vec<(Reference, String)>, String> {
+        let mut values = Vec::new();
+        let credentials_visible = !legacy_credentials(text, "client").is_empty();
+        for server in self.registry.iter().flat_map(|registry| &registry.servers) {
+            let keys = server
+                .env
+                .iter()
+                .filter(|env| env.secret)
+                .map(|env| &env.key)
+                .chain(
+                    server
+                        .launch
+                        .iter()
+                        .flat_map(|launch| &launch.inputs)
+                        .filter(|input| input.secret)
+                        .map(|input| &input.key),
+                );
+            for key in keys {
+                if !text.contains(key) && !credentials_visible {
+                    continue;
+                }
+                let slot = (server.id.clone(), key.clone());
+                let value = match self.read.get(&slot) {
+                    Some(value) => value.clone(),
+                    None => {
+                        let value = backup_vault::read(&server.id, key)?;
+                        self.read.insert(slot, value.clone());
+                        value
+                    }
+                };
+                if let Some(value) = value {
+                    values.push((
+                        Reference {
+                            server: server.id.clone(),
+                            key: key.clone(),
+                        },
+                        value,
+                    ));
+                }
+            }
+        }
+        Ok(values)
+    }
 }
 
 fn discovered_credentials(text: &str, client: &str) -> Vec<(Reference, String)> {
@@ -1169,6 +1414,12 @@ pub(crate) fn upgrade_legacy() -> Result<usize, String> {
             upgraded += 1;
         }
     }
+    // Still under the client config lock: records a lost key or a crash left
+    // that no backup file names.
+    let swept = sweep_orphaned_local_records(ORPHAN_MIN_AGE);
+    if swept > 0 {
+        eprintln!("toolport: removed {swept} orphaned local backup record(s)");
+    }
     Ok(upgraded)
 }
 
@@ -1195,34 +1446,424 @@ pub(crate) fn upgrade_legacy_once_open(poll: std::time::Duration) -> Result<usiz
     }
 }
 
+const UNLOCK_ORIGINAL: &str =
+    "Unlock the original backup vault before importing more credentials. Client config unchanged.";
+
+/// Values long and distinctive enough that one left in a fallback after
+/// redaction is refused as a plaintext copy.
+fn checked_value(value: &str) -> bool {
+    value.len() >= 8 && value.bytes().any(|byte| byte.is_ascii_alphabetic())
+}
+
+/// Whether backup redaction would change `text` for `value`.
+fn appears(text: &str, value: &str) -> bool {
+    redact(text, value, "TOOLPORT_PROTECT_PROBE", 0) != text
+}
+
 pub(crate) fn protect_existing() -> Result<(), String> {
-    for path in owned_backup_paths()? {
-        let raw = match std::fs::read_to_string(&path) {
-            Ok(raw) => raw,
-            // Not text, so not a config Toolport could seal: left untouched.
-            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => continue,
-            Err(e) => return Err(e.to_string()),
+    // One Secret Service session for the whole pass, not one per file.
+    crate::secrets::with_backup_batch(|| {
+        let mut vaulted = Vaulted::load();
+        let imports = IMPORTS.with(|v| v.borrow().clone());
+        for path in owned_backup_paths()? {
+            let raw = match std::fs::read_to_string(&path) {
+                Ok(raw) => raw,
+                // Not text, so not a config Toolport could seal: left untouched.
+                Err(e) if e.kind() == std::io::ErrorKind::InvalidData => continue,
+                Err(e) => return Err(e.to_string()),
+            };
+            // Refuse a future or malformed wrapper before any rewrite.
+            let plain = plain_backup(&raw)?;
+            let payload = match envelope(&raw) {
+                Some(saved) => {
+                    // Earlier credentials are already redacted in the fallback.
+                    // With no new one in it, the envelope is fully protected:
+                    // no vault read, no rewrite, and no other client's backup
+                    // can block this connect.
+                    let mut fresh = imports.clone();
+                    fresh.extend(vaulted.for_text(&saved.fallback)?);
+                    // A value redaction cannot replace (inside a bare YAML
+                    // scalar) still counts, so the residual check refuses it.
+                    fresh.retain(|(_, value)| {
+                        !value.is_empty()
+                            && (appears(&saved.fallback, value)
+                                || checked_value(value) && saved.fallback.contains(value.as_str()))
+                    });
+                    if fresh.is_empty() {
+                        continue;
+                    }
+                    use crate::secrets::BackupSecretError as State;
+                    match saved.status(&saved.key) {
+                        Ok(Some(payload)) if saved.payload_ok(&payload) => payload,
+                        // Gone or damaged in an open store: never leave the new
+                        // credential in plain text, never brick Connect.
+                        Ok(_) | Err(State::Missing | State::Corrupt) => {
+                            redact_in_place(&path, &raw, &saved, &fresh)?;
+                            continue;
+                        }
+                        // Locked, unavailable or denied: it may open later.
+                        Err(_) => return Err(UNLOCK_ORIGINAL.into()),
+                    }
+                }
+                None if plain.is_some() => decode(&raw)?,
+                // Left as it is: sealing would turn damaged bytes into a valid wrapper.
+                None if damaged_wrapper(&raw) => continue,
+                None => raw.clone(),
+            };
+            // Re-encoding keeps a backup's validated path provenance, never a
+            // binding copied from another path.
+            let source = source_path(&path).ok().flatten();
+            let values = vaulted.for_text(&payload)?;
+            let encoded = encode_with(
+                &path,
+                &payload,
+                source.as_deref().map(Path::new),
+                values,
+                true,
+            )?;
+            if encoded != raw {
+                crate::registry::atomic_write(&path, &encoded)?;
+            }
+        }
+        Ok(())
+    })
+}
+
+/// Redact `fresh` values into an envelope's fallback whose full payload is
+/// gone. The file keeps its envelope, references and status fields; each new
+/// value gets a marker and (when it can be computed) a value hash, so a copy
+/// still in the server's own entry can fill it back in.
+fn redact_in_place(
+    path: &Path,
+    raw: &str,
+    saved: &Envelope,
+    fresh: &[(Reference, String)],
+) -> Result<(), String> {
+    let mut record: serde_json::Value =
+        serde_json::from_str(raw).map_err(|e| diagnostics::json(&e))?;
+    let mut fallback = saved.fallback.clone();
+    let mut references = saved.references.clone();
+    let mut markers = saved.reference_markers.clone();
+    if markers.len() < references.len() {
+        // Older envelopes left markers implicit (by index).
+        markers = (0..references.len())
+            .map(|index| markers.get(index).copied().unwrap_or(index))
+            .collect();
+    }
+    // Envelopes without value hashes authenticate copies only together.
+    let hashed = !saved.value_hashes.is_empty() || saved.references.is_empty();
+    let mut value_hashes = saved.value_hashes.clone();
+    let mut copies: Vec<String> = Vec::new();
+    for (reference, value) in fresh {
+        let mut index = references.len();
+        while fallback.contains(&format!("TOOLPORT_MISSING_CREDENTIAL_{index}"))
+            || markers.contains(&index)
+        {
+            index += 1;
+        }
+        let before = fallback.clone();
+        fallback = redact(
+            &fallback,
+            value,
+            &format!("TOOLPORT_MISSING_CREDENTIAL_{index}"),
+            0,
+        );
+        if checked_value(value) && fallback.contains(value.as_str()) {
+            for copy in &copies {
+                let _ = if saved.local() {
+                    backup_vault::delete_local(&saved.account, copy)
+                } else {
+                    backup_vault::delete(&saved.account, copy, false)
+                };
+            }
+            return Err("Could not protect every credential occurrence in client recovery. Client config unchanged.".into());
+        }
+        if before == fallback {
+            continue;
+        }
+        // A copy beside the others, so the payload can still be rebuilt
+        // exactly from copies (older envelopes authenticate them only all
+        // together). Best effort: the store may refuse it.
+        let copy = format!("{}-credential-{}", saved.key, references.len());
+        let stored = match &saved.key_id {
+            Some(id) if saved.local() => {
+                backup_vault::write_local(id, &saved.account, &copy, value)
+            }
+            Some(_) => Err("no key".into()),
+            None => backup_vault::write(&saved.account, &copy, value),
         };
-        // Refuse a future or malformed wrapper before any rewrite.
-        let plain = plain_backup(&raw)?;
-        let payload = match envelope(&raw) {
-            Some(saved) => backup_vault::read(&saved.account, &saved.key)?
-                .filter(|payload| crate::registry::sha256_hex(payload) == saved.hash)
-                .ok_or("Unlock the original backup vault before importing more credentials. Client config unchanged.")?,
-            None if plain.is_some() => decode(&raw)?,
-            // Left as it is: sealing would turn damaged bytes into a valid wrapper.
-            None if damaged_wrapper(&raw) => continue,
-            None => raw.clone(),
+        if stored.is_ok() {
+            copies.push(copy);
+        }
+        references.push(reference.clone());
+        markers.push(index);
+        if hashed {
+            // Unknown with the key away: an empty hash, which only the whole
+            // rebuilt payload's hash can authenticate.
+            value_hashes.push(saved.digest(value).unwrap_or_default());
+        }
+    }
+    let json =
+        |value: serde_json::Result<serde_json::Value>| value.map_err(|e| diagnostics::json(&e));
+    record["fallback"] = fallback.into();
+    record["references"] = json(serde_json::to_value(&references))?;
+    record["referenceMarkers"] = json(serde_json::to_value(&markers))?;
+    record["valueHashes"] = json(serde_json::to_value(&value_hashes))?;
+    let written = crate::registry::atomic_write(path, &wrapper_json(&record)?);
+    if written.is_err() {
+        for copy in &copies {
+            let _ = if saved.local() {
+                backup_vault::delete_local(&saved.account, copy)
+            } else {
+                backup_vault::delete(&saved.account, copy, false)
+            };
+        }
+    }
+    written
+}
+
+/// What every backup file names, across both stores.
+#[derive(Default)]
+pub(crate) struct LiveNames {
+    /// Keychain entry names (`client-backup-<install>::<name>`'s `<name>`).
+    pub keychain: std::collections::HashSet<String>,
+    /// Local vault record file names.
+    pub records: std::collections::HashSet<String>,
+}
+
+fn collect_live(text: &str, depth: usize, live: &mut LiveNames) -> Result<(), String> {
+    if depth > 8 {
+        return Err("Client recovery metadata is nested too deeply".into());
+    }
+    plain_backup(text)?;
+    if let Some(saved) = envelope(text) {
+        let (in_vault, in_keychain) = saved.stored_generations();
+        let names = |generations: Vec<(String, usize)>| {
+            merged_generations(generations)
+                .into_iter()
+                .flat_map(|(key, count)| {
+                    let copies: Vec<String> = (0..count)
+                        .map(|index| format!("{key}-credential-{index}"))
+                        .collect();
+                    copies.into_iter().chain(std::iter::once(key))
+                })
+                .collect::<Vec<_>>()
         };
-        // Re-encoding keeps a backup's validated path provenance, never a
-        // binding copied from another path.
-        let source = source_path(&path).ok().flatten();
-        let encoded = encode_internal(&path, &payload, false, source.as_deref().map(Path::new))?;
-        if encoded != raw {
-            crate::registry::atomic_write(&path, &encoded)?;
+        live.keychain.extend(names(in_keychain));
+        live.records.extend(
+            names(in_vault)
+                .iter()
+                .map(|name| backup_local::record_file(&saved.account, name)),
+        );
+        return collect_live(&saved.fallback, depth + 1, live);
+    }
+    // A wrapper this build cannot read may name entries it does not see.
+    if damaged_wrapper(text) && !text.trim().is_empty() {
+        return Err("A backup file is damaged or from a newer Toolport".into());
+    }
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(text) {
+        if let Some(inner) = value["vaultRecovery"].as_str() {
+            collect_live(inner, depth + 1, live)?;
         }
     }
     Ok(())
+}
+
+/// Every regular file under `root`, in any folder and with any name
+/// (unknown clients, forgotten `client@location` folders). Any link or
+/// reparse point aborts the walk: live envelopes may sit behind a linked
+/// client backup folder, so a sweep must never run without seeing them.
+fn every_file_under(root: &Path) -> Result<Vec<PathBuf>, String> {
+    fn walk(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) -> Result<(), String> {
+        if depth > 8 {
+            return Err("The backups folder is nested too deeply".into());
+        }
+        for entry in std::fs::read_dir(dir).map_err(|e| e.to_string())? {
+            let path = entry.map_err(|e| e.to_string())?.path();
+            let meta = std::fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
+            if crate::purge::is_link(&meta) {
+                return Err(format!(
+                    "The backups folder contains a link ({})",
+                    path.display()
+                ));
+            }
+            if meta.is_dir() {
+                walk(&path, depth + 1, out)?;
+            } else if meta.is_file() {
+                out.push(path);
+            }
+        }
+        Ok(())
+    }
+    let mut out = Vec::new();
+    walk(root, 0, &mut out)?;
+    Ok(out)
+}
+
+/// Every name any file under `backups/` uses. `Ok(None)`: there is no
+/// backups folder. Foreign binary files (e.g. `.DS_Store`, `Thumbs.db`, user
+/// archives) and `atomic_write` temporaries (`*.conduit-tmp`) are skipped so
+/// they do not disable sweeps; real I/O errors, links, damaged or newer
+/// wrappers, and non-text or oversized files that look like a receipt still
+/// fail closed. Reads are bounded by [`RECEIPT_READ_LIMIT`].
+fn live_names() -> Result<Option<LiveNames>, String> {
+    let root = crate::registry::conduit_dir()
+        .ok_or("no data directory")?
+        .join("backups");
+    match std::fs::symlink_metadata(&root) {
+        Ok(meta) if meta.is_dir() && !crate::purge::is_link(&meta) => {}
+        Ok(_) => return Err("The backups folder is not a folder".into()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.to_string()),
+    }
+    let mut live = LiveNames::default();
+    for path in every_file_under(&root)? {
+        if path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.ends_with(".conduit-tmp"))
+        {
+            continue;
+        }
+        let Some(text) = receipt_text(&path).map_err(|e| format!("{e} ({})", path.display()))?
+        else {
+            continue;
+        };
+        collect_live(&text, 0, &mut live).map_err(|e| format!("{e} ({})", path.display()))?;
+    }
+    Ok(Some(live))
+}
+
+/// The largest file under `backups/` a sweep reads in full (under the client
+/// config lock). Anything larger that could be a receipt stops the sweep.
+const RECEIPT_READ_LIMIT: u64 = 128 * 1024 * 1024;
+/// How much of a file is inspected for signs of a Toolport receipt.
+const RECEIPT_PROBE: usize = 64 * 1024;
+
+/// Whether these leading bytes could start a Toolport receipt: a JSON object,
+/// or any wrapper key.
+fn receipt_like(prefix: &[u8]) -> bool {
+    let body = prefix.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(prefix);
+    let starts_object = body
+        .iter()
+        .find(|byte| !byte.is_ascii_whitespace())
+        .is_some_and(|byte| *byte == b'{');
+    starts_object
+        || [
+            &b"toolportBackupVersion"[..],
+            b"toolportPlainBackupVersion",
+            b"vaultRecovery",
+        ]
+        .iter()
+        .any(|marker| prefix.windows(marker.len()).any(|window| window == *marker))
+}
+
+/// One file's text for a sweep. `Ok(None)`: a file that cannot be a receipt
+/// (a foreign binary such as `.DS_Store` or an image, or a large non-JSON
+/// file). Non-text or oversized bytes that look like a receipt are an error,
+/// so a damaged receipt never reads as naming nothing.
+fn receipt_text(path: &Path) -> Result<Option<String>, String> {
+    receipt_text_within(path, RECEIPT_READ_LIMIT)
+}
+fn receipt_text_within(path: &Path, max: u64) -> Result<Option<String>, String> {
+    use std::io::Read as _;
+    let file = std::fs::File::open(path).map_err(|e| format!("Could not read it: {e}"))?;
+    let size = file
+        .metadata()
+        .map_err(|e| format!("Could not read it: {e}"))?
+        .len();
+    let limit = if size > max {
+        RECEIPT_PROBE as u64
+    } else {
+        max + 1
+    };
+    let mut bytes = Vec::new();
+    file.take(limit)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("Could not read it: {e}"))?;
+    let probe = bytes.len().min(RECEIPT_PROBE);
+    if size > max || bytes.len() as u64 > max {
+        return if receipt_like(&bytes[..probe]) {
+            Err("A backup file is too large to check".into())
+        } else {
+            Ok(None)
+        };
+    }
+    match String::from_utf8(bytes) {
+        Ok(text) => Ok(Some(text)),
+        Err(error) if receipt_like(&error.as_bytes()[..probe]) => {
+            Err("A backup file is damaged (not text)".into())
+        }
+        Err(_) => Ok(None),
+    }
+}
+
+/// The local vault records a backup file still names.
+pub(crate) fn live_local_records() -> Result<std::collections::HashSet<String>, String> {
+    Ok(live_names()?.unwrap_or_default().records)
+}
+
+/// Records no backup file names, older than `min_age`. The caller holds the
+/// client config lock, so no backup file changes meanwhile.
+fn sweep_orphaned_local_records(min_age: std::time::Duration) -> usize {
+    match live_names() {
+        Ok(Some(live)) => backup_local::sweep_orphan_records(&live.records, min_age),
+        Ok(None) => backup_local::sweep_orphan_records(&Default::default(), min_age),
+        Err(_) => 0,
+    }
+}
+
+/// How old an unnamed record or keychain entry must be before a sweep takes
+/// it: a backup being written names its entries only once its file lands.
+pub(crate) const ORPHAN_MIN_AGE: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
+/// The entries of `account` (`account::name`, each with whether it is old
+/// enough to sweep) that no backup file names: the only ones a sweep removes.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(crate) fn orphaned_backup_names(
+    account: &str,
+    live: &std::collections::HashSet<String>,
+    entries: &[(String, bool)],
+) -> Vec<String> {
+    let prefix = format!("{account}::");
+    entries
+        .iter()
+        .filter(|(_, old)| *old)
+        .filter_map(|(entry, _)| entry.strip_prefix(&prefix))
+        // Chunks belong to their base; the chunk sweep handles them.
+        .filter(|name| !name.contains("::"))
+        .filter(|name| *name != backup_local::KEY_NAME && !live.contains(*name))
+        .map(str::to_string)
+        .collect()
+}
+
+/// Sweep this install's keychain backup entries that no backup file names.
+/// Only `client-backup-<this install>` is touched, under the client config
+/// lock, and only when the backups folder exists and every file under it
+/// reads and parses: anything unreadable or unknown stops the sweep. `remove` gets the account and
+/// the live names, and returns how many it removed.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(crate) fn sweep_orphaned_keychain_backups(
+    lock_timeout: std::time::Duration,
+    remove: impl FnOnce(&str, &std::collections::HashSet<String>) -> usize,
+) -> usize {
+    let Some(dir) = crate::registry::conduit_dir() else {
+        return 0;
+    };
+    if !dir.join("backups").is_dir() {
+        return 0;
+    }
+    let Ok(_lock) = crate::registry::lock_at_for(&dir.join("client-config-mutation"), lock_timeout)
+    else {
+        return 0;
+    };
+    // Every file under backups/, whatever its folder or name: a forgotten
+    // location's or an unknown client's receipt still names live entries.
+    let Ok(Some(live)) = live_names() else {
+        return 0;
+    };
+    let live = live.keychain;
+    remove(&install_account(&dir), &live)
 }
 
 #[cfg(test)]
@@ -2210,12 +2851,12 @@ pub(super) fn recovery_values(path: &Path) -> Result<Vec<RecoveryValue>, String>
     envelopes(&text, &mut saved, 0)?;
     let mut values: Vec<RecoveryValue> = Vec::new();
     for saved in saved {
-        let payload = get(&saved.account, &saved.key);
+        let payload = saved.status(&saved.key);
         let valid = payload
             .as_ref()
             .ok()
             .and_then(|s| s.as_ref())
-            .filter(|s| crate::registry::sha256_hex(s) == saved.hash);
+            .filter(|s| saved.payload_ok(s));
         let full_state = match &payload {
             Ok(Some(_)) => State::Corrupt,
             Ok(None) => State::Missing,
@@ -2223,10 +2864,7 @@ pub(super) fn recovery_values(path: &Path) -> Result<Vec<RecoveryValue>, String>
         };
         let mut copies = Vec::new();
         for (i, _) in saved.references.iter().enumerate() {
-            copies.push(get(
-                &saved.account,
-                &format!("{}-credential-{i}", saved.key),
-            ));
+            copies.push(saved.status(&format!("{}-credential-{i}", saved.key)));
         }
         // Old envelopes had no individual hashes. Accept their copies together
         // only if they reconstruct the authenticated payload exactly.
@@ -2240,7 +2878,7 @@ pub(super) fn recovery_values(path: &Path) -> Result<Vec<RecoveryValue>, String>
                     all = false;
                 }
             }
-            all && crate::registry::sha256_hex(&recovered) == saved.hash
+            all && saved.payload_ok(&recovered)
         } else {
             false
         };
@@ -2252,7 +2890,7 @@ pub(super) fn recovery_values(path: &Path) -> Result<Vec<RecoveryValue>, String>
                 saved
                     .value_hashes
                     .get(i)
-                    .is_some_and(|h| crate::registry::sha256_hex(v) == *h)
+                    .is_some_and(|h| saved.authenticates(v, h))
                     || legacy_valid
             };
             let source = if inferred.is_none() && copy.as_ref().is_none_or(|v| !authenticated(v)) {
@@ -2422,13 +3060,28 @@ fn source_path_in(path: &Path, raw: &str) -> Result<Option<String>, String> {
             crate::registry::sha256_hex(&source),
             saved.hash
         );
-        if saved.key != expected {
+        if !key_matches_provenance(&saved.key, &expected) {
             return Err("Saved recovery copy has conflicting path provenance".into());
         }
         Ok(Some(source))
     } else {
         Ok(None)
     }
+}
+
+/// Same-payload rewrites stage under `<expected>-r<n>` (`n >= 1`) so published
+/// copies stay intact until the new envelope lands; provenance matches both.
+fn key_matches_provenance(key: &str, expected: &str) -> bool {
+    if key == expected {
+        return true;
+    }
+    key.strip_prefix(expected)
+        .and_then(|rest| rest.strip_prefix("-r"))
+        .is_some_and(|digits| {
+            !digits.is_empty()
+                && !digits.starts_with('0')
+                && digits.bytes().all(|b| b.is_ascii_digit())
+        })
 }
 
 pub(super) fn set_cleanup_state(
@@ -2458,3 +3111,7 @@ pub(super) fn remember_pending_revision(
     value["exactEligible"] = eligible.into();
     crate::registry::atomic_write(path, &wrapper_json(&value)?)
 }
+
+#[cfg(test)]
+#[path = "backup_vault_v2_tests.rs"]
+mod v2_tests;

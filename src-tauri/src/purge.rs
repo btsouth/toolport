@@ -952,6 +952,8 @@ fn owned_data_name(name: &str, legacy: &std::collections::HashSet<String>) -> bo
             name,
             "secret-service.lock"
                 | "task-handle-key.lock"
+                | "backup-vault.lock"
+                | "backup-vault-key.lock"
                 | "client-config-mutation.lock"
                 | "secret-scrub.lock"
         )
@@ -965,7 +967,21 @@ fn owned_data_name(name: &str, legacy: &std::collections::HashSet<String>) -> bo
             .is_some_and(|id| !id.is_empty() && crate::router::sanitize_segment(id) == id)
 }
 
+/// The local backup vault's root key file (Windows) and its copy, including
+/// copies set aside after the key was lost.
+fn backup_vault_key_file(name: &str) -> bool {
+    let key = crate::clients::backup_local::KEY_FILE;
+    let base = name
+        .rsplit_once(".lost-")
+        .filter(|(_, stamp)| decimal(stamp))
+        .map_or(name, |(base, _)| base);
+    base == key || base.strip_suffix(".bak") == Some(key)
+}
+
 fn owned_data_file(name: &str) -> bool {
+    if backup_vault_key_file(name) {
+        return true;
+    }
     if name.strip_suffix(".bak").is_some_and(|base| {
         base == "tool-pins.json"
             || base
@@ -1206,6 +1222,7 @@ fn owned_data_entry_with_backups(
                     | "daemon-runs"
                     | "oauth-locks"
                     | "search-vectors"
+                    | "backup-vault"
             ) =>
         {
             return Some(DataEntry::Directory)
@@ -1222,6 +1239,9 @@ fn owned_data_entry_with_backups(
         ["exports", name] => generated_file_name(name, export_file),
         ["children" | "daemon-runs", name] => generated_file_name(name, pid_json),
         ["oauth-locks", name] => oauth_file(name),
+        ["backup-vault", name] => {
+            generated_file_name(name, crate::clients::backup_local::record_file_name)
+        }
         ["search-vectors", name] => vector_file(name),
         // Current log writers use the data root. A generic logs/ folder is not owned.
         _ => false,
@@ -2858,6 +2878,32 @@ mod tests {
             "exports/rules-notes.md",
             "oauth-locks/notes.lock",
             "children/notes.json",
+        ] {
+            assert!(owned_data_entry(Path::new(path)).is_none(), "{path}");
+        }
+    }
+
+    #[test]
+    fn purge_owns_the_local_backup_vault_and_nothing_beside_it() {
+        let record = format!("backup-vault/{}.rec", "a".repeat(64));
+        for path in [
+            "backup-vault".to_string(),
+            record.clone(),
+            format!("{record}.123.1.conduit-tmp"),
+            "backup-vault.lock".into(),
+            "backup-vault-key.lock".into(),
+            "backup-vault-key.dpapi".into(),
+            "backup-vault-key.dpapi.bak".into(),
+            "backup-vault-key.dpapi.lost-1764300000000".into(),
+            "backup-vault-key.dpapi.bak.lost-1764300000000".into(),
+        ] {
+            assert!(owned_data_entry(Path::new(&path)).is_some(), "{path}");
+        }
+        for path in [
+            "backup-vault/notes.txt",
+            "backup-vault/aaaa.rec",
+            "backup-vault-key.dpapi.lost-notes",
+            "backup-vault-key.txt",
         ] {
             assert!(owned_data_entry(Path::new(path)).is_none(), "{path}");
         }

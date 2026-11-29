@@ -95,6 +95,33 @@ pub(crate) fn delete(server: &str, key: &str, discard_all: bool) -> Result<(), B
     crate::secrets::delete_backup_secret_copies_status(server, key, discard_all)
 }
 
+/// A record in the local backup vault (envelope version 2). Reads never ask
+/// to unlock unless a user's action runs them.
+pub(crate) fn status_local(server: &str, key: &str) -> Result<Option<String>, BackupSecretError> {
+    super::backup_local::status(server, key)
+}
+
+/// Seal a local vault record under key `key_id`. Work nobody asked for is
+/// refused only when the backup vault key itself would need an unlock prompt,
+/// never because some unrelated Toolport item is locked; once the key is
+/// read, sealing needs no keyring at all.
+pub(crate) fn write_local(
+    key_id: &str,
+    server: &str,
+    key: &str,
+    value: &str,
+) -> Result<(), String> {
+    if is_noninteractive() && super::backup_local::would_prompt() {
+        return Err(locked_error());
+    }
+    super::backup_local::seal(key_id, server, key, value)
+}
+
+/// Unlink a local vault record. Needs neither the key nor the keyring.
+pub(crate) fn delete_local(server: &str, key: &str) -> Result<(), BackupSecretError> {
+    super::backup_local::delete(server, key)
+}
+
 /// Whether using the store now would ask to unlock it; never asks itself.
 pub(crate) fn store_locked() -> bool {
     #[cfg(test)]
@@ -117,12 +144,18 @@ pub(crate) enum Unlock {
 pub(crate) fn request_unlock() -> Unlock {
     #[cfg(test)]
     if let Some(answer) = fake::unlock() {
+        if answer == Unlock::Open {
+            super::backup_local::forget_misses();
+        }
         return answer;
     }
     // Trust the unlock session's own answer: a separate store check can time
     // out behind another keyring user and would call an open keyring locked.
     match secret_service::unlock() {
-        Ok(()) => Unlock::Open,
+        Ok(()) => {
+            super::backup_local::forget_misses();
+            Unlock::Open
+        }
         Err(()) => Unlock::StillLocked,
     }
 }
