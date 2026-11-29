@@ -1215,7 +1215,10 @@ fn refuse_team_definition_change(
         for entry in &mut server.env {
             entry.value = None;
             entry.unknown_fields.remove("source");
+            entry.unknown_fields.remove("portable");
         }
+        // Saving plain values rebuilds the list; its order is not the team's.
+        server.env.sort_by(|a, b| a.key.cmp(&b.key));
         if let Some(launch) = &mut server.launch {
             for input in &mut launch.inputs {
                 input.value = None;
@@ -1980,18 +1983,38 @@ pub fn update_server_fields_and_env(
     env: Option<Vec<PlainEnvEdit>>,
 ) -> Result<Registry, String> {
     let (registry, ()) = registry::update(|registry| {
-        apply_update_server_fields(registry, server_id, fields)?;
-        if let Some(env) = env {
-            let server = registry
-                .servers
-                .iter_mut()
-                .find(|server| server.id == server_id)
-                .ok_or_else(|| format!("No server with id '{server_id}'"))?;
-            apply_plain_env(server, env)?;
-        }
-        Ok(())
+        apply_update_server_fields_and_env(registry, server_id, fields, env)
     })?;
     Ok(registry)
+}
+
+/// [`update_server_fields_and_env`] on a registry in memory. A member may fill
+/// in the values of a team server's keys here, but not add or remove keys.
+fn apply_update_server_fields_and_env(
+    registry: &mut Registry,
+    server_id: &str,
+    fields: ServerFields,
+    env: Option<Vec<PlainEnvEdit>>,
+) -> Result<(), String> {
+    let before = registry
+        .servers
+        .iter()
+        .find(|server| server.id == server_id)
+        .ok_or_else(|| format!("No server with id '{server_id}'"))?
+        .clone();
+    let mut edited = registry.clone();
+    apply_update_server_fields(&mut edited, server_id, fields)?;
+    let server = edited
+        .servers
+        .iter_mut()
+        .find(|server| server.id == server_id)
+        .ok_or_else(|| format!("No server with id '{server_id}'"))?;
+    if let Some(env) = env {
+        apply_plain_env(server, env)?;
+    }
+    refuse_team_definition_change(registry, &before, server)?;
+    *registry = edited;
+    Ok(())
 }
 
 pub fn server_entry_for_probe(
@@ -9144,6 +9167,54 @@ API_KEY = "synthetic-first-origin"
         apply_remove_server(&mut registry, "mine").unwrap();
         // Leaving the team still removes its servers.
         registry.remove_server("managed").unwrap();
+    }
+
+    /// GTK opens the editor for a team server that still needs a plain value.
+    /// Filling in that value is the member's; which keys exist is the team's.
+    #[test]
+    fn the_editor_fills_team_env_values_but_cannot_change_their_keys() {
+        let mut registry = team_registry("member", false);
+        let managed = registry.servers[0].clone();
+        let edit = |key: &str, value: &str| PlainEnvEdit {
+            key: key.into(),
+            value: value.into(),
+            local_only: None,
+        };
+
+        let added = vec![
+            edit("REGION", "eu"),
+            edit("NODE_OPTIONS", "--require ./x.js"),
+        ];
+        assert_eq!(
+            apply_update_server_fields_and_env(
+                &mut registry,
+                "managed",
+                unchanged_fields(&managed),
+                Some(added)
+            )
+            .unwrap_err(),
+            TEAM_MANAGED
+        );
+        assert_eq!(
+            apply_update_server_fields_and_env(
+                &mut registry,
+                "managed",
+                unchanged_fields(&managed),
+                Some(Vec::new())
+            )
+            .unwrap_err(),
+            TEAM_MANAGED
+        );
+        assert_eq!(registry.servers[0], managed, "nothing was written");
+
+        apply_update_server_fields_and_env(
+            &mut registry,
+            "managed",
+            unchanged_fields(&managed),
+            Some(vec![edit("REGION", "us")]),
+        )
+        .unwrap();
+        assert_eq!(registry.servers[0].env[0].value.as_deref(), Some("us"));
     }
 
     /// Personal sync keeps the user's own servers under the `team:` tag.
