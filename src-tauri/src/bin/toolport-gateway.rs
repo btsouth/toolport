@@ -35678,7 +35678,9 @@ mod tests {
             Ok("{\"a\":1}".to_string())
         );
         assert_eq!(status(read_http_body(&b""[..], 1024)), Ok(String::new()));
-        assert_eq!(status(read_http_body(&[0xff_u8, 0xfe][..], 1024)), Err(400));
+        let not_text = read_http_body(&[0xff_u8, 0xfe][..], 1024).unwrap_err();
+        assert_eq!(not_text.status, 400);
+        assert!(not_text.body.contains("UTF-8"), "{}", not_text.body);
         for (kind, expected) in [
             (std::io::ErrorKind::TimedOut, 408),
             (std::io::ErrorKind::WouldBlock, 408),
@@ -35688,7 +35690,9 @@ mod tests {
         }
         // A body cut off part way is an error too, not the part that arrived.
         let cut = (&b"{\"a\":"[..]).chain(Failing(std::io::ErrorKind::UnexpectedEof));
-        assert_eq!(status(read_http_body(cut, 1024)), Err(400));
+        let cut = read_http_body(cut, 1024).unwrap_err();
+        assert_eq!(cut.status, 400);
+        assert!(!cut.body.contains("UTF-8"), "{}", cut.body);
     }
 
     #[test]

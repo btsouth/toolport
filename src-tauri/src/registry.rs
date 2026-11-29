@@ -5738,6 +5738,16 @@ pub(crate) mod tests {
             redact_url_userinfo("https://a.example/x https://b.example/y?to=u@v"),
             "https://a.example/x https://b.example/y?to=u@v"
         );
+        // An empty authority, as in a file URL, has nothing to redact.
+        assert_eq!(
+            redact_url_userinfo("file:///srv/u@v https://u:p@a.example"),
+            "file:///srv/u@v https://<redacted>@a.example"
+        );
+        // Only a `://` ends an authority early, not any doubled slash.
+        assert_eq!(
+            redact_url_userinfo("https://user:s3cr3t@//x"),
+            "https://<redacted>@//x"
+        );
         assert!(arg_looks_secret(
             "https://a.example/x,https://user:s3cr3t@b.example/y"
         ));

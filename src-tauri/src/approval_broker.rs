@@ -1454,8 +1454,16 @@ mod tests {
 
     #[test]
     fn a_decision_that_wins_the_timeout_race_is_the_one_delivered() {
-        // Nobody decided: the wait times out and withdraws the prompt.
+        // A decision made in time is returned as it is.
         let b = broker();
+        let rx = park(&b, "prompt");
+        b.decide("prompt", true).unwrap();
+        assert_eq!(
+            await_decision(&b, "prompt", &rx, Duration::from_secs(1)),
+            ApprovalDecision::Approved
+        );
+
+        // Nobody decided: the wait times out and withdraws the prompt.
         let rx = park(&b, "idle");
         assert_eq!(
             await_decision(&b, "idle", &rx, Duration::ZERO),
