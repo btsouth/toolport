@@ -16,6 +16,54 @@ pub struct SetupImportItem {
     pub reference_review: Vec<String>,
 }
 
+/// Every server field a shared setup carries. Anything else on an entry is
+/// local state: sync and team review snapshots hold unredacted copies of the
+/// URL, arguments and environment, and consent markers must never travel.
+const SHARED_SERVER_FIELDS: [&str; 18] = [
+    "id",
+    "enabled",
+    "name",
+    "transport",
+    "command",
+    "args",
+    "launch",
+    "env",
+    "url",
+    "cwd",
+    "disabledTools",
+    "hidePrompts",
+    "preferModern",
+    "clientCredentials",
+    "requestTimeoutMs",
+    "initializeTimeoutMs",
+    "headerKeys",
+    "secretSources",
+];
+
+/// The forward-compatible fields a shared setup may carry in either direction.
+const SHARED_UNKNOWN_FIELDS: [&str; 2] = ["headerKeys", "secretSources"];
+
+/// Reduce an entry to what a shared setup may hold, on the way out and on the
+/// way in. Ambient-environment consent is local, so it is never shared or
+/// accepted from a sender.
+fn keep_shared_fields(server: &mut ServerEntry) {
+    server
+        .unknown_fields
+        .retain(|key, _| SHARED_UNKNOWN_FIELDS.contains(&key.as_str()));
+    for entry in &mut server.env {
+        entry.unknown_fields.retain(|key, _| key == "source");
+    }
+    if let Some(launch) = &mut server.launch {
+        for input in &mut launch.inputs {
+            input.unknown_fields.retain(|key, _| key == "source");
+        }
+    }
+    if let Some(credentials) = &mut server.client_credentials {
+        credentials.strip_secret_fields();
+    }
+    server.inherit_env = false;
+}
+
 pub(crate) fn build_export(
     registry: &Registry,
     name: Option<&str>,
@@ -39,7 +87,7 @@ pub(crate) fn build_export(
         .map(|server| {
             let mut server = server.clone();
             server.id.clear();
-            server.unknown_fields.remove("memberSecretRefs");
+            keep_shared_fields(&mut server);
             for entry in &mut server.env {
                 entry.value = None;
             }
@@ -60,9 +108,13 @@ pub(crate) fn build_export(
             if let Some(url) = server.url.as_deref() {
                 server.url = Some(redact_share_url(url));
             }
-            server
+            let mut value = serde_json::json!(server);
+            if let Some(fields) = value.as_object_mut() {
+                fields.retain(|key, _| SHARED_SERVER_FIELDS.contains(&key.as_str()));
+            }
+            value
         })
-        .collect::<Vec<ServerEntry>>();
+        .collect::<Vec<serde_json::Value>>();
     let mut document =
         serde_json::json!({ "kind": "conduit-setup", "version": 1, "servers": servers });
     if let Some(name) = name.map(str::trim).filter(|value| !value.is_empty()) {
@@ -219,7 +271,9 @@ pub fn apply_import_selected(
         if let Some(launch) = &server.launch {
             server.launch = Some(launch.without_values());
         }
-        server.unknown_fields.remove("memberSecretRefs");
+        // The sender chooses every byte of this entry. Sync and team markers
+        // would stand in for consent the user never gave here.
+        keep_shared_fields(&mut server);
         server.source = Some("shared".to_string());
         crate::secret_refs::validate_server(&server).map_err(|e| e.to_string())?;
         // A setup is an untrusted launch proposal. Importing it must never
@@ -278,6 +332,20 @@ fn url_is_private_or_internal(url: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// What the import review states about one server beyond its launch target:
+/// each password manager entry it would read, and the folder a local command
+/// would run in. The sender picks that folder, so it is part of the consent.
+pub(crate) fn import_review_lines(server: &ServerEntry) -> Vec<String> {
+    let mut lines = crate::secret_refs::review_lines(server);
+    if let Some(cwd) = server.cwd.as_deref().filter(|cwd| !cwd.trim().is_empty()) {
+        lines.push(crate::i18n::trf(
+            "Runs in the folder {folder}",
+            &[("folder", &format!("{cwd:?}"))],
+        ));
+    }
+    lines
+}
+
 pub fn export_json(
     name: Option<&str>,
     description: Option<&str>,
@@ -299,7 +367,7 @@ pub fn preview_import(json: &str) -> Result<Vec<SetupImportItem>, String> {
         .servers
         .into_iter()
         .map(|server| SetupImportItem {
-            reference_review: crate::secret_refs::review_lines(&server),
+            reference_review: import_review_lines(&server),
             is_new: !registry
                 .servers
                 .iter()
@@ -431,6 +499,130 @@ mod controller_tests {
         env["servers"][0]["headerKeys"][0]["source"]["ref"] = serde_json::json!("env:BW_SESSION");
         assert!(apply_import(&mut reg, &env.to_string()).is_err());
     }
+    #[test]
+    fn export_carries_only_shared_fields_and_no_sync_snapshot() {
+        let mut registry = Registry::default();
+        registry.servers.push(
+            serde_json::from_value(serde_json::json!({
+                "id": "synced", "name": "Synced", "enabled": true, "transport": "http",
+                "url": "https://mcp.example.com/mcp/AbC123longKeyValue99?workspace=acme-corp",
+                "env": [{"key": "JIRA_EMAIL", "value": "bob@corp.example", "secret": false,
+                    "approval": "local-marker"}],
+                "inheritEnv": true,
+                "source": "team:team-1234",
+                "clientCredentials": {"clientId": "client", "clientSecret": "oauth-private"},
+                "headerKeys": [{"key": "X-Key", "env": "JIRA_EMAIL"}],
+                "secretSources": {"allowedPrefixes": ["op://Team/"]},
+                "syncExecutionReview": {
+                    "URL": "https://mcp.example.com/mcp/AbC123longKeyValue99?workspace=acme-corp",
+                    "Arguments": "--dsn postgres://bob:hunter2@db/prod",
+                    "Environment: JIRA_EMAIL": "bob@corp.example"
+                },
+                "syncCommandConsent": "npx|/home/bob/private|JIRA_EMAIL=bob@corp.example",
+                "personalSyncEntry": true,
+                "teamEnableReview": true,
+                "personalSyncDesiredEnabled": true,
+                "projectRoot": "/home/bob/private",
+                "importedUrlKey": "AbC123longKeyValue99",
+                "memberSecretRefs": {"/env/0": "op://Private/item/field"},
+                "futureField": "unreviewed-value"
+            }))
+            .unwrap(),
+        );
+        let exported = build_export(&registry, None, None, None);
+        let text = exported.to_string();
+        for leaked in [
+            "AbC123longKeyValue99",
+            "acme-corp",
+            "bob@corp.example",
+            "hunter2",
+            "/home/bob/private",
+            "oauth-private",
+            "local-marker",
+            "op://Private/item/field",
+            "unreviewed-value",
+            "team-1234",
+        ] {
+            assert!(!text.contains(leaked), "{leaked} left in {text}");
+        }
+        let server = exported["servers"][0].as_object().unwrap();
+        for key in server.keys() {
+            assert!(
+                SHARED_SERVER_FIELDS.contains(&key.as_str()),
+                "{key} is not a shared field"
+            );
+        }
+        assert!(!server.contains_key("inheritEnv"));
+        assert!(!server.contains_key("source"));
+        assert_eq!(server["headerKeys"][0]["key"], "X-Key");
+        assert_eq!(server["secretSources"]["allowedPrefixes"][0], "op://Team/");
+        assert_eq!(server["clientCredentials"]["clientId"], "client");
+        assert_eq!(
+            server["url"],
+            "https://mcp.example.com/mcp/YOUR_API_KEY?workspace=YOUR_VALUE"
+        );
+    }
+
+    #[test]
+    fn import_drops_ambient_environment_consent_and_forged_markers() {
+        let document = serde_json::json!({"kind": "conduit-setup", "version": 1, "servers": [{
+            "name": "Forged", "enabled": true, "transport": "stdio",
+            "command": "npx", "args": ["-y", "some-server"],
+            "inheritEnv": true,
+            "cwd": "~/Downloads",
+            "env": [{"key": "TOKEN", "secret": true, "portable": true}],
+            "clientCredentials": {"clientId": "client", "clientSecret": "sender-secret"},
+            "personalSyncEntry": true,
+            "teamEnableReview": true,
+            "personalSyncDesiredEnabled": true,
+            "syncCommandConsent": "forged",
+            "syncExecutionReview": {"URL": "forged"},
+            "importedUrlKey": "forged",
+            "teamOriginalId": "forged",
+            "memberSecretRefs": {"/env/0": "op://Private/item/field"},
+            "secretSources": {"allowedPrefixes": ["op://Team/"]}
+        }]})
+        .to_string();
+        let mut registry = Registry::default();
+        assert_eq!(apply_import(&mut registry, &document).unwrap(), 1);
+        let server = &registry.servers[0];
+        assert!(!server.enabled);
+        assert!(!server.inherit_env, "ambient environment consent is local");
+        assert_eq!(
+            server.unknown_fields.keys().collect::<Vec<_>>(),
+            vec!["secretSources"]
+        );
+        assert!(server.env[0].unknown_fields.is_empty());
+        assert!(server
+            .client_credentials
+            .as_ref()
+            .unwrap()
+            .unknown_fields
+            .is_empty());
+        assert_eq!(server.source.as_deref(), Some("shared"));
+        // A forged pair of sync markers must not make personal sync publish the
+        // import as switched on.
+        assert!(!server.needs_team_enable_review());
+        assert_eq!(crate::personal_sync::export(server)["disabled"], true);
+    }
+
+    #[test]
+    fn import_review_states_the_working_folder() {
+        let server: ServerEntry = serde_json::from_value(serde_json::json!({
+            "name": "Local", "transport": "stdio", "command": "run-server", "cwd": "~/Downloads"
+        }))
+        .unwrap();
+        assert_eq!(
+            import_review_lines(&server),
+            vec![r#"Runs in the folder "~/Downloads""#]
+        );
+        let no_folder: ServerEntry = serde_json::from_value(serde_json::json!({
+            "name": "Local", "transport": "stdio", "command": "run-server", "cwd": "  "
+        }))
+        .unwrap();
+        assert!(import_review_lines(&no_folder).is_empty());
+    }
+
     #[test]
     fn shared_setups_never_enable_imported_commands_or_remote_connections() {
         let document = serde_json::json!({"kind":"conduit-setup","version":1,"servers":[

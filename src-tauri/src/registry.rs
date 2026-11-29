@@ -550,13 +550,7 @@ fn atomic_write_checked_with_ops(
     if let Some(parent) = dest.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    let seq = ATOMIC_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = PathBuf::from(format!(
-        "{}.{}.{}.conduit-tmp",
-        dest.display(),
-        std::process::id(),
-        seq
-    ));
+    let tmp = temp_sibling(&dest);
     let mut cleanup = TempFileCleanup::new(tmp.clone());
     let mut f = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
     // Arm cleanup immediately after creation. Declaring the guard before the file makes
@@ -3647,13 +3641,7 @@ fn next_backup_sequence(path: &Path) -> u128 {
 fn write_backup_generation(path: &Path, content: &str, mut sequence: u128) {
     // Publish a complete snapshot without replacing any occupied name. Unlike
     // atomic_write, journal publication must never follow a destination symlink.
-    let temp_sequence = ATOMIC_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = PathBuf::from(format!(
-        "{}.{}.{}.conduit-tmp",
-        path.display(),
-        std::process::id(),
-        temp_sequence
-    ));
+    let tmp = temp_sibling(path);
     let mut cleanup = TempFileCleanup::new(tmp.clone());
     let Ok(mut file) = std::fs::OpenOptions::new()
         .write(true)
@@ -4799,13 +4787,33 @@ impl Drop for FileLock {
     }
 }
 
+/// `path` with `suffix` appended to its last component.
+///
+/// Appended to the `OsString`: `display()` replaces every byte that is not
+/// UTF-8, which names a file in a folder that does not exist.
+pub(crate) fn path_with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+/// A fresh temp file name beside `dest`, for a write that is renamed into place.
+pub(crate) fn temp_sibling(dest: &Path) -> PathBuf {
+    path_with_suffix(
+        dest,
+        &format!(
+            ".{}.{}.conduit-tmp",
+            std::process::id(),
+            ATOMIC_WRITE_SEQ.fetch_add(1, Ordering::Relaxed)
+        ),
+    )
+}
+
 /// The sibling lock file for the registry at `path` (`<registry>.lock`). A dedicated file,
 /// not registry.json itself, so locking never races the atomic temp+rename that swaps the
 /// registry inode on every save.
 fn lock_path(path: &Path) -> PathBuf {
-    let mut s = path.as_os_str().to_os_string();
-    s.push(".lock");
-    PathBuf::from(s)
+    path_with_suffix(path, ".lock")
 }
 
 /// Acquire the exclusive registry lock, retrying briefly under contention. Registry writes
@@ -7569,6 +7577,47 @@ pub(crate) mod tests {
             target,
             "symlink target must be left unchanged"
         );
+    }
+
+    // Linux only: macOS and Windows refuse a file name that is not Unicode.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn writes_under_a_folder_name_that_is_not_utf8_stay_beside_their_file() {
+        use std::os::unix::ffi::OsStrExt;
+        let root = std::env::temp_dir().join(format!(
+            "toolport-registry-bytes-{}-{}",
+            std::process::id(),
+            ATOMIC_WRITE_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let dir = root.join(std::ffi::OsStr::from_bytes(b"caf\xe9"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("registry.json");
+        assert_eq!(temp_sibling(&path).parent(), Some(dir.as_path()));
+        assert_eq!(
+            path_with_suffix(&path, ".lock").file_name().unwrap(),
+            "registry.json.lock"
+        );
+
+        atomic_write(&path, "first").unwrap();
+        atomic_write(&path, "second").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "second");
+
+        write_backup_generation(&path, "earlier registry", 7);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("registry.json.bak.7")).unwrap(),
+            "earlier registry"
+        );
+        let mut names: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            ["registry.json", "registry.json.bak.7"],
+            "temp files remain"
+        );
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// SBS-886: rename(2) over a symlink dest replaces the link inode and leaves

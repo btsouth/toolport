@@ -248,6 +248,10 @@ Resolution order when a server marks `env[].secret: true`:
 3. Encrypted `secrets.enc` when `TOOLPORT_SECRET_KEY` is set
 4. OS keychain (desktop)
 
+The two process env forms are matched by key name only, so they apply to
+servers you defined yourself. A server that came from a team or a shared setup
+never reads them, even when it declares the same key.
+
 Example `.env`:
 
 ```env
@@ -445,7 +449,7 @@ headless and Docker configs do not break on upgrade.
 | `TOOLPORT_PROFILE`               | Initial profile value for a scoped client install; live scope is resolved via `TOOLPORT_CLIENT_ID`. | None             | Clients                   |
 | `TOOLPORT_REGISTRY`              | Override the path to `registry.json`.                                                               | Config root      | Everywhere                |
 | `TOOLPORT_RESULT_BUDGET`         | Byte budget before large tool results get shaped/truncated (0 to disable).                          | `49152`          | Everywhere                |
-| `TOOLPORT_SECRET_<KEY>`          | Process env override for a specific scoped secret.                                                  | None             | Headless                  |
+| `TOOLPORT_SECRET_<KEY>`          | Env value for secret key `<KEY>` on servers you defined. Team and shared servers never read it.     | None             | Headless                  |
 | `TOOLPORT_SECRET_KEY`            | Passphrase to activate the `secrets.enc` file backend.                                              | None             | Headless                  |
 | `TOOLPORT_SEMANTIC`              | Toggle semantic search (`on` or `off`).                                                             | Registry setting | Gateway / semantic search |
 | `CONDUIT_TARGET_TRIPLE`          | Packaged fallback target architecture (internal build-time only).                                   | None             | Desktop                   |

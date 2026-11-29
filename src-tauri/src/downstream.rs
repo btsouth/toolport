@@ -899,6 +899,24 @@ pub const SETUP_CATALOG_WAIT_BUDGET: Duration =
 /// so one hung server should fail in seconds, not stall everything for the full
 /// live-call timeout. Restored to STDIO_READ_TIMEOUT once connected.
 const STDIO_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// The most one stdio call's deadline is paused for the server's own requests
+/// in total. Matches the gateway's wait for one sampling or elicitation answer
+/// (`UPSTREAM_INTERACTIVE_TIMEOUT`), so a person gets that long to answer, and
+/// a server that keeps asking inside one call cannot hold it open forever.
+const MAX_SERVER_REQUEST_PAUSE: Duration = Duration::from_secs(120);
+
+/// `deadline` pushed back by the time a server request's handler took, within
+/// what is left of `cap` after the pauses this call already had (`paused`).
+fn paused_deadline(
+    deadline: Instant,
+    handler_took: Duration,
+    paused: &mut Duration,
+    cap: Duration,
+) -> Instant {
+    let credit = handler_took.min(cap.saturating_sub(*paused));
+    *paused += credit;
+    deadline + credit
+}
 /// A first catalog can legitimately take 15 seconds plus schema publication work.
 /// Thirty seconds matches the existing traversal/live-call cap without giving a
 /// hung server an unbounded connection or extending initialize.
@@ -3991,6 +4009,15 @@ struct StdioCore {
     /// as before multiplexing, so every later server request has one owner.
     exclusive: AtomicBool,
     exclusive_gate: Mutex<()>,
+    /// [`MAX_SERVER_REQUEST_PAUSE`] in milliseconds; a field so tests can use a
+    /// short one.
+    pause_cap_ms: AtomicU64,
+}
+
+impl StdioCore {
+    fn pause_cap(&self) -> Duration {
+        Duration::from_millis(self.pause_cap_ms.load(Ordering::Relaxed))
+    }
 }
 
 fn waiter_key(id: &Value) -> String {
@@ -4090,6 +4117,7 @@ impl StdioCore {
             label,
             exclusive: AtomicBool::new(false),
             exclusive_gate: Mutex::new(()),
+            pause_cap_ms: AtomicU64::new(MAX_SERVER_REQUEST_PAUSE.as_millis() as u64),
         });
         // The demux holds only a weak reference, so dropping the transport and
         // its calls frees the core; it ends with the drain channel either way.
@@ -4267,8 +4295,10 @@ impl StdioCore {
     }
 
     /// Wait for this request's response, handling server requests attributed to
-    /// it on this thread. The deadline bounds the whole wait so an unresponsive
-    /// server fails fast instead of hanging the thread indefinitely.
+    /// it on this thread. The deadline bounds the time the server takes, so an
+    /// unresponsive server fails fast instead of hanging the thread
+    /// indefinitely. Time spent answering the server's own requests is not the
+    /// server's and does not count.
     // The wait must carry the request context and both cancellation guards together.
     #[allow(clippy::too_many_arguments)]
     fn wait(
@@ -4281,7 +4311,8 @@ impl StdioCore {
         cancel_guard: Option<CancelGuard>,
         forwarded: Arc<AtomicBool>,
     ) -> Result<Value, TransportError> {
-        let deadline = Instant::now() + timeout;
+        let mut deadline = Instant::now() + timeout;
+        let mut paused = Duration::ZERO;
         loop {
             let remaining = deadline
                 .checked_duration_since(Instant::now())
@@ -4307,7 +4338,18 @@ impl StdioCore {
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .clone();
-                    match handler.and_then(|handler| handler(&value)) {
+                    // The deadline measures the server. While the handler runs,
+                    // the server is the one waiting: on the gateway, and for
+                    // elicitation or sampling on a person reading a prompt. Stop
+                    // the clock for that long, or an answer given after the call
+                    // timeout reaches the server while the agent is told the call
+                    // timed out, and the server is marked unhealthy for it. The
+                    // pauses are capped per call, so the call always ends.
+                    let asked = Instant::now();
+                    let action = handler.and_then(|handler| handler(&value));
+                    deadline =
+                        paused_deadline(deadline, asked.elapsed(), &mut paused, self.pause_cap());
+                    match action {
                         Some(ServerRequestAction::Respond(response)) => {
                             if let Err(e) = self.write_line(&response) {
                                 self.abandon(&mut waiter, &rx);
@@ -13977,6 +14019,142 @@ mod tests {
         assert_eq!(frames.len(), 2, "{frames:?}");
         assert_eq!(frames[1]["id"], "srv-1");
         assert_eq!(frames[1]["result"]["roots"], json!([]));
+    }
+
+    /// A prompt handler that reports when it was asked and answers when told
+    /// to, like a person reading an elicitation form.
+    fn held_prompt_handler() -> (
+        ServerRequestHandler,
+        std::sync::mpsc::Receiver<()>,
+        std::sync::mpsc::Sender<()>,
+    ) {
+        let (asked_tx, asked_rx) = std::sync::mpsc::channel();
+        let (answer_tx, answer_rx) = std::sync::mpsc::channel::<()>();
+        let asked_tx = Mutex::new(asked_tx);
+        let answer_rx = Mutex::new(answer_rx);
+        let handler: ServerRequestHandler = Arc::new(move |request| {
+            asked_tx.lock().unwrap().send(()).unwrap();
+            answer_rx.lock().unwrap().recv().unwrap();
+            Some(ServerRequestAction::Respond(json!({
+                "jsonrpc": "2.0",
+                "id": request["id"].clone(),
+                "result": { "action": "accept", "content": { "confirm": true } }
+            })))
+        });
+        (handler, asked_rx, answer_tx)
+    }
+
+    fn timed_call(
+        fixture: &CoreFixture,
+        timeout: std::time::Duration,
+    ) -> std::thread::JoinHandle<Result<Value, TransportError>> {
+        let core = Arc::clone(&fixture.core);
+        std::thread::spawn(move || {
+            TEST_REQUEST_CONTEXT
+                .with(|cell| *cell.borrow_mut() = super::RequestContext::Client("a".to_string()));
+            core.request("tools/call", json!({ "name": "ask" }), None, None, timeout)
+        })
+    }
+
+    fn elicitation(id: &str) -> Value {
+        json!({
+            "jsonrpc": "2.0", "id": id, "method": "elicitation/create",
+            "params": { "message": "Delete the branch?", "requestedSchema": { "type": "object" } }
+        })
+    }
+
+    /// The user took longer to answer the server's prompt than the whole call
+    /// timeout. The answer reached the server, so the call must still be open
+    /// for the server's result instead of reporting a timeout to the agent.
+    #[test]
+    fn stdio_call_deadline_pauses_while_a_prompt_waits_on_the_user() {
+        let fixture = CoreFixture::new("prompt-pauses-deadline", "");
+        let (handler, asked, answer) = held_prompt_handler();
+        *fixture.core.server_handler.lock().unwrap() = Some(handler);
+        let timeout = std::time::Duration::from_millis(1_000);
+        let call = timed_call(&fixture, timeout);
+        fixture.wait_for_pending(1);
+
+        fixture.server_says(elicitation("srv-ask"));
+        asked
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap();
+        // Hold the prompt open past the call's own timeout.
+        std::thread::sleep(timeout + std::time::Duration::from_millis(300));
+        answer.send(()).unwrap();
+        fixture.wait_for_frame("the elicitation answer", |frame| frame["id"] == "srv-ask");
+        fixture.server_says(response(1, json!({ "deleted": true })));
+
+        let result = call.join().unwrap();
+        assert_eq!(
+            result.expect("the answered call stays open")["deleted"],
+            true
+        );
+        let frames = fixture.finish();
+        assert_eq!(frames.len(), 2, "no cancellation was sent: {frames:?}");
+    }
+
+    /// A pause adds exactly the handler's time to the original deadline, never
+    /// a fresh budget, and all pauses in one call together stop at the cap.
+    #[test]
+    fn paused_deadline_credits_only_handler_time_within_the_cap() {
+        let ms = std::time::Duration::from_millis;
+        let deadline = std::time::Instant::now() + ms(1_000);
+        let mut paused = std::time::Duration::ZERO;
+        let first = super::paused_deadline(deadline, ms(300), &mut paused, ms(500));
+        assert_eq!(first, deadline + ms(300));
+        let second = super::paused_deadline(first, ms(400), &mut paused, ms(500));
+        assert_eq!(second, deadline + ms(500), "only what is left of the cap");
+        let third = super::paused_deadline(second, ms(400), &mut paused, ms(500));
+        assert_eq!(third, second, "the cap is spent");
+        assert_eq!(paused, ms(500));
+        assert_eq!(
+            super::MAX_SERVER_REQUEST_PAUSE,
+            std::time::Duration::from_secs(120)
+        );
+    }
+
+    /// A server that keeps prompting inside one call stops getting pauses once
+    /// the cap is spent, so the call times out instead of staying open.
+    #[test]
+    fn stdio_call_ends_when_a_server_keeps_prompting_past_the_pause_cap() {
+        let fixture = CoreFixture::new("prompt-pause-cap", "");
+        fixture
+            .core
+            .pause_cap_ms
+            .store(500, std::sync::atomic::Ordering::Relaxed);
+        let (handler, asked, answer) = held_prompt_handler();
+        *fixture.core.server_handler.lock().unwrap() = Some(handler);
+        let call = timed_call(&fixture, std::time::Duration::from_millis(1_000));
+        fixture.wait_for_pending(1);
+
+        // Each prompt is held 400ms. Uncapped, every one would push the
+        // deadline back by as long and all ten would be answered.
+        let mut answered = 0;
+        for n in 0..10 {
+            fixture.server_says(elicitation(&format!("srv-ask-{n}")));
+            if asked
+                .recv_timeout(std::time::Duration::from_secs(3))
+                .is_err()
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            answer.send(()).unwrap();
+            answered += 1;
+        }
+        let error = call.join().unwrap().unwrap_err();
+        assert!(
+            matches!(
+                error,
+                TransportError::Classified(
+                    crate::call_failure::CallFailureKind::Timeout { after_send: true },
+                    _
+                )
+            ),
+            "{error:?}"
+        );
+        assert!(answered < 10, "the call stayed open for {answered} prompts");
     }
 
     #[test]

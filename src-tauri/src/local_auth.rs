@@ -302,6 +302,33 @@ pub(crate) fn owner(id: &str) -> Result<String, String> {
     owner_in(&reg, id)
 }
 
+/// Whether someone else wrote the definition of server `id`: a team server or
+/// one imported from a shared setup. Read from the same saved snapshot as
+/// [`owner`], for the same reason. A registry that cannot be read counts as
+/// yes, so nothing is granted on an origin that could not be checked; an id
+/// the registry does not hold is the caller's own unsaved entry.
+pub(crate) fn defined_by_others(id: &str) -> bool {
+    match snapshot() {
+        Ok(Some(reg)) => reg
+            .servers
+            .iter()
+            .find(|server| server.id == id)
+            .is_some_and(crate::secret_refs::is_shared),
+        Ok(None) => false,
+        Err(_) => true,
+    }
+}
+
+/// Whether server `id` has a local authentication binding to one of the
+/// user's own servers. [`owner`] refuses a binding that no longer holds, so a
+/// read that got past it may trust this.
+pub(crate) fn bound_to_own_server(id: &str) -> bool {
+    snapshot()
+        .ok()
+        .flatten()
+        .is_some_and(|reg| bindings(&reg).is_ok_and(|bound| bound.contains_key(id)))
+}
+
 /// Keep non-secret local inputs and profile restrictions across a normal re-sync.
 /// Neither is taken from another member or inferred merely from a matching name.
 pub(crate) fn reconcile(reg: &mut Registry, previous: &[ServerEntry]) {

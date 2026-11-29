@@ -5005,7 +5005,26 @@ impl Writer for DiskWriter {
         crate::clients::backup_config(client, path).map(|_| ())
     }
     fn write(&self, path: &Path, contents: &str) -> Result<(), String> {
-        crate::registry::atomic_write(path, contents)
+        // A file read during this change is replaced only while it still
+        // holds what was read. See `changing_client_configs`.
+        let read = READ_REVISIONS.with(|read| {
+            read.borrow_mut()
+                .as_mut()
+                .and_then(|read| read.remove(path))
+        });
+        let Some(revision) = read else {
+            return crate::registry::atomic_write(path, contents);
+        };
+        crate::registry::client_file::commit(path, &revision, Some(contents)).map_err(|error| {
+            if error.contains(crate::registry::client_file::CHANGED) {
+                trf(
+                    "{file} changed while Toolport was editing it. Nothing was written. Try again.",
+                    &[("file", &path.display().to_string())],
+                )
+            } else {
+                error
+            }
+        })
     }
     fn remove_link(&self, path: &Path) -> Result<(), String> {
         if !is_link(path) {
@@ -5550,15 +5569,29 @@ pub fn apply_fix(
 /// The file's text, or an empty string when it doesn't exist yet. A file that exists but can't be
 /// read (too big, not UTF-8, no permission) is an error, never treated as empty.
 fn read_existing(path: &Path) -> Result<String, String> {
-    if !path.exists() {
-        return Ok(String::new());
-    }
-    read_text(path).ok_or_else(|| {
+    let unreadable = || {
         trf(
             "Couldn't read {file}",
             &[("file", &path.display().to_string())],
         )
-    })
+    };
+    let text = if path.exists() {
+        read_text(path).ok_or_else(unreadable)?
+    } else {
+        String::new()
+    };
+    if !READ_REVISIONS.with(|read| read.borrow().is_some()) {
+        return Ok(text);
+    }
+    // Inside a change, edit exactly the revision the write is checked against.
+    let revision = crate::registry::client_file::read(path).map_err(|_| unreadable())?;
+    let text = revision.text.clone().unwrap_or_default();
+    READ_REVISIONS.with(|read| {
+        if let Some(read) = read.borrow_mut().as_mut() {
+            read.insert(path.to_path_buf(), revision);
+        }
+    });
+    Ok(text)
 }
 
 fn not_valid(path: &Path, error: &str) -> String {
@@ -6112,7 +6145,8 @@ pub fn remove_skill(key: &str, project: Option<&str>) -> Result<Removed, String>
     let _guard = WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let env = Env::current().ok_or_else(|| tr("Couldn't find your home folder"))?;
     let inv = inventory_in(&env, project);
-    let (trashed, links) = remove_skill_files(&env, &inv, key, &DiskWriter)?;
+    let (trashed, links) =
+        changing_client_configs(|| remove_skill_files(&env, &inv, key, &DiskWriter))?;
     Ok(Removed {
         trashed: trashed.map(|path| env.display(&path)),
         links,
@@ -6124,6 +6158,37 @@ pub fn remove_skill(key: &str, project: Option<&str>) -> Result<Removed, String>
 /// both read the old contents.
 static WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+thread_local! {
+    /// The client config files the change running on this thread has read, as
+    /// they were read. `None` outside [`changing_client_configs`].
+    static READ_REVISIONS: std::cell::RefCell<
+        Option<HashMap<PathBuf, crate::registry::client_file::Revision>>,
+    > = const { std::cell::RefCell::new(None) };
+}
+
+/// Run one skills change that may rewrite client config files.
+///
+/// Those files are shared: connect and disconnect edit them from this app, the
+/// other shell and the CLI, and the client saves its own settings there. The
+/// change holds the lock every other Toolport client config edit takes, and
+/// each file it rewrites is committed against the revision it read. If anything
+/// saved the file in between, the write stops instead of replacing that save
+/// with a stale copy.
+fn changing_client_configs<T>(change: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    struct Reading;
+    impl Drop for Reading {
+        fn drop(&mut self) {
+            READ_REVISIONS.with(|read| read.borrow_mut().take());
+        }
+    }
+    let dir =
+        crate::registry::conduit_dir().ok_or_else(|| tr("Couldn't find Toolport's data folder"))?;
+    let _lock = crate::registry::lock_at(&dir.join("client-config-mutation"))?;
+    READ_REVISIONS.with(|read| *read.borrow_mut() = Some(HashMap::new()));
+    let _reading = Reading;
+    change()
+}
+
 pub fn set_skill_state(
     agent: &str,
     key: &str,
@@ -6133,7 +6198,7 @@ pub fn set_skill_state(
     let _guard = WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let env = Env::current().ok_or_else(|| tr("Couldn't find your home folder"))?;
     let inv = inventory_in(&env, project);
-    set_state(&env, &inv, agent, key, wanted, &DiskWriter)?;
+    changing_client_configs(|| set_state(&env, &inv, agent, key, wanted, &DiskWriter))?;
     inventory(project)
 }
 
@@ -6148,7 +6213,7 @@ pub fn fix_issue(
     let env = Env::current().ok_or_else(|| tr("Couldn't find your home folder"))?;
     let inv = inventory_in(&env, project);
     still_as_seen(&inv, issue_id, fingerprint)?;
-    apply_fix(&env, &inv, issue_id, &DiskWriter)?;
+    changing_client_configs(|| apply_fix(&env, &inv, issue_id, &DiskWriter))?;
     inventory(project)
 }
 

@@ -2521,7 +2521,9 @@ pub(crate) fn task_handle_key() -> Result<[u8; 32], String> {
             let _first_use_lock = crate::registry::conduit_dir()
                 .map(|dir| crate::registry::lock_at(&dir.join("task-handle-key")))
                 .transpose()?;
-            if let Some(encoded) = get_secret_result_raw(INTERNAL_SERVER_ID, TASK_HANDLE_KEY)? {
+            if let Some(encoded) =
+                get_secret_result_raw(INTERNAL_SERVER_ID, INTERNAL_SERVER_ID, TASK_HANDLE_KEY)?
+            {
                 return decode(&encoded);
             }
 
@@ -2530,8 +2532,9 @@ pub(crate) fn task_handle_key() -> Result<[u8; 32], String> {
             let encoded = base64::engine::general_purpose::STANDARD.encode(key);
             set_secret_raw(INTERNAL_SERVER_ID, TASK_HANDLE_KEY, &encoded)?;
             // Read back through the active backend before caching the key.
-            let stored = get_secret_result_raw(INTERNAL_SERVER_ID, TASK_HANDLE_KEY)?
-                .ok_or_else(|| "Toolport task-handle key was not persisted".to_string())?;
+            let stored =
+                get_secret_result_raw(INTERNAL_SERVER_ID, INTERNAL_SERVER_ID, TASK_HANDLE_KEY)?
+                    .ok_or_else(|| "Toolport task-handle key was not persisted".to_string())?;
             decode(&stored)
         })()?;
         let _ = KEY.set(loaded);
@@ -2553,13 +2556,19 @@ pub(crate) fn task_handle_key() -> Result<[u8; 32], String> {
 /// 3. Encrypted `secrets.enc` when `TOOLPORT_SECRET_KEY` (legacy
 ///    `CONDUIT_SECRET_KEY`) is set
 /// 4. OS keychain / platform backend
-fn get_secret_result_raw(server_id: &str, key: &str) -> Result<Option<String>, String> {
-    registered(server_id, key, read_stored(server_id, key))
+fn get_secret_result_raw(asked: &str, owner: &str, key: &str) -> Result<Option<String>, String> {
+    registered(owner, key, read_stored_as(asked, owner, key))
 }
 
 /// A read with no registration, for Toolport's own internal keys.
 fn read_stored(server_id: &str, key: &str) -> Result<Option<String>, String> {
-    if let Some(v) = env_secret_override(key) {
+    read_stored_as(server_id, server_id, key)
+}
+
+/// [`read_stored`] of `owner`'s value on behalf of server `asked`.
+fn read_stored_as(asked: &str, owner: &str, key: &str) -> Result<Option<String>, String> {
+    let server_id = owner;
+    if let Some(v) = env_secret_override_for(asked, owner, key) {
         Ok(Some(v))
     } else if locked_store::locked() {
         Err(locked_store::prompted(server_id, key))
@@ -2624,7 +2633,7 @@ pub fn get_secret_without_prompt(server_id: &str, key: &str) -> Result<Option<St
         return Err("reserved Toolport secret namespace".to_string());
     }
     let owner = crate::local_auth::owner(server_id)?;
-    if let Some(value) = env_secret_override(key) {
+    if let Some(value) = env_secret_override_for(server_id, &owner, key) {
         return registered(owner.as_str(), key, Ok(Some(value)));
     }
     registered(
@@ -3051,7 +3060,8 @@ pub fn get_secret_result(server_id: &str, key: &str) -> Result<Option<String>, S
     if read_must_not_prompt() {
         return get_secret_without_prompt(server_id, key);
     }
-    get_secret_result_raw(&crate::local_auth::owner(server_id)?, key)
+    let owner = crate::local_auth::owner(server_id)?;
+    get_secret_result_raw(server_id, &owner, key)
 }
 
 /// Launch argument bindings read only Toolport's vault. Environment overrides
@@ -3458,6 +3468,25 @@ fn env_secret_override(key: &str) -> Option<String> {
                 None
             }
         })
+}
+
+/// [`env_secret_override`] for the read server `asked` makes of `owner`'s value.
+///
+/// The override is found by key name alone. A definition someone else wrote, a
+/// team server or one from a shared setup, could name a key such as
+/// `GITHUB_TOKEN` and be handed the value set for another server, which a
+/// remote server then sends to its own URL as the bearer token. Those servers
+/// get no override: the rule `secret_refs::check_policy` already applies to
+/// their `env:` references. A team copy with a local authentication binding to
+/// one of the user's own servers reads that server's credentials, its override
+/// included. Personal sync owner metadata alone is not such a binding.
+fn env_secret_override_for(asked: &str, owner: &str, key: &str) -> Option<String> {
+    let value = env_secret_override(key)?;
+    // The registry is read only once an override exists for this key.
+    let own = asked == INTERNAL_SERVER_ID
+        || !crate::local_auth::defined_by_others(asked)
+        || (owner != asked && crate::local_auth::bound_to_own_server(asked));
+    own.then_some(value)
 }
 
 fn bare_secret_env_enabled() -> bool {
@@ -4348,6 +4377,97 @@ pub(crate) mod tests {
                 1,
                 "only the prompting read asks: {prompts:?}"
             );
+        });
+    }
+
+    /// An env override is found by key name alone. A server someone else
+    /// defined, from a team or a shared setup, must not be handed the value
+    /// set for one of the user's own servers just by declaring the same key.
+    #[test]
+    fn env_overrides_reach_only_servers_the_user_defined() {
+        with_isolated_vault(|| {
+            const KEY: &str = "TOOLPORT_SCOPED_OVERRIDE_TEST_TOKEN";
+            struct Unset(&'static str);
+            impl Drop for Unset {
+                fn drop(&mut self) {
+                    std::env::remove_var(self.0);
+                }
+            }
+            let variable = "TOOLPORT_SECRET_TOOLPORT_SCOPED_OVERRIDE_TEST_TOKEN";
+            let _unset = Unset(variable);
+            std::env::set_var(variable, "provisioned-for-own");
+
+            let server = |id: &str, source: Option<&str>| -> crate::registry::ServerEntry {
+                serde_json::from_value(serde_json::json!({
+                    "id": id, "name": id, "transport": "http",
+                    "url": format!("https://{id}.example/mcp"),
+                    "env": [{ "key": KEY, "secret": true }],
+                    "source": source
+                }))
+                .unwrap()
+            };
+            let registry = crate::registry::Registry {
+                servers: vec![
+                    server("override-own", None),
+                    server("override-imported", Some("imported:cursor")),
+                    server("override-shared", Some("shared")),
+                    server("override-team", Some("team:t-1")),
+                    // A team copy whose personal sync owner metadata names
+                    // the user's own server, with no local auth binding.
+                    serde_json::from_value(serde_json::json!({
+                        "id": "override-synced", "name": "override-synced",
+                        "transport": "stdio", "command": "run-server",
+                        "env": [{ "key": KEY, "secret": true }],
+                        "source": "team:t-1",
+                        "personalSyncCredentialDestination": "unbound"
+                    }))
+                    .unwrap(),
+                ],
+                ..Default::default()
+            };
+            let mut registry = registry;
+            registry.unknown_fields.insert(
+                "personalSyncCredentialOwners".into(),
+                serde_json::json!({ "override-synced": "override-own" }),
+            );
+            crate::registry::save(&registry).unwrap();
+            assert_eq!(
+                crate::local_auth::owner("override-synced").unwrap(),
+                "override-own"
+            );
+
+            for own in ["override-own", "override-imported", "override-unsaved"] {
+                assert_eq!(
+                    get_secret_result(own, KEY).unwrap().as_deref(),
+                    Some("provisioned-for-own"),
+                    "{own}"
+                );
+                assert_eq!(
+                    get_secret_without_prompt(own, KEY).unwrap().as_deref(),
+                    Some("provisioned-for-own"),
+                    "{own}"
+                );
+            }
+            for others in ["override-shared", "override-team", "override-synced"] {
+                assert_eq!(get_secret_result(others, KEY).unwrap(), None, "{others}");
+                assert_eq!(
+                    get_secret_without_prompt(others, KEY).unwrap(),
+                    None,
+                    "{others}"
+                );
+                assert_eq!(get_secret(others, KEY), None, "{others}");
+            }
+            // A value stored for the shared server itself is still its own.
+            set_secret("override-shared", KEY, "its-own-value").unwrap();
+            assert_eq!(
+                get_secret_result("override-shared", KEY)
+                    .unwrap()
+                    .as_deref(),
+                Some("its-own-value")
+            );
+            // A registry that cannot be read grants nothing.
+            std::fs::write(crate::registry::resolved_path().unwrap(), "{ not json").unwrap();
+            assert!(crate::local_auth::defined_by_others("override-own"));
         });
     }
 

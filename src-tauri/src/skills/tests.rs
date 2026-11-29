@@ -4462,3 +4462,82 @@ fn claude_configs_sharing_one_skills_folder_have_one_connected_column() {
         );
     }
 }
+
+/// Codex, the CLI or the other shell saved the config between this change's
+/// read and its write. The write used to replace that save with a stale copy.
+#[test]
+fn a_config_saved_by_someone_else_mid_change_is_not_overwritten() {
+    let _data = crate::registry::DataDirTestEnv::new("skills-revision-checked");
+    let home = Home::new();
+    let config = home.write(".codex/config.toml", "model = \"x\"\n");
+
+    let error = changing_client_configs(|| {
+        let text = read_existing(&config)?;
+        assert_eq!(text, "model = \"x\"\n");
+        // Another writer lands first: a connect that added the Toolport entry.
+        std::fs::write(&config, "model = \"x\"\n[mcp_servers.toolport]\n").unwrap();
+        DiskWriter.write(&config, &format!("{text}[skills]\n"))
+    })
+    .unwrap_err();
+    assert!(
+        error.contains("changed while Toolport was editing it"),
+        "{error}"
+    );
+    assert_eq!(
+        home.read(".codex/config.toml"),
+        "model = \"x\"\n[mcp_servers.toolport]\n",
+        "the other writer's save is kept"
+    );
+
+    // A file created by someone else before a first write is kept too.
+    let fresh = home.path(".codex/new.toml");
+    let error = changing_client_configs(|| {
+        assert_eq!(read_existing(&fresh)?, "");
+        std::fs::write(&fresh, "theirs\n").unwrap();
+        DiskWriter.write(&fresh, "ours\n")
+    })
+    .unwrap_err();
+    assert!(
+        error.contains("changed while Toolport was editing it"),
+        "{error}"
+    );
+    assert_eq!(home.read(".codex/new.toml"), "theirs\n");
+
+    // Undisturbed, the change is written.
+    changing_client_configs(|| {
+        let text = read_existing(&config)?;
+        DiskWriter.write(&config, &format!("{text}[skills]\n"))
+    })
+    .unwrap();
+    assert_eq!(
+        home.read(".codex/config.toml"),
+        "model = \"x\"\n[mcp_servers.toolport]\n[skills]\n"
+    );
+    // Nothing read is remembered once the change ends.
+    assert!(READ_REVISIONS.with(|read| read.borrow().is_none()));
+}
+
+/// Connect and disconnect hold `client-config-mutation` while they edit the
+/// same files. A skills change waits for that lock instead of racing them.
+#[test]
+fn a_skills_change_takes_the_client_config_lock() {
+    let data = crate::registry::DataDirTestEnv::new("skills-config-lock");
+    let held = crate::registry::lock_at(&data.dir.join("client-config-mutation")).unwrap();
+    let ran = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = std::sync::Arc::clone(&ran);
+    let blocked = std::thread::spawn(move || {
+        // Fail at once on a held lock rather than wait out the store deadline.
+        crate::registry::try_locks_once_on_this_thread();
+        changing_client_configs(|| {
+            flag.store(true, Ordering::SeqCst);
+            Ok(())
+        })
+    })
+    .join()
+    .unwrap();
+    assert!(blocked.is_err(), "the change ran under a held lock");
+    assert!(!ran.load(Ordering::SeqCst));
+
+    drop(held);
+    changing_client_configs(|| Ok(())).unwrap();
+}

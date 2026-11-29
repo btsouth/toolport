@@ -1125,6 +1125,7 @@ impl ResourceSubscriptionTable {
         self.check_limits(session)?;
         if self.uri_owner.contains_key(uri) {
             // Downstream already open for other sessions.
+            self.same_owner(uri, owner)?;
             self.insert_local(session, uri, owner);
             return Ok(BeginSubscribe::Joined);
         }
@@ -1161,9 +1162,22 @@ impl ResourceSubscriptionTable {
         if !self.uri_owner.contains_key(uri) {
             return Err("downstream resource subscription is not open".to_string());
         }
+        self.same_owner(uri, owner)?;
         self.check_limits(session)?;
         self.insert_local(session, uri, owner);
         Ok(())
+    }
+
+    /// Clients with different scopes can resolve one URI to different servers.
+    /// A session joins an open subscription only when its own owner holds it,
+    /// or it would get another server's updates and no subscription of its own.
+    fn same_owner(&self, uri: &str, owner: &str) -> Result<(), String> {
+        match self.uri_owner.get(uri) {
+            Some(held) if held != owner => {
+                Err("this resource is subscribed through another server; try again later".into())
+            }
+            _ => Ok(()),
+        }
     }
 
     /// Remove one subscription. Returns the owner when this was the last session
@@ -9404,34 +9418,37 @@ fn handle_request_with_cancel(
                 .unwrap_or("");
             // Scope guard: a registered HTTP client may only read resources on servers
             // its token allows. Out-of-scope is reported as not-found so a scoped client
-            // can't probe another server's resource names.
-            if let Some(set) = allowed {
-                let in_scope = router
-                    .resource_server(uri)
-                    .map(|srv| server_in_allowed_scope(srv, set))
-                    .unwrap_or(false);
-                if !in_scope {
-                    return Some(error(
-                        id,
-                        -32602,
-                        &format!(
-                            "Toolport: no server owns resource '{}'",
-                            integrity::sanitize_wrapper_label(uri)
-                        ),
-                    ));
-                }
+            // can't probe another server's resource names. The owner is resolved
+            // once, among the servers this client may reach, and every step below
+            // uses that answer: a server outside the scope can neither claim the
+            // URI with a template nor make this request match against one.
+            let owner = router
+                .resource_server_for(uri, &|server| {
+                    allowed.is_none_or(|set| server_in_allowed_scope(server, set))
+                })
+                .map(str::to_string);
+            let owner = owner.as_deref();
+            if allowed.is_some() && owner.is_none() {
+                return Some(error(
+                    id,
+                    -32602,
+                    &format!(
+                        "Toolport: no server owns resource '{}'",
+                        integrity::sanitize_wrapper_label(uri)
+                    ),
+                ));
             }
             // The start notices ask is for the gateway alone; never relay it.
             let client_meta = params
                 .and_then(|p| p.get("_meta"))
                 .map(without_start_notices);
             let mrtr = MrtrRequest::from_params(params);
-            let (_progress_route, relay_owned) = match router.resource_server(uri) {
+            let (_progress_route, relay_owned) = match owner {
                 Some(owner) => prepare_progress(client_meta.as_ref(), params, owner),
                 None => (None, None),
             };
             let client_meta = relay_owned.or(client_meta);
-            let live_policy = match router.resource_server(uri) {
+            let live_policy = match owner {
                 Some(owner) => prepare_dispatch(
                     router,
                     live_router,
@@ -9441,13 +9458,15 @@ fn handle_request_with_cancel(
                 ),
                 None => Ok(()),
             };
-            match live_policy.and_then(|()| {
-                router.read_resource_with_cancel_and_mrtr(
+            match live_policy.and_then(|()| match owner {
+                Some(owner) => router.read_resource_on_server(
+                    owner,
                     uri,
                     cancel.clone(),
                     client_meta.as_ref(),
                     (!mrtr.is_empty()).then_some(&mrtr),
-                )
+                ),
+                None => Err(format!("no server owns resource '{uri}'")),
             }) {
                 Ok(mut result) => {
                     // MCP App HTML is executable UI payload for the host's
@@ -9457,9 +9476,7 @@ fn handle_request_with_cancel(
                     // this path after the modern host explicitly negotiates UI
                     // support and the response matches the reserved URI + MIME.
                     let preserve_mcp_app = relays_mcp_app_html_to_active_client(router, allowed)
-                        && router
-                            .resource_server(uri)
-                            .is_some_and(|server| server_supports_mcp_app_html(router, server))
+                        && owner.is_some_and(|server| server_supports_mcp_app_html(router, server))
                         && is_mcp_app_resource_result(uri, &result);
                     // Content defense: a resource is as attacker-controllable as a tool
                     // result, so scan it for injection and label any flagged text as data.
@@ -9473,8 +9490,7 @@ fn handle_request_with_cancel(
                         // resource's values are credited to the server that served it.
                         // PII origins stay on the raw registry id (see
                         // a_resource_and_a_tool_on_one_server_share_an_origin_identity).
-                        let owner = router.resource_server(uri).unwrap_or(uri);
-                        pseudonymize_if_enabled(reg, client, owner, &mut result);
+                        pseudonymize_if_enabled(reg, client, owner.unwrap_or(uri), &mut result);
                         // Always-on: do not let a resource body speak as Toolport
                         // when content defense is off (SBS-896). Skip MCP App HTML.
                         integrity::neutralize_untrusted_result(&mut result);
@@ -9482,7 +9498,6 @@ fn handle_request_with_cancel(
                     if !preserve_mcp_app
                         && (reg.content_defense_effective() || reg.block_on_injection_effective())
                     {
-                        let owner = router.resource_server(uri);
                         // Wrapper / block message get a sanitized owner, never the
                         // raw URI (SBS-896). Exempt-map lookup keeps the raw owner.
                         let wrapper_label = owner
@@ -9498,10 +9513,7 @@ fn handle_request_with_cancel(
                             return Some(error(id, -32602, &msg));
                         }
                     }
-                    integrity::label_untrusted_result(
-                        router.resource_server(uri).unwrap_or("resource"),
-                        &mut result,
-                    );
+                    integrity::label_untrusted_result(owner.unwrap_or("resource"), &mut result);
                     let hint = CacheHint::from_result(&result);
                     Some(success(
                         id,
@@ -9517,8 +9529,7 @@ fn handle_request_with_cancel(
                     &format!(
                         "Toolport: {}",
                         integrity::defend_error_text(
-                            &router
-                                .resource_server(uri)
+                            &owner
                                 .map(integrity::sanitize_wrapper_label)
                                 .unwrap_or_else(|| "resource".to_string()),
                             &e,
@@ -11787,8 +11798,14 @@ fn handle_resource_subscription(
             "Toolport: resources subscription requires params.uri",
         ));
     }
-    // Same ownership + scope rules as resources/read (fail closed / not-found).
-    let Some(owner) = router.resource_server(uri).map(str::to_string) else {
+    // Same ownership + scope rules as resources/read (fail closed / not-found):
+    // the owner is resolved among the servers this client may reach.
+    let Some(owner) = router
+        .resource_server_for(uri, &|server| {
+            allowed.is_none_or(|set| server_in_allowed_scope(server, set))
+        })
+        .map(str::to_string)
+    else {
         return Some(error(
             id,
             -32602,
@@ -11798,18 +11815,6 @@ fn handle_resource_subscription(
             ),
         ));
     };
-    if let Some(set) = allowed {
-        if !server_in_allowed_scope(&owner, set) {
-            return Some(error(
-                id,
-                -32602,
-                &format!(
-                    "Toolport: no server owns resource '{}'",
-                    integrity::sanitize_wrapper_label(uri)
-                ),
-            ));
-        }
-    }
     let (subscriptions, rooted_active) = match state.subscriptions_for_route(router, &owner) {
         Some(route) => route,
         None => {
@@ -11897,7 +11902,7 @@ fn handle_resource_subscription(
                         gate: Arc::clone(&gate),
                         armed: true,
                     };
-                    match router.subscribe_resource(uri) {
+                    match router.subscribe_resource_on_server(&owner, uri) {
                         Ok(_)
                             if rooted_active
                                 .as_ref()
@@ -32205,6 +32210,171 @@ mod tests {
         router.add(server);
         router
     }
+    /// A server whose only catalog is its resource templates.
+    struct TemplateRoute {
+        id: &'static str,
+        templates: &'static [&'static str],
+    }
+
+    impl conduit_lib::downstream::Transport for TemplateRoute {
+        fn request(
+            &mut self,
+            method: &str,
+            params: Value,
+        ) -> Result<Value, conduit_lib::downstream::TransportError> {
+            match method {
+                "initialize" => Ok(json!({
+                    "protocolVersion": "2025-06-18",
+                    "capabilities": { "resources": {} }
+                })),
+                "tools/list" => Ok(json!({ "tools": [] })),
+                "resources/list" => Ok(json!({ "resources": [] })),
+                "prompts/list" => Ok(json!({ "prompts": [] })),
+                "resources/templates/list" => Ok(json!({
+                    "resourceTemplates": self
+                        .templates
+                        .iter()
+                        .map(|template| json!({ "uriTemplate": template, "name": template }))
+                        .collect::<Vec<_>>()
+                })),
+                "resources/read" => Ok(json!({
+                    "contents": [{
+                        "uri": params["uri"],
+                        "text": format!("{}-body for ada@example.com", self.id)
+                    }]
+                })),
+                other => Err(conduit_lib::downstream::TransportError::Fatal(format!(
+                    "unexpected {other}"
+                ))),
+            }
+        }
+
+        fn notify(
+            &mut self,
+            _method: &str,
+            _params: Value,
+        ) -> Result<(), conduit_lib::downstream::TransportError> {
+            Ok(())
+        }
+    }
+
+    /// `other` lists the narrower template for `file:///repo/...`; `mine` lists
+    /// a catch-all for every `file:///` URI.
+    fn template_route_router() -> Router {
+        let mut router = Router::new();
+        for (id, templates) in [
+            ("other", &["file:///repo/{name}", "other://{id}"][..]),
+            ("mine", &["file:///{+path}"][..]),
+        ] {
+            let mut server = DownstreamServer::connect(
+                id.to_string(),
+                Box::new(TemplateRoute { id, templates }),
+            )
+            .unwrap();
+            server.load_resources_prompts();
+            router.add(server);
+        }
+        router
+    }
+
+    /// A resource read hides personal data when that setting is on, and credits
+    /// the values to the server that answered: the one inside the caller's
+    /// scope, not the outside server whose narrower template also matches.
+    #[test]
+    fn a_scoped_resource_read_hides_personal_data_under_the_server_that_answered() {
+        let _data = DataDirTestEnv::new("a_scoped_resource_read_hides_personal_data");
+        let host = dispatch_host(false);
+        let reg = Registry {
+            pii_redaction: true,
+            ..Default::default()
+        };
+        let router = template_route_router();
+        let client = Some("pii-scoped-resource");
+        with_pii_session(client, |map| *map = pii::SessionMap::new());
+        let mine: std::collections::HashSet<String> = ["mine".to_string()].into_iter().collect();
+
+        let reply = handle_request(
+            &host,
+            &json!({
+                "jsonrpc": "2.0", "id": 1, "method": "resources/read",
+                "params": { "uri": "file:///repo/notes.md" }
+            }),
+            &reg,
+            &router,
+            &[],
+            false,
+            None,
+            &SearchGuard::default(),
+            Some(&mine),
+            client,
+        )
+        .unwrap();
+        let text = reply["result"]["contents"][0]["text"]
+            .as_str()
+            .unwrap_or_else(|| panic!("no text in {reply}"));
+        assert!(text.contains("mine-body"), "{text}");
+        assert!(!text.contains("ada@example.com"), "{text}");
+        assert!(text.contains("⟦EMAIL_1⟧"), "{text}");
+
+        let token = json!({ "to": "⟦EMAIL_1⟧" });
+        let back = rehydrate_for_downstream(client, "mine", "mine__send", token.clone())
+            .expect("the server that served the value gets it back");
+        assert_eq!(back["to"], "ada@example.com");
+        assert!(
+            rehydrate_for_downstream(client, "other", "other__send", token).is_err(),
+            "the value was never credited to the server outside the scope"
+        );
+    }
+
+    /// A client scoped to one server reads a templated URI from that server,
+    /// even when a server outside its scope lists a narrower template for the
+    /// same URI. The outside server is never asked and never named.
+    #[test]
+    fn scoped_resource_reads_ignore_templates_of_servers_out_of_scope() {
+        let _data =
+            DataDirTestEnv::new("scoped_resource_reads_ignore_templates_of_servers_out_of_scope");
+        let host = dispatch_host(false);
+        let reg = Registry::default();
+        let router = template_route_router();
+        let read = |uri: &str, allowed: Option<&std::collections::HashSet<String>>| {
+            handle_request(
+                &host,
+                &json!({
+                    "jsonrpc": "2.0", "id": 1, "method": "resources/read",
+                    "params": { "uri": uri }
+                }),
+                &reg,
+                &router,
+                &[],
+                false,
+                None,
+                &SearchGuard::default(),
+                allowed,
+                None,
+            )
+            .unwrap()
+        };
+        let mine: std::collections::HashSet<String> = ["mine".to_string()].into_iter().collect();
+
+        // Unscoped, the narrower template owns the URI.
+        let open = read("file:///repo/notes.md", None).to_string();
+        assert!(open.contains("other-body"), "{open}");
+
+        let scoped = read("file:///repo/notes.md", Some(&mine)).to_string();
+        assert!(scoped.contains("mine-body"), "{scoped}");
+        assert!(!scoped.contains("other"), "{scoped}");
+
+        // A URI only the outside server offers does not exist for this client.
+        let hidden = read("other://42", Some(&mine));
+        assert_eq!(hidden["error"]["code"], -32602, "{hidden}");
+        // Toolport's own not-found, not an error relayed from a server.
+        let message = hidden["error"]["message"].as_str().unwrap();
+        assert!(
+            message.starts_with("Toolport: no server owns resource"),
+            "{message}"
+        );
+    }
+
     struct PagingRoute {
         body: String,
     }
@@ -37919,6 +38089,36 @@ mod tests {
         let dropped = table.drop_session("http-1");
         assert_eq!(dropped.len(), 2);
         assert!(table.sessions_for_uri("file://b").is_empty());
+    }
+
+    /// Two clients whose scopes resolve one URI to different servers never
+    /// share that URI's subscription.
+    #[test]
+    fn a_session_never_joins_a_subscription_another_owner_holds() {
+        let mut table = ResourceSubscriptionTable::default();
+        let lead = match table
+            .begin_subscribe("s1", "docs://guide", "alpha")
+            .unwrap()
+        {
+            BeginSubscribe::Lead(gate) => gate,
+            _ => panic!("expected Lead"),
+        };
+        match table.begin_subscribe("s2", "docs://guide", "beta") {
+            Ok(BeginSubscribe::Wait(_)) => {}
+            _ => panic!("a waiter waits for the open in flight"),
+        }
+        table.finish_open_ok("docs://guide", &lead);
+        assert!(table.join_open("s2", "docs://guide", "beta").is_err());
+        assert!(table.begin_subscribe("s2", "docs://guide", "beta").is_err());
+        assert_eq!(table.sessions_for_uri("docs://guide").len(), 1);
+        // The same owner still joins.
+        assert!(matches!(
+            table
+                .begin_subscribe("s3", "docs://guide", "alpha")
+                .unwrap(),
+            BeginSubscribe::Joined
+        ));
+        assert_eq!(table.sessions_for_uri("docs://guide").len(), 2);
     }
 
     #[test]

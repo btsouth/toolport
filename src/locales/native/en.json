@@ -1209,5 +1209,7 @@
   "Open the review to check whether this is already in Toolport.": "Open the review to check whether this is already in Toolport.",
   "{value0} is already in Toolport.": "{value0} is already in Toolport.",
   "Paste a setup to review it.": "Paste a setup to review it.",
-  "Left the team, but its access token could not be removed from the keychain: {value1}. It is not used while you are not on a team, and joining again replaces it.": "Left the team, but its access token could not be removed from the keychain: {value1}. It is not used while you are not on a team, and joining again replaces it."
+  "Left the team, but its access token could not be removed from the keychain: {value1}. It is not used while you are not on a team, and joining again replaces it.": "Left the team, but its access token could not be removed from the keychain: {value1}. It is not used while you are not on a team, and joining again replaces it.",
+  "Runs in the folder {folder}": "Runs in the folder {folder}",
+  "{file} changed while Toolport was editing it. Nothing was written. Try again.": "{file} changed while Toolport was editing it. Nothing was written. Try again."
 }

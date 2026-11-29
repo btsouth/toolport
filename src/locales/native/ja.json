@@ -1209,5 +1209,7 @@
   "Open the review to check whether this is already in Toolport.": "レビューを開いて、すでに Toolport にあるか確認してください。",
   "{value0} is already in Toolport.": "{value0} はすでに Toolport にあります。",
   "Paste a setup to review it.": "確認するにはセットアップを貼り付けてください。",
-  "Left the team, but its access token could not be removed from the keychain: {value1}. It is not used while you are not on a team, and joining again replaces it.": "チームから退出しましたが、アクセストークンをキーチェーンから削除できませんでした: {value1}。チームに参加していない間は使われず、再参加すると置き換えられます。"
+  "Left the team, but its access token could not be removed from the keychain: {value1}. It is not used while you are not on a team, and joining again replaces it.": "チームから退出しましたが、アクセストークンをキーチェーンから削除できませんでした: {value1}。チームに参加していない間は使われず、再参加すると置き換えられます。",
+  "Runs in the folder {folder}": "フォルダー {folder} で実行されます",
+  "{file} changed while Toolport was editing it. Nothing was written. Try again.": "Toolport の編集中に {file} が変更されました。何も書き込まれていません。もう一度お試しください。"
 }
