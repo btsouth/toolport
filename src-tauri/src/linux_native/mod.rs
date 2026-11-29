@@ -531,17 +531,23 @@ fn build_window(
         activity_page.attach(&window);
     }
     {
-        // Ctrl+F searches the Skills page when it is open, and the servers list elsewhere;
+        // Ctrl+F searches the Skills page when it is open, and the servers list elsewhere
+        // (switching to it first, as React does);
         // Ctrl+R scans skills again, as in the React app, rechecks servers on
         // the Servers page, as its refresh button's tooltip says, and runs the
         // explicit Clients scan (including saved recovery values) on Clients.
         let find = gtk::gio::SimpleAction::new("find", None);
         let (stack_ref, skills, app_ref) = (stack.clone(), skills_page.clone(), app.clone());
         find.connect_activate(move |_, _| {
-            if stack_ref.visible_child_name().as_deref() == Some("skills") {
-                skills.focus_search();
-            } else {
-                app_ref.activate_action("search-servers", None);
+            match find_target(stack_ref.visible_child_name().as_deref()) {
+                FindTarget::Skills => skills.focus_search(),
+                FindTarget::Servers => {
+                    // The search box is on the servers list. Go there first,
+                    // closing an open server, so the shortcut is never a
+                    // silent no-op from another page.
+                    app_ref.activate_action("show-servers", None);
+                    app_ref.activate_action("search-servers", None);
+                }
             }
         });
         app.add_action(&find);
@@ -1073,9 +1079,10 @@ const NAV_SECTIONS: &[(&str, &str, &str)] = &[
     ),
 ];
 
-/// Number-key order for the fixed sidebar rows. Team is click-only, matching the
-/// React shell's four shortcuts.
-const NAV_SHORTCUTS: &[&str] = &["servers", "clients", "activity", "settings"];
+/// Number-key order for the fixed sidebar rows: the first five of
+/// [`NAV_SECTIONS`], so Ctrl+3 opens the third row. Sync is click-only, matching
+/// the React shell's five shortcuts.
+const NAV_SHORTCUTS: &[&str] = &["servers", "clients", "skills", "activity", "settings"];
 
 /// Whether `target` is drawn as a sidebar row. Team is hidden on an unpaired
 /// install; the dropped top-level views stay reachable by action only.
@@ -2132,6 +2139,99 @@ fn install_server_tools_action(app: &adw::Application, server_page: &ServerPage)
         });
     });
     app.add_action(&tools_action);
+}
+
+/// Where Ctrl+F puts the cursor.
+#[derive(Debug, PartialEq, Eq)]
+enum FindTarget {
+    /// The Skills page's own search.
+    Skills,
+    /// The servers list's search, after switching to that list.
+    Servers,
+}
+
+/// Ctrl+F from the page named `visible`. Only Skills has a search of its own;
+/// every other page, Servers included, uses the servers list's.
+fn find_target(visible: Option<&str>) -> FindTarget {
+    if visible == Some("skills") {
+        FindTarget::Skills
+    } else {
+        FindTarget::Servers
+    }
+}
+
+/// More servers on than this and "Disable all" asks first, as in React.
+const BULK_DISABLE_CONFIRM_MIN: usize = 3;
+
+/// What the bulk Enable all and Disable all entries may do right now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BulkToggle {
+    /// Servers on in the active access set.
+    enabled: usize,
+    total: usize,
+    /// Team servers that stay off until reviewed in Teams.
+    pending_review: usize,
+    /// The search box hides part of the list.
+    searching: bool,
+}
+
+impl BulkToggle {
+    fn of(servers: &[state::ServerView], query: &str) -> Self {
+        Self {
+            enabled: servers.iter().filter(|server| server.enabled).count(),
+            total: servers.len(),
+            pending_review: servers
+                .iter()
+                .filter(|server| server.requires_review)
+                .count(),
+            searching: !query.trim().is_empty(),
+        }
+    }
+
+    /// A bulk change reaches rows a search has hidden, so neither is offered
+    /// while one is typed; nor is a change that would change nothing.
+    fn can_enable(&self) -> bool {
+        !self.searching && self.enabled < self.total
+    }
+
+    fn can_disable(&self) -> bool {
+        !self.searching && self.enabled > 0
+    }
+
+    fn disable_asks_first(&self) -> bool {
+        self.enabled > BULK_DISABLE_CONFIRM_MIN
+    }
+
+    /// Every server still off is a team server awaiting review, so Enable all
+    /// would turn nothing on.
+    fn only_review_left(&self) -> bool {
+        self.pending_review > 0 && self.pending_review == self.total - self.enabled
+    }
+
+    /// Why Enable all did nothing, when [`Self::only_review_left`].
+    fn review_left_message(&self) -> String {
+        if self.pending_review == 1 {
+            crate::i18n::tr("That team server still needs review in Teams.")
+        } else {
+            crate::i18n::trf(
+                "{value1} team servers still need review in Teams.",
+                &[("value1", &self.pending_review.to_string())],
+            )
+        }
+    }
+
+    /// What to say once the bulk change is saved.
+    fn done_message(&self, enable: bool) -> String {
+        match (enable, self.pending_review) {
+            (false, _) => crate::i18n::tr("Disabled all servers"),
+            (true, 0) => crate::i18n::tr("Enabled all servers"),
+            (true, 1) => crate::i18n::tr("Enabled servers. 1 team server still needs review."),
+            (true, pending) => crate::i18n::trf(
+                "Enabled servers. {value1} team servers still need review.",
+                &[("value1", &pending.to_string())],
+            ),
+        }
+    }
 }
 
 // Keep the native navigation widgets and their shared page state together.
@@ -10199,39 +10299,73 @@ fn build_content(
     let enable_all_for_menu = enable_all.clone();
     let disable_all_for_menu = disable_all.clone();
     let page_for_enable_all = server_page.1.clone();
+    let search_for_enable_all = search.clone();
     enable_all.connect_clicked(move |_| {
         let Some(snapshot) = page_for_enable_all.last_snapshot.borrow().clone() else {
             return;
         };
-        let profile_id = snapshot.active_profile_id;
-        run_profile_mutation(
+        let bulk = BulkToggle::of(&snapshot.servers, &search_for_enable_all.text());
+        if !bulk.can_enable() {
+            return;
+        }
+        if bulk.only_review_left() {
+            page_for_enable_all.show_feedback(&bulk.review_left_message(), false);
+            return;
+        }
+        run_bulk_toggle(
             page_for_enable_all.clone(),
-            crate::i18n::msg("Enabled reviewed servers"),
-            move || crate::registry_controller::set_all_enabled(&profile_id, true),
+            snapshot.active_profile_id,
+            true,
+            bulk,
         );
     });
-    // The bulk actions only show once there are servers, as in React.
+    // The bulk actions only show once there are servers, as in React, and are
+    // off while a search hides rows or when they would change nothing.
     let page_for_bulk_menu = server_page.1.clone();
+    let search_for_bulk_menu = search.clone();
     profile_popover.connect_show(move |_| {
-        let any = page_for_bulk_menu
-            .last_snapshot
-            .borrow()
+        let snapshot = page_for_bulk_menu.last_snapshot.borrow();
+        let servers = snapshot
             .as_ref()
-            .is_some_and(|snapshot| !snapshot.servers.is_empty());
-        enable_all_for_menu.set_visible(any);
-        disable_all_for_menu.set_visible(any);
+            .map(|snapshot| snapshot.servers.as_slice())
+            .unwrap_or_default();
+        let bulk = BulkToggle::of(servers, &search_for_bulk_menu.text());
+        let why_off = bulk
+            .searching
+            .then(|| crate::i18n::tr("Clear the search to enable or disable all servers"));
+        for (button, allowed) in [
+            (&enable_all_for_menu, bulk.can_enable()),
+            (&disable_all_for_menu, bulk.can_disable()),
+        ] {
+            button.set_visible(bulk.total > 0);
+            button.set_sensitive(allowed);
+            button.set_tooltip_text(why_off.as_deref());
+        }
     });
     let page_for_disable_all = server_page.1.clone();
+    let search_for_disable_all = search.clone();
     disable_all.connect_clicked(move |_| {
         let Some(snapshot) = page_for_disable_all.last_snapshot.borrow().clone() else {
             return;
         };
-        let profile_id = snapshot.active_profile_id;
-        run_profile_mutation(
-            page_for_disable_all.clone(),
-            crate::i18n::msg("Disabled all servers"),
-            move || crate::registry_controller::set_all_enabled(&profile_id, false),
-        );
+        let bulk = BulkToggle::of(&snapshot.servers, &search_for_disable_all.text());
+        if !bulk.can_disable() {
+            return;
+        }
+        if bulk.disable_asks_first() {
+            confirm_disable_all(
+                page_for_disable_all.clone(),
+                snapshot.active_profile_id,
+                bulk,
+            );
+        } else {
+            run_bulk_toggle(
+                page_for_disable_all.clone(),
+                snapshot.active_profile_id,
+                false,
+                bulk,
+            );
+        }
     });
     (server_page.0, server_page.1, approval_page)
 }
@@ -11330,6 +11464,69 @@ fn setup_import_target(item: &crate::sharing_controller::SetupImportItem) -> Str
             .map(crate::registry::redact_url_userinfo)
             .unwrap_or_else(|| crate::i18n::tr("No launch target").to_string())
     )
+}
+
+/// Turn every server in the access set on or off, then say what happened.
+fn run_bulk_toggle(page: ServerPage, profile_id: String, enable: bool, bulk: BulkToggle) {
+    gtk::glib::spawn_future_local(async move {
+        let result = gtk::gio::spawn_blocking(move || {
+            crate::registry_controller::set_all_enabled(&profile_id, enable)
+        })
+        .await;
+        match result {
+            Ok(Ok(registry)) => {
+                page.render(state::RegistryState::Ready(
+                    state::RegistrySnapshot::from_registry(registry),
+                ));
+                page.show_confirmation(&bulk.done_message(enable));
+            }
+            Ok(Err(error)) => page.restore_after_error(&crate::i18n::trf(
+                "Server update failed: {value0}",
+                &[("value0", &error.to_string())],
+            )),
+            Err(_) => {
+                page.restore_after_error(&crate::i18n::tr("Server update stopped unexpectedly"))
+            }
+        }
+    });
+}
+
+/// Turning off more than a few servers at once asks first: every client loses
+/// its tools until they are turned back on.
+fn confirm_disable_all(page: ServerPage, profile_id: String, bulk: BulkToggle) {
+    let Some(parent) = page.app.active_window() else {
+        return;
+    };
+    let count = bulk.enabled.to_string();
+    #[allow(deprecated)]
+    let dialog = adw::MessageDialog::new(
+        Some(&parent),
+        Some(&crate::i18n::tr("Disable all servers?")),
+        Some(&crate::i18n::trf(
+            "This turns off all {value1} servers for every client. Clients will lose their tools until you re-enable them.",
+            &[("value1", &count)],
+        )),
+    );
+    l10n::bind_dialog_heading(&dialog, "Disable all servers?");
+    l10n::bind_formatted_dialog_body(
+        &dialog,
+        "This turns off all {value1} servers for every client. Clients will lose their tools until you re-enable them.",
+        &[("value1", &count)],
+    );
+    dialog.add_response("cancel", &crate::i18n::tr("Cancel"));
+    l10n::bind_dialog_response(&dialog, "cancel", "Cancel");
+    dialog.add_response("disable", &crate::i18n::tr("Disable all"));
+    l10n::bind_dialog_response(&dialog, "disable", "Disable all");
+    dialog.set_close_response("cancel");
+    dialog.set_default_response(Some("cancel"));
+    dialog.set_response_appearance("disable", adw::ResponseAppearance::Destructive);
+    dialog.connect_response(None, move |dialog, response| {
+        dialog.close();
+        if response == "disable" {
+            run_bulk_toggle(page.clone(), profile_id.clone(), false, bulk);
+        }
+    });
+    dialog.present();
 }
 
 fn run_profile_mutation(
@@ -12503,11 +12700,11 @@ fn server_actions(server: &state::ServerView, page: ServerPage, include_details:
         actions.append(&tools);
     }
 
+    // An admin manages a team server centrally: a member can sign it in and
+    // use it, but not edit, duplicate or remove it. The controller refuses too.
+    let editable = server_is_editable(server);
     let edit = action_menu_button(crate::i18n::msg("Edit"), "document-edit-symbolic");
-    edit.set_sensitive(matches!(
-        server.transport_id.as_str(),
-        "stdio" | "http" | "sse"
-    ));
+    edit.set_sensitive(editable);
     let server_for_edit = server.clone();
     let page_for_edit = page.clone();
     edit.connect_clicked(move |_| {
@@ -12528,10 +12725,7 @@ fn server_actions(server: &state::ServerView, page: ServerPage, include_details:
         &duplicate,
         "Add another account: a new entry with the same connection, named separately",
     );
-    duplicate.set_sensitive(matches!(
-        server.transport_id.as_str(),
-        "stdio" | "http" | "sse"
-    ));
+    duplicate.set_sensitive(editable);
     let server_for_duplicate = server.clone();
     let page_for_duplicate = page.clone();
     duplicate.connect_clicked(move |_| {
@@ -12566,13 +12760,33 @@ fn server_actions(server: &state::ServerView, page: ServerPage, include_details:
 
     let remove = action_menu_button(crate::i18n::msg("Remove"), "user-trash-symbolic");
     remove.add_css_class("toolport-destructive");
+    remove.set_sensitive(!server.team_managed);
     let server_id = server.id.clone();
     let server_name = server.name.clone();
     remove.connect_clicked(move |_| {
         confirm_remove_server(&server_id, &server_name, page.clone());
     });
     actions.append(&remove);
+    if server.team_managed {
+        // Why three of the entries above are off.
+        let managed = l10n::label(crate::registry_controller::TEAM_MANAGED);
+        managed.set_xalign(0.0);
+        managed.set_wrap(true);
+        managed.set_max_width_chars(28);
+        managed.set_margin_top(4);
+        managed.set_margin_start(6);
+        managed.set_margin_end(6);
+        managed.add_css_class("toolport-muted");
+        managed.add_css_class("caption");
+        actions.append(&managed);
+    }
     actions
+}
+
+/// Whether Edit and Duplicate apply to this server: a transport the editor
+/// knows, and not a server the team manages.
+fn server_is_editable(server: &state::ServerView) -> bool {
+    !server.team_managed && matches!(server.transport_id.as_str(), "stdio" | "http" | "sse")
 }
 
 /// The one-line explanation of a live auth probe, shown above the credential
@@ -21449,11 +21663,109 @@ mod tests {
     }
 
     #[test]
-    fn sidebar_shortcuts_number_only_the_fixed_views() {
+    fn find_shortcut_goes_to_the_servers_search_from_every_page_but_skills() {
+        use super::FindTarget;
+        assert_eq!(super::find_target(Some("skills")), FindTarget::Skills);
+        for page in [
+            "servers", "clients", "activity", "catalog", "teams", "settings",
+        ] {
+            assert_eq!(
+                super::find_target(Some(page)),
+                FindTarget::Servers,
+                "{page}"
+            );
+        }
+        assert_eq!(super::find_target(None), FindTarget::Servers);
+    }
+
+    #[test]
+    fn bulk_toggles_are_guarded_like_the_react_shell() {
+        use super::BulkToggle;
+        let servers = |on: usize, off: usize, review: usize| {
+            let mut list = Vec::new();
+            for index in 0..on + off + review {
+                let mut view = server(&format!("s{index}"), "stdio");
+                view.enabled = index < on;
+                view.requires_review = index >= on + off;
+                list.push(view);
+            }
+            list
+        };
+
+        // Nothing to do in one direction.
+        let all_on = BulkToggle::of(&servers(3, 0, 0), "");
+        assert!(!all_on.can_enable() && all_on.can_disable());
+        let all_off = BulkToggle::of(&servers(0, 2, 0), "");
+        assert!(all_off.can_enable() && !all_off.can_disable());
+        let none = BulkToggle::of(&[], "");
+        assert!(!none.can_enable() && !none.can_disable());
+
+        // A search hides rows a bulk change would still reach.
+        let searching = BulkToggle::of(&servers(2, 2, 0), " git ");
+        assert!(searching.searching);
+        assert!(!searching.can_enable() && !searching.can_disable());
+        let blank = BulkToggle::of(&servers(2, 2, 0), "   ");
+        assert!(blank.can_enable() && blank.can_disable());
+
+        // More than three on asks first; three or fewer does not.
+        assert!(!BulkToggle::of(&servers(3, 0, 0), "").disable_asks_first());
+        assert!(BulkToggle::of(&servers(4, 0, 0), "").disable_asks_first());
+
+        // Team servers awaiting review stay off and are reported.
+        let only_review = BulkToggle::of(&servers(1, 0, 2), "");
+        assert!(only_review.only_review_left());
+        assert_eq!(
+            only_review.review_left_message(),
+            "2 team servers still need review in Teams."
+        );
+        assert_eq!(
+            BulkToggle::of(&servers(1, 0, 1), "").review_left_message(),
+            "That team server still needs review in Teams."
+        );
+        let mixed = BulkToggle::of(&servers(1, 2, 2), "");
+        assert!(!mixed.only_review_left());
+        assert_eq!(
+            mixed.done_message(true),
+            "Enabled servers. 2 team servers still need review."
+        );
+        assert_eq!(
+            BulkToggle::of(&servers(1, 2, 1), "").done_message(true),
+            "Enabled servers. 1 team server still needs review."
+        );
+        let plain = BulkToggle::of(&servers(1, 2, 0), "");
+        assert!(!plain.only_review_left());
+        assert_eq!(plain.done_message(true), "Enabled all servers");
+        assert_eq!(plain.done_message(false), "Disabled all servers");
+        assert_eq!(mixed.done_message(false), "Disabled all servers");
+    }
+
+    #[test]
+    fn team_managed_servers_cannot_be_edited_or_duplicated() {
+        let mut view = server("Team server", "stdio");
+        assert!(super::server_is_editable(&view));
+        view.team_managed = true;
+        assert!(!super::server_is_editable(&view));
+        let mut odd = server("Odd transport", "websocket");
+        odd.transport_id = "websocket".into();
+        assert!(!super::server_is_editable(&odd));
+        odd.team_managed = true;
+        assert!(!super::server_is_editable(&odd));
+    }
+
+    /// Skills sits third in the sidebar. It had no number key, and Ctrl+3 and
+    /// Ctrl+4 opened the rows below the ones they sat beside.
+    #[test]
+    fn sidebar_shortcuts_number_the_fixed_views_in_sidebar_order() {
         assert_eq!(
             super::NAV_SHORTCUTS,
-            ["servers", "clients", "activity", "settings"].as_slice()
+            ["servers", "clients", "skills", "activity", "settings"].as_slice()
         );
+        let sidebar = super::NAV_SECTIONS
+            .iter()
+            .map(|(target, _, _)| *target)
+            .take(super::NAV_SHORTCUTS.len())
+            .collect::<Vec<_>>();
+        assert_eq!(super::NAV_SHORTCUTS, sidebar.as_slice());
     }
 
     #[test]
@@ -22551,6 +22863,7 @@ mod tests {
             enabled: false,
             requires_review: false,
             team_route_removed: false,
+            team_managed: false,
             probe_fingerprint: 1,
         };
         let pump = || {
@@ -24177,6 +24490,7 @@ mod tests {
             enabled: true,
             requires_review: false,
             team_route_removed: false,
+            team_managed: false,
             probe_fingerprint: 0,
         }
     }

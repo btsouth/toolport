@@ -768,6 +768,9 @@ pub(super) struct ServerView {
     pub(super) enabled: bool,
     pub(super) requires_review: bool,
     pub(super) team_route_removed: bool,
+    /// An admin manages this server for the team: a member cannot edit,
+    /// duplicate or remove it here.
+    pub(super) team_managed: bool,
     /// Changes whenever anything a probe reads from the registry entry does.
     pub(super) probe_fingerprint: u64,
 }
@@ -954,6 +957,7 @@ impl RegistrySnapshot {
                     team_route_removed: !enabled
                         && server.unknown_fields.get("teamRouteRemoved")
                             == Some(&serde_json::json!(true)),
+                    team_managed: crate::registry_controller::team_managed(&registry, server),
                     probe_fingerprint: probe_fingerprint(server),
                 }
             })
@@ -1508,6 +1512,7 @@ pub(super) mod tests {
                     enabled: false,
                     requires_review: false,
                     team_route_removed: false,
+                    team_managed: false,
                     probe_fingerprint: fingerprints[0],
                 },
                 ServerView {
@@ -1531,6 +1536,7 @@ pub(super) mod tests {
                     enabled: true,
                     requires_review: false,
                     team_route_removed: false,
+                    team_managed: false,
                     probe_fingerprint: fingerprints[1],
                 },
             ]
