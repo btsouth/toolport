@@ -113,12 +113,15 @@ fn read_revision(path: &Path) -> Result<Revision, String> {
 }
 
 fn sibling(dest: &Path) -> PathBuf {
-    PathBuf::from(format!(
-        "{}.{}.{}.conduit-tmp",
-        dest.display(),
+    // Appended as an OsString: `display()` replaces bytes that are not UTF-8,
+    // which would name a file in a directory that may not exist.
+    let mut path = dest.as_os_str().to_owned();
+    path.push(format!(
+        ".{}.{}.conduit-tmp",
         std::process::id(),
         ATOMIC_WRITE_SEQ.fetch_add(1, Ordering::Relaxed)
-    ))
+    ));
+    PathBuf::from(path)
 }
 
 /// Retry `op` while it fails the way Windows fails a file operation another process
@@ -773,6 +776,27 @@ mod tests {
             FORCE_NO_RENAME.with(|slot| slot.set(false));
             FORCE_CLEANUP_ERROR.with(|slot| slot.set(false));
         }
+    }
+    // Linux only: macOS and Windows refuse a file name that is not Unicode.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_folder_name_that_is_not_utf8_keeps_its_temp_file_beside_the_config() {
+        use std::os::unix::ffi::OsStrExt;
+        let root = std::env::temp_dir().join(format!(
+            "toolport-client-bytes-{}-{}",
+            std::process::id(),
+            ATOMIC_WRITE_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let dir = root.join(std::ffi::OsStr::from_bytes(b"caf\xe9"));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+        fs::write(&path, "original").unwrap();
+        assert_eq!(sibling(&path).parent(), Some(dir.as_path()));
+        let revision = read(&path).unwrap();
+        commit(&path, &revision, Some("updated")).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "updated");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1, "temp files remain");
+        fs::remove_dir_all(root).unwrap();
     }
     #[test]
     fn transient_failures_are_retried_while_the_file_is_unchanged() {

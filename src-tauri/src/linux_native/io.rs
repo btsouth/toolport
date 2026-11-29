@@ -170,8 +170,13 @@ impl<T: Send + 'static> SnapshotReader<T> {
                 if reader.generation.get() != generation {
                     continue;
                 }
-                if let Ok(value) = result {
-                    (reader.render)(value);
+                match result {
+                    Ok(value) => (reader.render)(value),
+                    // The read panicked. The view keeps what it shows and the next
+                    // refresh reads again; say so, since nothing else will.
+                    Err(_) => eprintln!(
+                        "toolport-gtk: a background read failed; keeping the current view"
+                    ),
                 }
                 break;
             }
@@ -203,28 +208,44 @@ pub(super) fn watch_data(
             .ok()
     });
     if let Some(monitor) = monitor {
-        let callback = changed.clone();
-        let pending = Rc::new(Cell::new(false));
+        let closed = Rc::new(Cell::new(false));
+        let notify = debounced(closed.clone(), changed.clone());
         monitor.connect_changed(move |_, file, other, _| {
             let relevant = [Some(file), other].into_iter().flatten().any(|file| {
                 file.basename()
                     .is_some_and(|name| matches(&name.to_string_lossy()))
             });
-            if !relevant || pending.replace(true) {
-                return;
+            if relevant {
+                notify();
             }
-            let callback = callback.clone();
-            let pending = pending.clone();
-            gtk::glib::timeout_add_local_once(std::time::Duration::from_millis(100), move || {
-                pending.set(false);
-                callback();
-            });
         });
         on_window_closed(window, move || {
+            closed.set(true);
             monitor.cancel();
         });
     } else {
         start_fallback_poll(window, fallback_seconds, hidden_alerts, changed);
+    }
+}
+
+/// Collapse a burst of calls into one `callback` 100ms after the first. Once
+/// `closed` is set nothing runs, including a call that was already waiting:
+/// cancelling a file monitor does not cancel a timer it started.
+fn debounced(closed: Rc<Cell<bool>>, callback: Rc<dyn Fn()>) -> impl Fn() {
+    let pending = Rc::new(Cell::new(false));
+    move || {
+        if closed.get() || pending.replace(true) {
+            return;
+        }
+        let closed = closed.clone();
+        let callback = callback.clone();
+        let pending = pending.clone();
+        gtk::glib::timeout_add_local_once(std::time::Duration::from_millis(100), move || {
+            pending.set(false);
+            if !closed.get() {
+                callback();
+            }
+        });
     }
 }
 
@@ -414,6 +435,78 @@ mod tests {
             })
             .unwrap();
     }
+    #[test]
+    fn a_read_that_panics_leaves_the_reader_ready_for_the_next_refresh() {
+        let context = gtk::glib::MainContext::new();
+        context
+            .with_thread_default(|| {
+                context.block_on(async {
+                    let calls = Arc::new(AtomicUsize::new(0));
+                    let worker_calls = calls.clone();
+                    let rendered = Rc::new(std::cell::RefCell::new(Vec::new()));
+                    let result = rendered.clone();
+                    let reader = SnapshotReader::new(
+                        move || {
+                            let call = worker_calls.fetch_add(1, Ordering::SeqCst) + 1;
+                            assert!(call != 1, "injected read failure");
+                            call
+                        },
+                        move |value| result.borrow_mut().push(value),
+                    );
+                    reader.refresh();
+                    while reader.running.get() {
+                        gtk::glib::timeout_future(std::time::Duration::from_millis(5)).await;
+                    }
+                    assert_eq!(calls.load(Ordering::SeqCst), 1);
+                    assert!(
+                        rendered.borrow().is_empty(),
+                        "a failed read renders nothing"
+                    );
+                    reader.refresh();
+                    while reader.running.get() {
+                        gtk::glib::timeout_future(std::time::Duration::from_millis(5)).await;
+                    }
+                    assert_eq!(*rendered.borrow(), [2], "the next refresh reads again");
+                })
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn debounced_changes_coalesce_and_stop_when_the_window_closes() {
+        let context = gtk::glib::MainContext::new();
+        context
+            .with_thread_default(|| {
+                context.block_on(async {
+                    let count = Rc::new(Cell::new(0));
+                    let counted = count.clone();
+                    let closed = Rc::new(Cell::new(false));
+                    let notify = debounced(
+                        closed.clone(),
+                        Rc::new(move || counted.set(counted.get() + 1)),
+                    );
+                    let wait = || gtk::glib::timeout_future(std::time::Duration::from_millis(250));
+                    for _ in 0..5 {
+                        notify();
+                    }
+                    assert_eq!(count.get(), 0, "a change is delivered after the delay");
+                    wait().await;
+                    assert_eq!(count.get(), 1, "a burst is one change");
+                    notify();
+                    wait().await;
+                    assert_eq!(count.get(), 2, "a later change is delivered again");
+                    // Closed while a change is waiting: its timer must not deliver it.
+                    notify();
+                    closed.set(true);
+                    wait().await;
+                    notify();
+                    wait().await;
+                    assert_eq!(count.get(), 2, "nothing runs after the window closed");
+                })
+            })
+            .unwrap();
+    }
+
     #[test]
     #[ignore = "requires an isolated GTK desktop; run in omabox"]
     fn mapped_timers_stop_and_store_replacements_arrive_while_hidden() {

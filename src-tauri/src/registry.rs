@@ -5324,13 +5324,26 @@ fn looks_secret(arg: &str, bare: BareNeedles) -> bool {
         }
     }
     // A connection URI with embedded userinfo: scheme://user:pass@host/...
-    if let Some((_, rest)) = arg.split_once("://") {
-        let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
-        if authority.contains('@') {
-            return true;
+    url_authorities(arg).any(|authority| arg[authority].contains('@'))
+}
+
+/// The authority of every URL in `text`: what follows each `://`, up to the
+/// first `/`, `?` or `#`. A value can hold more than one URL (a list, a JSON
+/// body logged on one line), and the credentials may be in any of them.
+fn url_authorities(text: &str) -> impl Iterator<Item = std::ops::Range<usize>> + '_ {
+    let mut from = 0;
+    std::iter::from_fn(move || {
+        let start = from + text[from..].find("://")? + 3;
+        let tail = &text[start..];
+        let mut end = tail.find(['/', '?', '#']).unwrap_or(tail.len());
+        // `a.example,https://b.example`: the slash found belongs to the next URL.
+        // Stop before its `://` so that URL is seen too.
+        if tail[..end].ends_with(':') && tail[end..].starts_with("//") {
+            end -= 1;
         }
-    }
-    false
+        from = start + end;
+        Some(start..start + end)
+    })
 }
 
 /// True when `arg` is a flag whose value is a credential (`--header`, `-H`,
@@ -5590,15 +5603,17 @@ fn looks_like_a_credential(run: &str) -> bool {
 /// string surgery (no URL-crate dependency): only the span between `://` and the
 /// first `/?#` is touched, and ANY `@` there is treated as a userinfo separator.
 pub(crate) fn redact_url_userinfo(url: &str) -> String {
-    let Some((scheme, rest)) = url.split_once("://") else {
-        return url.to_string();
-    };
-    let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let (authority, tail) = rest.split_at(auth_end);
-    match authority.rsplit_once('@') {
-        Some((_userinfo, host)) => format!("{scheme}://<redacted>@{host}{tail}"),
-        None => url.to_string(),
+    let mut out = String::with_capacity(url.len());
+    let mut copied = 0;
+    for authority in url_authorities(url) {
+        if let Some((userinfo, _host)) = url[authority.clone()].rsplit_once('@') {
+            out.push_str(&url[copied..authority.start]);
+            out.push_str("<redacted>");
+            copied = authority.start + userinfo.len();
+        }
     }
+    out.push_str(&url[copied..]);
+    out
 }
 
 #[cfg(test)]
@@ -5700,6 +5715,41 @@ pub(crate) mod tests {
         assert!(save_to(&path, &reg).is_err());
         assert!(!path.exists());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn url_userinfo_is_redacted_in_every_url_of_a_value() {
+        assert_eq!(
+            redact_url_userinfo("https://a.example/x,https://user:s3cr3t@b.example/y"),
+            "https://a.example/x,https://<redacted>@b.example/y"
+        );
+        // No path on the first URL: its authority runs up to the next scheme.
+        assert_eq!(
+            redact_url_userinfo("https://a.example,https://user:s3cr3t@b.example"),
+            "https://a.example,https://<redacted>@b.example"
+        );
+        assert_eq!(
+            redact_url_userinfo(
+                r#"{"a":"https://u1:p1@a.example/","b":"postgres://u2:p2@db.example/x"}"#
+            ),
+            r#"{"a":"https://<redacted>@a.example/","b":"postgres://<redacted>@db.example/x"}"#
+        );
+        assert_eq!(
+            redact_url_userinfo("https://a.example/x https://b.example/y?to=u@v"),
+            "https://a.example/x https://b.example/y?to=u@v"
+        );
+        assert!(arg_looks_secret(
+            "https://a.example/x,https://user:s3cr3t@b.example/y"
+        ));
+        assert!(arg_looks_secret(
+            "https://a.example,https://user:s3cr3t@b.example"
+        ));
+        assert!(!arg_looks_secret(
+            "https://a.example/x,https://b.example/y?to=u@v"
+        ));
+        let logged =
+            redact_secret_text("tried https://a.example/x,https://user:s3cr3t@b.example/y");
+        assert!(!logged.contains("s3cr3t"), "{logged}");
     }
 
     /// SBS-890: an error body is the downstream server's own words. It has been

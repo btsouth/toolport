@@ -1518,8 +1518,18 @@ pub fn merge(
             }
         }
     }
+    // Keep the remote's own order and append new servers after it. The caller
+    // publishes whenever the merged config differs from the remote, so a
+    // reordered but otherwise equal list would be sent back on every sync.
+    let mut ordered = Vec::with_capacity(servers.len());
+    for row in remote["servers"].as_array().into_iter().flatten() {
+        if let Some(server) = row["id"].as_str().and_then(|id| servers.remove(id)) {
+            ordered.push(server);
+        }
+    }
+    ordered.extend(servers.into_values());
     let mut config = remote.clone();
-    config["servers"] = json!(servers.into_values().collect::<Vec<_>>());
+    config["servers"] = json!(ordered);
     Ok((config, conflicts))
 }
 pub(crate) fn command_identity(v: &Value) -> Value {
@@ -4643,6 +4653,47 @@ mod tests {
         );
         assert!(!wire.to_string().contains("Private"));
         assert!(!wire.to_string().contains("memberSecretRefs"));
+    }
+    #[test]
+    fn merge_keeps_the_remote_server_order() {
+        // A remote list that is not in id order must come back unchanged, or the
+        // publish check sees a difference and sends it on every sync.
+        let remote = config(vec![http("b"), http("a")]);
+        assert_eq!(merge(&remote, &BTreeMap::new()).unwrap().0, remote);
+        let mut st = SyncState::default();
+        assert_eq!(prepare_publication(&mut st, &remote).unwrap(), remote);
+        // An edit stays in place, a delete leaves the rest in order and a new
+        // server goes last.
+        let mut edited = http("b");
+        edited["name"] = json!("Edited");
+        let pending = BTreeMap::from([
+            (
+                "b".to_string(),
+                Mutation {
+                    before: Some(http("b")),
+                    after: Some(edited.clone()),
+                    ..Default::default()
+                },
+            ),
+            (
+                "0-new".to_string(),
+                Mutation {
+                    after: Some(http("0-new")),
+                    ..Default::default()
+                },
+            ),
+        ]);
+        let (merged, conflicts) =
+            merge(&config(vec![http("c"), http("b"), http("a")]), &pending).unwrap();
+        assert!(conflicts.is_empty());
+        let ids: Vec<_> = merged["servers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|server| server["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, ["c", "b", "a", "0-new"]);
+        assert_eq!(merged["servers"][1]["name"], "Edited");
     }
     #[test]
     fn concurrent_edits_and_edit_delete_conflict_but_other_servers_merge() {

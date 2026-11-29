@@ -8645,8 +8645,8 @@ fn handle_request_with_cancel(
         "initialize" => {
             // Every transport, not just HTTP: a stdio client that re-handshakes on the
             // same process would otherwise carry the previous conversation's pseudonym
-            // map forward (SBS-605). Idempotent, so the HTTP path clearing it earlier
-            // costs nothing.
+            // map forward (SBS-605). Over HTTP the session is active by now, so this
+            // clears that session's map and nothing else.
             clear_pii_session(client);
             let requested = req
                 .get("params")
@@ -19453,6 +19453,29 @@ impl HttpOut {
     }
 }
 
+/// Read a request body, or the response that refuses it. A body that failed to
+/// arrive or is not UTF-8 must not reach a handler as whatever was read so far:
+/// `POST /{tool}` runs a tool with no arguments when its body is empty.
+#[allow(clippy::result_large_err)]
+fn read_http_body(reader: impl Read, limit: u64) -> Result<String, HttpOut> {
+    let mut body = String::new();
+    match reader.take(limit).read_to_string(&mut body) {
+        Ok(_) => Ok(body),
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+            ) =>
+        {
+            Err(HttpOut::json_err(408, "timed out reading the request body"))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
+            Err(HttpOut::json_err(400, "request body is not valid UTF-8"))
+        }
+        Err(_) => Err(HttpOut::json_err(400, "could not read the request body")),
+    }
+}
+
 /// Touch / validate an existing MCP session. Returns Ok((id, session)) or an HttpOut error.
 // Return the complete HTTP rejection directly to the transport handler.
 #[allow(clippy::result_large_err)]
@@ -19811,12 +19834,10 @@ fn handle_mcp_http(
             let method_name = req_obj.get("method").and_then(|m| m.as_str()).unwrap_or("");
             let has_id = req_obj.contains_key("id");
             let is_initialize = method_name == "initialize";
-            if is_initialize {
-                // A fresh handshake is a fresh conversation. Carrying the previous
-                // one's pseudonym map forward is the cross-conversation half of
-                // SBS-605.
-                clear_pii_session(session_owner.map(|o| o.identity.as_str()));
-            }
+            // The `initialize` handler clears this conversation's pseudonym map once
+            // the request is validated and its session is active. Clearing here ran
+            // before both, so it emptied the sessionless scope of the client
+            // identity instead, even for a handshake that was then refused.
             let is_modern = modern_http_request(&req, headers);
             if is_modern {
                 if let Err(out) = validate_modern_http_headers(&req, headers) {
@@ -22951,18 +22972,20 @@ fn handle_connection(
     } else {
         match scope {
             None => HttpOut::json_err(401, "missing or invalid bearer token"),
-            Some(allowed) => {
-                let mut body = String::new();
-                if method == "POST" || method == "DELETE" {
-                    let _ = request
-                        .as_reader()
-                        .take(if state.daemon_mode.load(Ordering::SeqCst) {
-                            MAX_DAEMON_HTTP_BODY
-                        } else {
-                            MAX_HTTP_BODY
-                        })
-                        .read_to_string(&mut body);
-                }
+            Some(allowed) => 'respond: {
+                let body = if method == "POST" || method == "DELETE" {
+                    let limit = if state.daemon_mode.load(Ordering::SeqCst) {
+                        MAX_DAEMON_HTTP_BODY
+                    } else {
+                        MAX_HTTP_BODY
+                    };
+                    match read_http_body(request.as_reader(), limit) {
+                        Ok(body) => body,
+                        Err(out) => break 'respond out,
+                    }
+                } else {
+                    String::new()
+                };
                 let connection_cancel = request.remote_addr().and_then(|peer| {
                     http_connection_cancellations()
                         .lock()
@@ -23273,7 +23296,19 @@ fn parse_args(args: &[String]) -> ArgAction {
             return ArgAction::Unknown(arg.clone());
         }
     }
+    if let Some(port) = invalid_http_port(args) {
+        return ArgAction::Unknown(format!("--http {port} (not a port from 0 to 65535)"));
+    }
     ArgAction::Run
+}
+
+/// The value after `--http` when it is a number that is not a port. `http_port`
+/// would otherwise ignore it and listen on the default port instead of the one
+/// asked for. Other positionals keep running, as [`parse_args`] promises.
+fn invalid_http_port(args: &[String]) -> Option<&str> {
+    let value = args.get(args.iter().position(|arg| arg == "--http")? + 1)?;
+    (value.starts_with(|c: char| c.is_ascii_digit()) && value.parse::<u16>().is_err())
+        .then_some(value.as_str())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -35570,6 +35605,90 @@ mod tests {
         );
         assert_eq!(out.status, 404, "body={}", out.body);
         assert!(state.resource_subs.lock().unwrap().by_session.is_empty());
+    }
+
+    #[test]
+    fn mcp_http_reinitialize_clears_its_own_session_and_no_other_scope() {
+        let _data = DataDirTestEnv::new("mcp_http_reinitialize_clears_its_own_session");
+        let state = http_state(true);
+        let search = SearchGuard::default();
+        let identity = "client:pii-reinitialize";
+        let owner = test_caller(identity, Some(&["github"][..]));
+        let initialize = |session: Option<&str>| {
+            handle_http(
+                &state,
+                &search,
+                "POST",
+                "/mcp",
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": { "protocolVersion": "2025-06-18", "capabilities": {} }
+                })
+                .to_string(),
+                session,
+                None,
+                None,
+                Some(&owner),
+            )
+        };
+        let first = initialize(None);
+        assert_eq!(first.status, 200, "body={}", first.body);
+        let sid = mcp_session_of(&first);
+        let seed = |map: &mut pii::SessionMap| {
+            *map = pii::SessionMap::new();
+            map.pseudonymize("crm", "ada@example.com");
+        };
+        // The sessionless scope of the same identity, which stateless requests use.
+        with_pii_session(Some(identity), seed);
+        {
+            let _session = McpSessionGuard::enter(Some(sid.clone()));
+            with_pii_session(Some(identity), seed);
+        }
+
+        let again = initialize(Some(&sid));
+        assert_eq!(again.status, 200, "body={}", again.body);
+        assert_eq!(mcp_session_of(&again), sid);
+        {
+            let _session = McpSessionGuard::enter(Some(sid.clone()));
+            assert!(
+                with_pii_session(Some(identity), |map| map.is_empty()),
+                "a new handshake on a session starts with an empty map"
+            );
+        }
+        assert!(
+            with_pii_session(Some(identity), |map| !map.is_empty()),
+            "a session handshake must not clear the client's sessionless scope"
+        );
+        clear_pii_session(Some(identity));
+    }
+
+    #[test]
+    fn http_body_read_failures_are_refused_instead_of_read_as_empty() {
+        struct Failing(std::io::ErrorKind);
+        impl Read for Failing {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                Err(self.0.into())
+            }
+        }
+        let status = |result: Result<String, HttpOut>| result.map_err(|out| out.status);
+        assert_eq!(
+            status(read_http_body(&b"{\"a\":1}"[..], 1024)),
+            Ok("{\"a\":1}".to_string())
+        );
+        assert_eq!(status(read_http_body(&b""[..], 1024)), Ok(String::new()));
+        assert_eq!(status(read_http_body(&[0xff_u8, 0xfe][..], 1024)), Err(400));
+        for (kind, expected) in [
+            (std::io::ErrorKind::TimedOut, 408),
+            (std::io::ErrorKind::WouldBlock, 408),
+            (std::io::ErrorKind::ConnectionReset, 400),
+        ] {
+            assert_eq!(status(read_http_body(Failing(kind), 1024)), Err(expected));
+        }
+        // A body cut off part way is an error too, not the part that arrived.
+        let cut = (&b"{\"a\":"[..]).chain(Failing(std::io::ErrorKind::UnexpectedEof));
+        assert_eq!(status(read_http_body(cut, 1024)), Err(400));
     }
 
     #[test]
@@ -48579,6 +48698,26 @@ mod tests {
         let decision: serde_json::Value =
             serde_json::from_str(&conduit_lib::guard_cleanup::no_op_allow()).unwrap();
         assert_eq!(decision["permission"], "allow");
+    }
+
+    #[test]
+    fn parse_args_rejects_a_number_after_http_that_is_not_a_port() {
+        let http = |value: &str| parse_args(&["--http".to_string(), value.to_string()]);
+        for value in ["65536", "99999999999", "9000x"] {
+            match http(value) {
+                ArgAction::Unknown(message) => assert!(message.contains(value), "{message}"),
+                other => panic!("--http {value} must be refused, got {other:?}"),
+            }
+        }
+        for value in ["0", "8765", "65535", "registry.json", "--insecure-loopback"] {
+            assert_eq!(http(value), ArgAction::Run, "--http {value}");
+        }
+        assert_eq!(parse_args(&["--http".to_string()]), ArgAction::Run);
+        // Only the value right after the flag is its port.
+        assert_eq!(
+            parse_args(&["65536".to_string(), "--http".to_string()]),
+            ArgAction::Run
+        );
     }
 
     #[test]

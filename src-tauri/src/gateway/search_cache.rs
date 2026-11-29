@@ -445,12 +445,21 @@ mod tests {
         let count = attempts.clone();
         let (failed, failure) = std::sync::mpsc::channel();
         let (release, resume) = std::sync::mpsc::channel();
+        let vectors = Vectors::default();
+        let published = vectors.0.clone();
+        let early = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let published_early = early.clone();
         let queue = worker_with(
             move |documents, directory| {
                 if count.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
                     failed.send(()).unwrap();
                     resume.recv_timeout(Duration::from_secs(30)).unwrap();
                     return Err("injected encoder resource failure".into());
+                }
+                // The retry starts after the failed attempt returned. Nothing may
+                // have been published in between.
+                if published.get().is_some() {
+                    published_early.store(true, std::sync::atomic::Ordering::Relaxed);
                 }
                 encode(documents, directory)
             },
@@ -462,7 +471,6 @@ mod tests {
         .unwrap();
         let tools =
             vec![serde_json::json!({"name":"sample__read_record","description":"Read record"})];
-        let vectors = Vectors::default();
         let (completed, done) = std::sync::mpsc::channel();
         *vectors.1.lock().unwrap() = Some(submit(
             &queue,
@@ -477,6 +485,10 @@ mod tests {
         release.send(()).unwrap();
         done.recv_timeout(Duration::from_secs(30)).unwrap();
         assert_eq!(attempts.load(std::sync::atomic::Ordering::Relaxed), 2);
+        assert!(
+            !early.load(std::sync::atomic::Ordering::Relaxed),
+            "the failed attempt published a catalog before the retry"
+        );
         assert_eq!(
             vectors.0.get().unwrap(),
             &tools

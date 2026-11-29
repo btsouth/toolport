@@ -9474,7 +9474,7 @@ impl ApprovalPage {
     fn update_deadlines(&self) {
         let now = epoch_ms();
         for (deadline, label) in self.deadlines.borrow().iter() {
-            label.set_label(&format!("{}s", deadline.saturating_sub(now) / 1000));
+            label.set_label(&format!("{}s", countdown_seconds(*deadline, now)));
         }
     }
 
@@ -9646,6 +9646,12 @@ fn inert_broker_card() -> gtk::Box {
             .build(); l10n::bind_label(&widget, "Prompts go to whichever Toolport started first, so they will not appear here. Quit the other one and reopen this window to take over."); widget },
     );
     card
+}
+
+/// Whole seconds left before `deadline_ms`, rounded up as React does, so the
+/// last second reads `1s` and `0s` means the prompt has expired.
+fn countdown_seconds(deadline_ms: u64, now_ms: u64) -> u64 {
+    deadline_ms.saturating_sub(now_ms).div_ceil(1000)
 }
 
 fn approval_card(
@@ -18101,6 +18107,21 @@ fn state_card_formatted(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn approval_countdown_rounds_up_like_react() {
+        let seconds = super::countdown_seconds;
+        assert_eq!(seconds(120_000, 0), 120);
+        assert_eq!(seconds(120_000, 1), 120);
+        assert_eq!(seconds(120_000, 119_001), 1, "the last second reads 1s");
+        assert_eq!(seconds(120_000, 119_999), 1);
+        assert_eq!(seconds(120_000, 120_000), 0);
+        assert_eq!(
+            seconds(120_000, 130_000),
+            0,
+            "an expired prompt stays at 0s"
+        );
+    }
+
     #[test]
     fn t3_settings_watch_polls_only_while_t3_code_settings_exist() {
         let mut watch = super::T3SettingsWatch::default();

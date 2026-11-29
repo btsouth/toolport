@@ -847,16 +847,12 @@ fn handle_conn(stream: BrokerStream, broker: ApprovalBroker, host: BrokerHost) {
     });
 
     // Block for the human decision or the fail-closed timeout.
-    let decision = rx
-        .recv_timeout(Duration::from_secs(DEFAULT_TIMEOUT_SECS))
-        .unwrap_or(ApprovalDecision::Timeout);
-    // Ensure it's gone (timeout path leaves it; decide() already removed it).
-    broker
-        .inner
-        .pending
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .remove(&req.id);
+    let decision = await_decision(
+        &broker,
+        &req.id,
+        &rx,
+        Duration::from_secs(DEFAULT_TIMEOUT_SECS),
+    );
     (host.resolved)(&req.id);
 
     let _ = out.set_write_timeout(Some(Duration::from_secs(10)));
@@ -875,6 +871,34 @@ fn handle_conn(stream: BrokerStream, broker: ApprovalBroker, host: BrokerHost) {
         }
     }
     let _ = disconnected.join();
+}
+
+/// Wait for the decision on `id`, or time out and withdraw it from the queue.
+///
+/// The timeout only stands if this call is the one that removes the waiter. When
+/// `decide` or the disconnect watcher removed it first, that caller has already
+/// been told its decision was recorded and is about to send it, so it is the
+/// answer: a late Approve must not report success for a call that is then denied.
+fn await_decision(
+    broker: &ApprovalBroker,
+    id: &str,
+    rx: &std::sync::mpsc::Receiver<ApprovalDecision>,
+    timeout: Duration,
+) -> ApprovalDecision {
+    if let Ok(decision) = rx.recv_timeout(timeout) {
+        return decision;
+    }
+    let withdrawn = broker
+        .inner
+        .pending
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .remove(id);
+    match withdrawn {
+        Some(_) => ApprovalDecision::Timeout,
+        // The remover owns the only sender and sends without blocking.
+        None => rx.recv().unwrap_or(ApprovalDecision::Timeout),
+    }
 }
 
 /// Whether the tool `key` is on the registry's persistent always-allow list. Reads the
@@ -1426,6 +1450,33 @@ mod tests {
             .unwrap()
             .insert(id.into(), Waiter { view, decide: tx });
         rx
+    }
+
+    #[test]
+    fn a_decision_that_wins_the_timeout_race_is_the_one_delivered() {
+        // Nobody decided: the wait times out and withdraws the prompt.
+        let b = broker();
+        let rx = park(&b, "idle");
+        assert_eq!(
+            await_decision(&b, "idle", &rx, Duration::ZERO),
+            ApprovalDecision::Timeout
+        );
+        assert!(b.list().is_empty(), "a timed-out prompt leaves the queue");
+        assert!(b.decide("idle", true).is_err());
+
+        // `decide` took the waiter, so its caller is told the approval was
+        // recorded, but the wait runs out before the decision is sent.
+        let rx = park(&b, "late");
+        let mut pending = b.inner.pending.lock().unwrap();
+        let waiter = pending.remove("late").unwrap();
+        let waiting = b.clone();
+        let wait =
+            std::thread::spawn(move || await_decision(&waiting, "late", &rx, Duration::ZERO));
+        // Let the wait time out and reach the queue lock held here.
+        std::thread::sleep(Duration::from_millis(50));
+        drop(pending);
+        waiter.decide.send(ApprovalDecision::Approved).unwrap();
+        assert_eq!(wait.join().unwrap(), ApprovalDecision::Approved);
     }
 
     #[test]
