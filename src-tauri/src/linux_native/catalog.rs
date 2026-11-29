@@ -738,6 +738,7 @@ fn configure_self_hosted(entry: &crate::catalog::CatalogEntry, hint: &str, page:
         enabled: false,
         requires_review: false,
         team_route_removed: false,
+        team_managed: false,
         probe_fingerprint: 0,
     };
     let editor =

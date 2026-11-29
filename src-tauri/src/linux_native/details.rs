@@ -1746,6 +1746,7 @@ mod tests {
             enabled: false,
             requires_review: false,
             team_route_removed: false,
+            team_managed: false,
             probe_fingerprint: 1,
         };
         let snapshot = state::RegistrySnapshot {

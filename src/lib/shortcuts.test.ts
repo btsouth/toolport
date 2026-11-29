@@ -20,7 +20,15 @@ function key(k: string, mods: Partial<ShortcutEvent> = {}): ShortcutEvent {
 }
 
 describe("resolveShortcut (SBS-143)", () => {
-  it("maps Ctrl+1..4 to the four sidebar views in order", () => {
+  it("maps Ctrl+1..5 to the five sidebar views in sidebar order", () => {
+    // The order the sidebar draws them in (AppSidebar's nav list).
+    expect(SHORTCUT_VIEWS).toEqual([
+      "servers",
+      "clients",
+      "skills",
+      "activity",
+      "settings",
+    ]);
     SHORTCUT_VIEWS.forEach((view, i) => {
       expect(resolveShortcut(key(String(i + 1), { ctrlKey: true }))).toEqual({
         kind: "view",
@@ -36,16 +44,26 @@ describe("resolveShortcut (SBS-143)", () => {
     });
   });
 
-  it("numbers the four sidebar views and leaves the rest unbound", () => {
+  it("numbers the five sidebar views and leaves the rest unbound", () => {
     expect(resolveShortcut(key("2", { ctrlKey: true }))).toEqual({
       kind: "view",
       view: "clients",
     });
+    // Skills is the third row: it used to have no key, and 3 and 4 opened the
+    // rows below the ones they sat beside.
+    expect(resolveShortcut(key("3", { ctrlKey: true }))).toEqual({
+      kind: "view",
+      view: "skills",
+    });
     expect(resolveShortcut(key("4", { ctrlKey: true }))).toEqual({
+      kind: "view",
+      view: "activity",
+    });
+    expect(resolveShortcut(key("5", { ctrlKey: true }))).toEqual({
       kind: "view",
       view: "settings",
     });
-    expect(resolveShortcut(key("5", { ctrlKey: true }))).toBeNull();
+    expect(resolveShortcut(key("6", { ctrlKey: true }))).toBeNull();
   });
 
   it("focuses search on bare / only outside a text field", () => {
@@ -60,7 +78,7 @@ describe("resolveShortcut (SBS-143)", () => {
     expect(resolveShortcut(key("f", { ctrlKey: true }), { tagName: "INPUT" })).toEqual({
       kind: "focusSearch",
     });
-    expect(resolveShortcut(key("3", { ctrlKey: true }), { tagName: "TEXTAREA" })).toEqual(
+    expect(resolveShortcut(key("4", { ctrlKey: true }), { tagName: "TEXTAREA" })).toEqual(
       {
         kind: "view",
         view: "activity",
@@ -113,30 +131,31 @@ describe("shortcutHelp", () => {
   it("names the platform modifier so a Mac user is not told to press Ctrl", () => {
     expect(shortcutHelp(true)[0].keys).toContain("⌘");
     expect(shortcutHelp(false)[0].keys).toContain("Ctrl");
-    expect(shortcutHelp(false)[0].keys).toContain("4");
+    expect(shortcutHelp(false)[0].keys).toContain("5");
   });
 
   it("writes the Ctrl shortcuts with a plus, as the GTK app does", () => {
-    expect(shortcutHelp(false)[0].keys).toBe("Ctrl+1 – Ctrl+4");
+    expect(shortcutHelp(false)[0].keys).toBe("Ctrl+1 – Ctrl+5");
     expect(shortcutHelp(false).map((r) => r.keys)).toContain("Ctrl+N");
-    expect(shortcutHelp(true)[0].keys).toBe("⌘1 – ⌘4");
+    expect(shortcutHelp(true)[0].keys).toBe("⌘1 – ⌘5");
   });
 });
 
 describe("navItemTitle", () => {
   it("names each sidebar view's shortcut with a plus on Linux and Windows", () => {
     expect(
-      ["Servers", "Clients", "Activity", "Settings"].map((l) =>
+      ["Servers", "Clients", "Skills", "Activity", "Settings"].map((l) =>
         navItemTitle(l, l, false),
       ),
     ).toEqual([
       "Servers (Ctrl+1)",
       "Clients (Ctrl+2)",
-      "Activity (Ctrl+3)",
-      "Settings (Ctrl+4)",
+      "Skills (Ctrl+3)",
+      "Activity (Ctrl+4)",
+      "Settings (Ctrl+5)",
     ]);
     expect(navItemTitle("Clients", "Clients", true)).toBe("Clients (⌘2)");
-    expect(navItemTitle("Skills", "Skills", false)).toBe("Skills");
+    expect(navItemTitle("Sync", "Sync", false)).toBe("Sync");
   });
 
   it("documents every action the resolver can produce", () => {

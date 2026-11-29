@@ -1,15 +1,22 @@
 import { msg, translate, type SourceMessage } from "./i18n";
 import type { View } from "./types";
 
-/** Views in the order their number key selects them (SBS-143). The four 2.0
- * sidebar views, in sidebar order; Team is click-only and catalog, Server > Tools,
- * Agent rules and Agent activity are no longer top-level. */
 /** Window event the app sends for its Refresh shortcut while the Skills view is open. */
 export const SKILLS_REFRESH_EVENT = "toolport:skills-refresh";
 /** Window event the app sends for its Find shortcut while the Skills view is open. */
 export const SKILLS_SEARCH_EVENT = "toolport:skills-search";
 
-export const SHORTCUT_VIEWS: View[] = ["servers", "clients", "activity", "settings"];
+/** Views in the order their number key selects them (SBS-143): the five fixed
+ * sidebar views, in sidebar order, so the key matches the row it sits beside.
+ * Sync is click-only and catalog, Server > Tools, Agent rules and Agent activity
+ * are no longer top-level. */
+export const SHORTCUT_VIEWS: View[] = [
+  "servers",
+  "clients",
+  "skills",
+  "activity",
+  "settings",
+];
 
 /** What a keystroke resolved to, or `null` when it is not a shortcut. */
 export type ShortcutAction =
@@ -105,7 +112,7 @@ export function modKey(isMac: boolean): string {
 }
 
 /** The sidebar views reachable with the modifier and a digit, in shortcut order. */
-const NAV_SHORTCUTS = ["Servers", "Clients", "Activity", "Settings"];
+const NAV_SHORTCUTS = ["Servers", "Clients", "Skills", "Activity", "Settings"];
 
 /** A sidebar item's tooltip: its label plus its shortcut, when it has one. */
 export function navItemTitle(label: string, translated: string, isMac: boolean): string {
@@ -117,7 +124,7 @@ export function navItemTitle(label: string, translated: string, isMac: boolean):
 export function shortcutHelp(isMac: boolean): ShortcutHelpRow[] {
   const mod = modKey(isMac);
   const rows: { keys: string; what: SourceMessage }[] = [
-    { keys: `${mod}1 – ${mod}4`, what: msg("Switch view") },
+    { keys: `${mod}1 – ${mod}${SHORTCUT_VIEWS.length}`, what: msg("Switch view") },
     { keys: `/ or ${mod}F`, what: msg("Focus the server search") },
     { keys: `${mod}N`, what: msg("Add a server") },
     { keys: `${mod}R`, what: msg("Refresh servers and clients") },
