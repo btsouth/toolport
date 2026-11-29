@@ -669,6 +669,15 @@ it("keeps an explicit Code Mode opt-out off", () => {
   expect(screen.getByRole("switch", { name: /code mode/i })).not.toBeChecked();
 });
 
+it("keeps Code Mode off while the registry is unavailable", () => {
+  render(
+    <ThemeProvider>
+      <SettingsView page="tools" registry={null} onRegistryChange={vi.fn()} />
+    </ThemeProvider>,
+  );
+  expect(screen.getByRole("switch", { name: /code mode/i })).not.toBeChecked();
+});
+
 describe("SettingsView setting merges", () => {
   it("keeps concurrent successful setting responses from reverting each other", async () => {
     const user = userEvent.setup();
