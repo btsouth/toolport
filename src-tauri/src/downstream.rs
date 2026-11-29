@@ -4267,8 +4267,10 @@ impl StdioCore {
     }
 
     /// Wait for this request's response, handling server requests attributed to
-    /// it on this thread. The deadline bounds the whole wait so an unresponsive
-    /// server fails fast instead of hanging the thread indefinitely.
+    /// it on this thread. The deadline bounds the time the server takes, so an
+    /// unresponsive server fails fast instead of hanging the thread
+    /// indefinitely. Time spent answering the server's own requests is not the
+    /// server's and does not count.
     // The wait must carry the request context and both cancellation guards together.
     #[allow(clippy::too_many_arguments)]
     fn wait(
@@ -4281,7 +4283,7 @@ impl StdioCore {
         cancel_guard: Option<CancelGuard>,
         forwarded: Arc<AtomicBool>,
     ) -> Result<Value, TransportError> {
-        let deadline = Instant::now() + timeout;
+        let mut deadline = Instant::now() + timeout;
         loop {
             let remaining = deadline
                 .checked_duration_since(Instant::now())
@@ -4307,7 +4309,16 @@ impl StdioCore {
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .clone();
-                    match handler.and_then(|handler| handler(&value)) {
+                    // The deadline measures the server. While the handler runs,
+                    // the server is the one waiting: on the gateway, and for
+                    // elicitation or sampling on a person reading a prompt. Stop
+                    // the clock for that long, or an answer given after the call
+                    // timeout reaches the server while the agent is told the call
+                    // timed out, and the server is marked unhealthy for it.
+                    let asked = Instant::now();
+                    let action = handler.and_then(|handler| handler(&value));
+                    deadline += asked.elapsed();
+                    match action {
                         Some(ServerRequestAction::Respond(response)) => {
                             if let Err(e) = self.write_line(&response) {
                                 self.abandon(&mut waiter, &rx);
@@ -13977,6 +13988,119 @@ mod tests {
         assert_eq!(frames.len(), 2, "{frames:?}");
         assert_eq!(frames[1]["id"], "srv-1");
         assert_eq!(frames[1]["result"]["roots"], json!([]));
+    }
+
+    /// A prompt handler that reports when it was asked and answers when told
+    /// to, like a person reading an elicitation form.
+    fn held_prompt_handler() -> (
+        ServerRequestHandler,
+        std::sync::mpsc::Receiver<()>,
+        std::sync::mpsc::Sender<()>,
+    ) {
+        let (asked_tx, asked_rx) = std::sync::mpsc::channel();
+        let (answer_tx, answer_rx) = std::sync::mpsc::channel::<()>();
+        let asked_tx = Mutex::new(asked_tx);
+        let answer_rx = Mutex::new(answer_rx);
+        let handler: ServerRequestHandler = Arc::new(move |request| {
+            asked_tx.lock().unwrap().send(()).unwrap();
+            answer_rx.lock().unwrap().recv().unwrap();
+            Some(ServerRequestAction::Respond(json!({
+                "jsonrpc": "2.0",
+                "id": request["id"].clone(),
+                "result": { "action": "accept", "content": { "confirm": true } }
+            })))
+        });
+        (handler, asked_rx, answer_tx)
+    }
+
+    fn timed_call(
+        fixture: &CoreFixture,
+        timeout: std::time::Duration,
+    ) -> std::thread::JoinHandle<Result<Value, TransportError>> {
+        let core = Arc::clone(&fixture.core);
+        std::thread::spawn(move || {
+            TEST_REQUEST_CONTEXT
+                .with(|cell| *cell.borrow_mut() = super::RequestContext::Client("a".to_string()));
+            core.request("tools/call", json!({ "name": "ask" }), None, None, timeout)
+        })
+    }
+
+    fn elicitation(id: &str) -> Value {
+        json!({
+            "jsonrpc": "2.0", "id": id, "method": "elicitation/create",
+            "params": { "message": "Delete the branch?", "requestedSchema": { "type": "object" } }
+        })
+    }
+
+    /// The user took longer to answer the server's prompt than the whole call
+    /// timeout. The answer reached the server, so the call must still be open
+    /// for the server's result instead of reporting a timeout to the agent.
+    #[test]
+    fn stdio_call_deadline_pauses_while_a_prompt_waits_on_the_user() {
+        let fixture = CoreFixture::new("prompt-pauses-deadline", "");
+        let (handler, asked, answer) = held_prompt_handler();
+        *fixture.core.server_handler.lock().unwrap() = Some(handler);
+        let timeout = std::time::Duration::from_millis(1_000);
+        let call = timed_call(&fixture, timeout);
+        fixture.wait_for_pending(1);
+
+        fixture.server_says(elicitation("srv-ask"));
+        asked
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap();
+        // Hold the prompt open past the call's own timeout.
+        std::thread::sleep(timeout + std::time::Duration::from_millis(300));
+        answer.send(()).unwrap();
+        fixture.wait_for_frame("the elicitation answer", |frame| frame["id"] == "srv-ask");
+        fixture.server_says(response(1, json!({ "deleted": true })));
+
+        let result = call.join().unwrap();
+        assert_eq!(
+            result.expect("the answered call stays open")["deleted"],
+            true
+        );
+        let frames = fixture.finish();
+        assert_eq!(frames.len(), 2, "no cancellation was sent: {frames:?}");
+    }
+
+    /// Pausing for the prompt does not hand the server a fresh budget: its own
+    /// silence still runs out the remainder of the original timeout.
+    #[test]
+    fn stdio_call_deadline_still_bounds_the_server_after_a_prompt() {
+        let fixture = CoreFixture::new("prompt-keeps-deadline", "");
+        let (handler, asked, answer) = held_prompt_handler();
+        *fixture.core.server_handler.lock().unwrap() = Some(handler);
+        let timeout = std::time::Duration::from_millis(400);
+        let held = std::time::Duration::from_millis(300);
+        let started = std::time::Instant::now();
+        let call = timed_call(&fixture, timeout);
+        fixture.wait_for_pending(1);
+
+        fixture.server_says(elicitation("srv-ask"));
+        asked
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap();
+        std::thread::sleep(held);
+        answer.send(()).unwrap();
+
+        // The server never answers the call itself.
+        let error = call.join().unwrap().unwrap_err();
+        let waited = started.elapsed();
+        assert!(
+            matches!(
+                error,
+                TransportError::Classified(
+                    crate::call_failure::CallFailureKind::Timeout { after_send: true },
+                    _
+                )
+            ),
+            "{error:?}"
+        );
+        assert!(waited >= timeout + held, "gave up after {waited:?}");
+        assert!(
+            waited < timeout * 2 + held,
+            "the prompt must not restart the whole timeout: {waited:?}"
+        );
     }
 
     #[test]
