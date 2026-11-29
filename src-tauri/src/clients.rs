@@ -1126,6 +1126,7 @@ fn resolve_client_config_path(
         "command-code" => home.join(".commandcode").join("mcp.json"),
         "workbuddy" => home.join(".workbuddy").join("mcp.json"),
         "workbuddy-ai" => home.join(".workbuddy-ai").join("mcp.json"),
+        "codebuddy-code" => home.join(".codebuddy").join(".mcp.json"),
         "tabnine" => home.join(".tabnine").join("mcp_servers.json"),
         "tabnine-cli" => home.join(".tabnine").join("agent").join("settings.json"),
         "lm-studio" => home.join(".lmstudio").join("mcp.json"),
@@ -1827,6 +1828,7 @@ fn resolve_client_config_path_linux_in(
         "command-code" => home.join(".commandcode").join("mcp.json"),
         "workbuddy" => home.join(".workbuddy").join("mcp.json"),
         "workbuddy-ai" => home.join(".workbuddy-ai").join("mcp.json"),
+        "codebuddy-code" => home.join(".codebuddy").join(".mcp.json"),
         "tabnine" => home.join(".tabnine").join("mcp_servers.json"),
         "tabnine-cli" => home.join(".tabnine").join("agent").join("settings.json"),
         "lm-studio" => home.join(".lmstudio").join("mcp.json"),
@@ -2754,6 +2756,47 @@ fn resolve_kilo_path(home: &Path, env: &dyn Fn(&str) -> Option<std::ffi::OsStrin
     .unwrap_or_else(|| dir.join("kilo.jsonc"))
 }
 
+/// CodeBuddy Code's user folder: a non-blank `CODEBUDDY_CONFIG_DIR`, else `~/.codebuddy`.
+/// A relative value resolves against CodeBuddy's own working directory, which Toolport
+/// cannot know, so it falls back to the default.
+fn codebuddy_home(home: &Path, env: &dyn Fn(&str) -> Option<std::ffi::OsString>) -> PathBuf {
+    absolute_trimmed(env, "CODEBUDDY_CONFIG_DIR").unwrap_or_else(|| home.join(".codebuddy"))
+}
+
+/// The user-scope files CodeBuddy Code reads, in its order (`PathUtils.getMcpCandidatePaths`
+/// in `@tencent-ai/codebuddy-code` 2.187.0): `.mcp.json` and `mcp.json` in its user folder,
+/// then `.codebuddy.json` in `CODEBUDDY_CONFIG_DIR` or the home folder.
+fn codebuddy_candidates(
+    home: &Path,
+    env: &dyn Fn(&str) -> Option<std::ffi::OsString>,
+) -> [PathBuf; 3] {
+    let dir = codebuddy_home(home, env);
+    let base = absolute_trimmed(env, "CODEBUDDY_CONFIG_DIR").unwrap_or_else(|| home.to_path_buf());
+    [
+        dir.join(".mcp.json"),
+        dir.join("mcp.json"),
+        base.join(".codebuddy.json"),
+    ]
+}
+
+/// CodeBuddy Code reads and writes the first candidate that exists and creates the first
+/// when none does, so Toolport edits that same file instead of starting a competing one.
+fn resolve_codebuddy_path(
+    home: &Path,
+    env: &dyn Fn(&str) -> Option<std::ffi::OsString>,
+) -> PathBuf {
+    let candidates = codebuddy_candidates(home, env);
+    candidates
+        .iter()
+        .find(|path| path.is_file())
+        .unwrap_or(&candidates[0])
+        .clone()
+}
+
+fn codebuddy_path() -> Option<PathBuf> {
+    Some(resolve_codebuddy_path(&home()?, &client_path_env))
+}
+
 fn lm_studio_path() -> Option<PathBuf> {
     Some(resolve_lm_studio_home(&home()?).join("mcp.json"))
 }
@@ -3629,6 +3672,21 @@ fn defs() -> Vec<ClientDef> {
             // in the 5.11.4 app bundle's `cli/product.json`), and the same `mcp.json`
             // shape. It never reads the China build's file.
             path: || client_config_path("workbuddy-ai"),
+            plugin_scan: None,
+        },
+        ClientDef {
+            location: None,
+            id: "codebuddy-code",
+            discovery: discovery::capabilities("codebuddy-code"),
+            tool_names: None,
+            name: "CodeBuddy Code",
+            format: Format::JsonMcpServers,
+            uses_connectors: false,
+            // Tencent's CodeBuddy Code CLI (`codebuddy`, npm `@tencent-ai/codebuddy-code`).
+            // Its user scope is `~/.codebuddy/.mcp.json` (`mcpServers`, read as JSONC), or the
+            // first existing of `mcp.json` there and `~/.codebuddy.json`; `CODEBUDDY_CONFIG_DIR`
+            // moves all three. Project `.mcp.json` files are left alone.
+            path: codebuddy_path,
             plugin_scan: None,
         },
         ClientDef {
@@ -5191,6 +5249,9 @@ fn install_override(id: &str) -> Option<PathBuf> {
         // stable user-scope data root created by Junie.
         "junie" => Some(home()?.join(".junie")),
         "zcode" => Some(home()?.join(".zcode")),
+        // The legacy `~/.codebuddy.json` sits in the home folder, so its parent says
+        // nothing; CodeBuddy Code creates its user folder on first run.
+        "codebuddy-code" => Some(codebuddy_home(&home()?, &client_path_env)),
         // The state dir OpenClaw creates on its first run.
         "openclaw" => Some(openclaw_dirs()?.state),
         // The persistence dir the OpenHands CLI creates on its first run.
@@ -6066,6 +6127,7 @@ impl PurgeBackupClient {
                 "config.json",
             ],
             "amp" => &["settings.jsonc"],
+            "codebuddy-code" => &["mcp.json", ".codebuddy.json"],
             "amazon-q" => &["default.json"],
             _ => &[],
         };
@@ -9882,6 +9944,7 @@ fn config_is_whole_app_state(client_id: &str) -> bool {
             | "openclaw"
             | "nanobot"
             | "tabnine-cli"
+            | "codebuddy-code"
     )
 }
 
@@ -11479,6 +11542,7 @@ fn isolated_client_env(root: &Path) -> Vec<EnvRestore> {
         "OPENCLAW_STATE_DIR",
         "OPENCLAW_CONFIG_PATH",
         "OPENCLAW_WORKSPACE_DIR",
+        "CODEBUDDY_CONFIG_DIR",
     ]
     .into_iter()
     .map(|key| EnvRestore::set(key, Path::new("")))
@@ -17207,6 +17271,7 @@ command = "npx"
             "command-code",
             "workbuddy",
             "workbuddy-ai",
+            "codebuddy-code",
             "tabnine",
         ] {
             let d = defs()
@@ -18544,6 +18609,9 @@ rules:
             }),
             ("kimi-code", |home, _| {
                 home.join(".kimi-code").join("mcp.json")
+            }),
+            ("codebuddy-code", |home, _| {
+                home.join(".codebuddy").join(".mcp.json")
             }),
             ("tabnine", |home, _| {
                 home.join(".tabnine").join("mcp_servers.json")

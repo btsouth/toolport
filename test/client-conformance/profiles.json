@@ -2346,6 +2346,71 @@
       }
     },
     {
+      "id": "codebuddy-code",
+      "evidence": "captured health command",
+      "initialize": {
+        "jsonrpc": "2.0",
+        "id": 0,
+        "method": "initialize",
+        "params": {
+          "protocolVersion": "2025-11-25",
+          "capabilities": {},
+          "clientInfo": {
+            "name": "toolport",
+            "version": "1.0.0"
+          }
+        }
+      },
+      "initialMethods": ["initialize", "notifications/initialized", "tools/list"],
+      "listChanged": {
+        "supported": null,
+        "detail": "unverified"
+      },
+      "source": "https://www.codebuddy.cn/docs/cli/mcp",
+      "observedSessionKind": "codebuddy mcp list health command",
+      "clientVersion": "2.187.0",
+      "recordedAt": "2026-11-28",
+      "captures": [
+        {
+          "recordedAt": "2026-11-28",
+          "clientVersion": "2.187.0",
+          "kind": "codebuddy mcp list health command",
+          "discovery": "full",
+          "handshake": "initialize",
+          "protocolVersion": "2025-11-25",
+          "clientInfo": {
+            "name": "toolport",
+            "version": "1.0.0"
+          },
+          "capabilities": {},
+          "methods": ["initialize", "notifications/initialized", "tools/list"],
+          "serverRequests": []
+        }
+      ],
+      "handshake": "initialize",
+      "evidenceLevel": "live capture",
+      "features": {
+        "roots": {
+          "handshake": "not declared",
+          "status": "not declared"
+        },
+        "sampling": {
+          "handshake": "not declared",
+          "status": "not declared"
+        },
+        "elicitation": {
+          "handshake": "not declared",
+          "status": "not declared"
+        },
+        "resources": {
+          "status": "not observed"
+        },
+        "prompts": {
+          "status": "not observed"
+        }
+      }
+    },
+    {
       "id": "tabnine",
       "evidence": "documentation only",
       "initialize": null,

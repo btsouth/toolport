@@ -6,6 +6,13 @@ Entries before the rename below shipped under the project's former name, Conduit
 
 ## [Unreleased]
 
+### Added
+
+- CodeBuddy Code is a supported client. Toolport finds it, connects it through
+  `~/.codebuddy/.mcp.json` (or the older `~/.codebuddy/mcp.json` or
+  `~/.codebuddy.json` you already have, and `CODEBUDDY_CONFIG_DIR`), keeps the
+  file's comments, and imports the servers already set up there. (#1451)
+
 ## [2.4.3] - 2026-11-26
 
 Toolport 2.4.3 fixes client backups breaking gnome-keyring's unencrypted
