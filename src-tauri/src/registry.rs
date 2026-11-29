@@ -2848,7 +2848,13 @@ impl Registry {
         let from_v1 = self.legacy_lazy_discovery
             || self.default_access_legacy_policy
             || self.kept_v1_safety.is_some()
-            || self.unknown_fields.contains_key("removedFeaturesNotice");
+            || self.unknown_fields.contains_key("removedFeaturesNotice")
+            || self
+                .unknown_fields
+                .contains_key("accessUpgradeNoticePending")
+            || self
+                .unknown_fields
+                .contains_key("accessUpgradeNoticeDismissed");
         if !from_v1 {
             self.code_mode = true;
         }
@@ -9889,18 +9895,52 @@ mod safety_level_tests {
         assert!(opted_out.code_mode_default_migrated);
 
         // 4. A 1.x-upgraded install with codeMode: false kept an explicit 1.x opt-out;
-        //    desktop startup preserves false and marks it migrated.
-        let from_v1 = serde_json::json!({
-            "version": 3,
-            "servers": [],
-            "profiles": [],
-            "defaultAccessLegacyPolicy": true,
-            "codeMode": false
-        });
-        std::fs::write(&path, serde_json::to_string_pretty(&from_v1).unwrap()).unwrap();
-        let kept_off = load_for_desktop_startup().unwrap();
-        assert!(!kept_off.code_mode);
-        assert!(kept_off.code_mode_default_migrated);
+        //    desktop startup preserves false and marks it migrated for every 1.x marker,
+        //    including accessUpgradeNoticePending after other markers are cleared.
+        for (label, extra_key, extra_val) in [
+            (
+                "defaultAccessLegacyPolicy",
+                "defaultAccessLegacyPolicy",
+                serde_json::json!(true),
+            ),
+            (
+                "legacyLazyDiscovery",
+                "legacyLazyDiscovery",
+                serde_json::json!(true),
+            ),
+            (
+                "keptV1Safety",
+                "keptV1Safety",
+                serde_json::json!({"denyDestructive": true}),
+            ),
+            (
+                "removedFeaturesNotice",
+                "removedFeaturesNotice",
+                serde_json::json!({"features": ["routines"]}),
+            ),
+            (
+                "accessUpgradeNoticePending",
+                "accessUpgradeNoticePending",
+                serde_json::json!(true),
+            ),
+            (
+                "accessUpgradeNoticeDismissed",
+                "accessUpgradeNoticeDismissed",
+                serde_json::json!(true),
+            ),
+        ] {
+            let mut from_v1 = serde_json::json!({
+                "version": 3,
+                "servers": [],
+                "profiles": [],
+                "codeMode": false
+            });
+            from_v1[extra_key] = extra_val;
+            std::fs::write(&path, serde_json::to_string_pretty(&from_v1).unwrap()).unwrap();
+            let kept_off = load_for_desktop_startup().unwrap();
+            assert!(!kept_off.code_mode, "{label} should preserve 1.x opt-out");
+            assert!(kept_off.code_mode_default_migrated, "{label}");
+        }
 
         // 5. Corrupt primary recovered from backup must not flip codeMode or stamp migrated.
         let backup = dir.join("registry.json.bak");
