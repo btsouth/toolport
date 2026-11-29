@@ -1,10 +1,9 @@
 //! Client files have external writers. Verify the file displaced by publication,
 //! rather than trusting a read of a pathname before rename.
-use super::{resolve_atomic_write_dest, TempFileCleanup, ATOMIC_WRITE_SEQ};
+use super::{resolve_atomic_write_dest, TempFileCleanup};
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
 
 pub(crate) const CHANGED: &str = "Client config revision changed before rename";
 
@@ -113,15 +112,7 @@ fn read_revision(path: &Path) -> Result<Revision, String> {
 }
 
 fn sibling(dest: &Path) -> PathBuf {
-    // Appended as an OsString: `display()` replaces bytes that are not UTF-8,
-    // which would name a file in a directory that may not exist.
-    let mut path = dest.as_os_str().to_owned();
-    path.push(format!(
-        ".{}.{}.conduit-tmp",
-        std::process::id(),
-        ATOMIC_WRITE_SEQ.fetch_add(1, Ordering::Relaxed)
-    ));
-    PathBuf::from(path)
+    super::temp_sibling(dest)
 }
 
 /// Retry `op` while it fails the way Windows fails a file operation another process
@@ -744,6 +735,8 @@ fn hook(point: &str, path: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::registry::ATOMIC_WRITE_SEQ;
+    use std::sync::atomic::Ordering;
     fn fixture() -> (PathBuf, PathBuf) {
         let dir = std::env::temp_dir().join(format!(
             "toolport-client-commit-{}-{}",

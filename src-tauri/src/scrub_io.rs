@@ -489,7 +489,7 @@ fn write_journal(
     id: (u64, u64),
     ranges: &[(u64, u64)],
 ) -> std::io::Result<()> {
-    let tmp = PathBuf::from(format!("{}{JOURNAL_TMP_SUFFIX}", journal.display()));
+    let tmp = crate::registry::path_with_suffix(journal, JOURNAL_TMP_SUFFIX);
     remove_if_present(&tmp)?;
     let mut guard = TempGuard {
         path: Some(tmp.clone()),
@@ -1297,6 +1297,26 @@ mod tests {
         std::fs::remove_file(&other).unwrap();
         assert_eq!(recover_masks(&dir.0).unwrap(), 1);
         assert!(!journal.exists());
+    }
+
+    // Linux only: macOS and Windows refuse a file name that is not Unicode.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn journal_is_written_under_a_folder_name_that_is_not_utf8() {
+        use std::os::unix::ffi::OsStrExt;
+        let root = TempDir::new("journal-bytes");
+        let dir = root.0.join(std::ffi::OsStr::from_bytes(b"caf\xe9"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("daemon.log");
+        std::fs::write(&path, "abcdef\n").unwrap();
+        let loc = locate(&dir, &path).unwrap().unwrap();
+        let ident = sys::ident(&File::open(&path).unwrap()).unwrap();
+        let journal = loc.dir.join(journal_name(&loc.name));
+        write_journal(&loc, &journal, ident.id, &[(0, 3)]).unwrap();
+        assert!(journal.exists());
+        assert_eq!(recover_masks(&dir).unwrap(), 1);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "***def\n");
+        assert!(leftovers(&dir).is_empty());
     }
 
     #[test]
