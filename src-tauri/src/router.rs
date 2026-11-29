@@ -828,7 +828,7 @@ fn report_collision(kind: &'static str, uri: &str, owner: &str, refused: &str) {
 }
 
 /// Report, once, that two servers' templates match the same URIs equally well,
-/// so reads of those URIs are refused.
+/// so reads of those URIs go to the first server.
 fn report_ambiguous_template(template: &str, owner: &str, rival_template: &str, rival: &str) {
     use std::hash::{Hash as _, Hasher as _};
     let mut hasher = std::hash::DefaultHasher::new();
@@ -853,7 +853,7 @@ fn report_ambiguous_template(template: &str, owner: &str, rival_template: &str, 
     }
     drop(reported);
     let line = format!(
-        "toolport: resource templates '{template}' from '{owner}' and '{rival_template}' from '{rival}' match the same URIs equally well; refusing reads that both match (reported once)"
+        "toolport: resource templates '{template}' from '{owner}' and '{rival_template}' from '{rival}' match the same URIs equally well; reads that both match go to '{owner}' (reported once)"
     );
     eprintln!("{line}");
     #[cfg(test)]
@@ -4897,8 +4897,8 @@ impl Router {
     /// Servers this router's policy turns off, and servers `permit` refuses, are
     /// skipped before any matching. Among the rest the most specific template
     /// wins, so a catch-all such as `{+x}` cannot take a URI that another
-    /// server's narrower template names. Two servers matching equally well is
-    /// a collision no rule can settle, and the URI is refused.
+    /// server's narrower template names. When two servers match equally well,
+    /// the first in server order keeps the URI and the tie is reported.
     fn template_owner_for_uri(&self, uri: &str, permit: &dyn Fn(&str) -> bool) -> Option<&str> {
         let mut budget = TEMPLATE_MATCH_BUDGET;
         let mut best: Option<(TemplateSpecificity, &str, &str)> = None;
@@ -4934,8 +4934,9 @@ impl Router {
         }
         let (_, owner, uri_template) = best?;
         if let Some((rival_template, rival_owner)) = rival {
+            // No rule can pick between them, so the first server keeps the
+            // read, as it did before specificity counted.
             report_ambiguous_template(uri_template, owner, rival_template, rival_owner);
-            return None;
         }
         Some(owner)
     }
@@ -9854,23 +9855,32 @@ mod tests {
         }
     }
 
+    /// A tie between two servers keeps the read on the first server, as
+    /// before specificity counted; a narrower template elsewhere still wins.
     #[test]
-    fn equally_specific_templates_from_two_servers_own_nothing() {
+    fn equally_specific_templates_keep_the_first_server() {
         let mut router = Router::new();
         router.add(template_server(
             "first",
             &["file:///repo/{name}", "notes://{id}"],
         ));
-        router.add(template_server("second", &["file:///repo/{path}"]));
-        assert_eq!(router.resource_server("file:///repo/notes.md"), None);
-        let read = router.read_resource("file:///repo/notes.md").unwrap_err();
-        assert!(read.contains("no server owns resource"), "{read}");
-        let subscribe = router
-            .subscribe_resource("file:///repo/notes.md")
-            .unwrap_err();
-        assert!(subscribe.contains("no server owns resource"), "{subscribe}");
-        // Only the contested URIs are refused.
+        router.add(template_server(
+            "second",
+            &["file:///repo/{path}", "notes://7/{x}"],
+        ));
+        assert_eq!(
+            router.resource_server("file:///repo/notes.md"),
+            Some("first")
+        );
+        let read = router.read_resource("file:///repo/notes.md").unwrap();
+        assert_eq!(read["contents"][0]["text"], "first-body");
         assert_eq!(router.resource_server("notes://7"), Some("first"));
+        assert_eq!(router.resource_server("notes://7/a"), Some("second"));
+        // Scoped to the second server, it serves the tie itself.
+        assert_eq!(
+            router.resource_server_for("file:///repo/notes.md", &|server| server == "second"),
+            Some("second")
+        );
         // One server matching twice is not a collision.
         let mut alone = Router::new();
         alone.add(template_server("only", &["a://{x}/b", "a://{y}/b"]));
@@ -9902,7 +9912,7 @@ mod tests {
         ));
         assert!(lines().is_empty(), "{:#?}", lines());
         for _ in 0..5 {
-            assert_eq!(router.resource_server("tie1503://a/1"), None);
+            assert_eq!(router.resource_server("tie1503://a/1"), Some("first"));
         }
         assert_eq!(lines().len(), 1, "{:#?}", lines());
         assert!(
@@ -9912,7 +9922,7 @@ mod tests {
             lines()
         );
         // Another pair is its own report.
-        assert_eq!(router.resource_server("tie1503://b/1"), None);
+        assert_eq!(router.resource_server("tie1503://b/1"), Some("first"));
         assert_eq!(lines().len(), 2, "{:#?}", lines());
     }
 
