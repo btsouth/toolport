@@ -925,13 +925,25 @@ fn rewriting_the_same_payload_never_overwrites_published_copies() {
                 .as_deref(),
             Some(SECRET)
         );
-        // Published: the new envelope reads exactly and owns both.
+        // Published: the new envelope reads exactly, preserves path provenance,
+        // and owns both generations.
         register("a", "OTHER_TOKEN", LATER);
         protect_existing().unwrap();
         clear();
         let raw = std::fs::read_to_string(&path).unwrap();
         assert!(!raw.contains(SECRET) && !raw.contains(LATER));
+        let published = envelope(&raw).unwrap();
+        assert!(published.key.ends_with("-r1"), "{}", published.key);
+        assert_eq!(
+            source_path(&path).unwrap().as_deref(),
+            Some(f.source.to_string_lossy().as_ref())
+        );
+        assert_eq!(read_exact(&path, &f.source).unwrap(), text);
         assert_eq!(decode(&raw).unwrap(), text);
+        // Tampering with the revision suffix still fails provenance.
+        let mut tampered: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        tampered["key"] = serde_json::Value::String(format!("{}-r0", old.key));
+        assert!(source_path_in(&path, &tampered.to_string()).is_err());
         release(&path).unwrap();
         assert!(records().is_empty(), "{:?}", records());
     });

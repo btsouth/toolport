@@ -3060,13 +3060,28 @@ fn source_path_in(path: &Path, raw: &str) -> Result<Option<String>, String> {
             crate::registry::sha256_hex(&source),
             saved.hash
         );
-        if saved.key != expected {
+        if !key_matches_provenance(&saved.key, &expected) {
             return Err("Saved recovery copy has conflicting path provenance".into());
         }
         Ok(Some(source))
     } else {
         Ok(None)
     }
+}
+
+/// Same-payload rewrites stage under `<expected>-r<n>` (`n >= 1`) so published
+/// copies stay intact until the new envelope lands; provenance matches both.
+fn key_matches_provenance(key: &str, expected: &str) -> bool {
+    if key == expected {
+        return true;
+    }
+    key.strip_prefix(expected)
+        .and_then(|rest| rest.strip_prefix("-r"))
+        .is_some_and(|digits| {
+            !digits.is_empty()
+                && !digits.starts_with('0')
+                && digits.bytes().all(|b| b.is_ascii_digit())
+        })
 }
 
 pub(super) fn set_cleanup_state(
