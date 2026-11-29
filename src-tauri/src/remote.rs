@@ -930,8 +930,16 @@ fn superseded_refresh(
     if state.as_deref() == source_state {
         return None;
     }
-    let access = secrets::get_secret_result(server_id, secrets::HTTP_AUTH_KEY).ok()?;
     warn("OAuth sign-in changed during a token refresh; the refreshed token was discarded.");
+    let access = match secrets::get_secret_result(server_id, secrets::HTTP_AUTH_KEY) {
+        Ok(access) => access,
+        Err(_) => {
+            return Some(Err(
+                "This server's sign-in changed while its token was refreshing; try again."
+                    .to_string(),
+            ));
+        }
+    };
     Some(match access {
         Some(access_token) => Ok(RefreshedToken {
             access_token,

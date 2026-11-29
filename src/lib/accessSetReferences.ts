@@ -7,11 +7,12 @@ import type { Registry } from "@/lib/types";
 export function accessSetReferences(registry: Registry, profileId: string): string[] {
   const profile = registry.profiles.find((p) => p.id === profileId);
   if (!profile) return [];
+  const asciiLower = (value: string) => value.replace(/[A-Z]/g, (ch) => ch.toLowerCase());
   const uses = (reference: string | undefined) => {
     const value = (reference ?? "").trim();
     return (
       value !== "" &&
-      (value === profile.id || value.toLowerCase() === profile.name.toLowerCase())
+      (value === profile.id || asciiLower(value) === asciiLower(profile.name))
     );
   };
   const clients = Object.entries(registry.clientScopes ?? {})

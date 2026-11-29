@@ -6169,8 +6169,9 @@ pub(crate) const MAX_CONFIG_BYTES: u64 = 64 * 1024 * 1024;
 
 /// The larger bound a Disconnect reads under. A whole-app-state file such as
 /// `~/.claude.json` can outgrow [`MAX_CONFIG_BYTES`], and refusing it would leave
-/// Toolport's entry in that client with no way to take it out. Still bounded, so
-/// a runaway file cannot exhaust memory.
+/// Toolport's entry in that client with no way to take it out. Reading, parsing,
+/// re-serializing, and backing up a file at this bound can spike peak memory to a
+/// few gigabytes, so it stays bounded and scoped strictly to Disconnect.
 pub(crate) const MAX_DISCONNECT_CONFIG_BYTES: u64 = 512 * 1024 * 1024;
 
 thread_local! {

@@ -29,7 +29,9 @@ pub(crate) fn for_purge(all_installs: bool) -> Result<Vec<ClientResult>, String>
 }
 
 fn all_with_registry(dry_run: bool, allow_unreadable: bool) -> Result<Vec<ClientResult>, String> {
-    all_with_clients(dry_run, allow_unreadable, detect_clients)
+    all_with_clients(dry_run, allow_unreadable, || {
+        with_disconnect_read_limit(detect_clients)
+    })
 }
 
 fn all_with_clients(

@@ -97,17 +97,21 @@ pub(crate) fn secret_env(key: &str, value: Option<&str>) -> bool {
         if switch_value(value) {
             return false;
         }
-        // `API_KEY`, `DB_PASSWORD`: the name alone is enough for any other value.
-        if secret_word_is_last(&key) {
+        // `API_KEY`, `DB_PASSWORD`, `DB_PASSWORD_PROD`, `SMTP_PASSWORD_2`: the
+        // name alone is enough unless the trailing word is a known non-secret
+        // setting qualifier (`TOKEN_TYPE`, `AUTH_METHOD`, `KEY_FILE`, `GIT_AUTHOR_NAME`).
+        if secret_word_is_last(&key) || !has_setting_suffix(&key) {
             return true;
         }
-        // `TOKEN_TYPE`, `AUTH_METHOD`, `TOKENIZERS_PARALLELISM` only qualify a
-        // credential word, so the value must look like one too (below).
+        // Known setting qualifiers still vault values that look like credentials.
         let trimmed = value.trim();
         if crate::secret_refs::credential_shaped(trimmed)
             && crate::secret_refs::looks_random(trimmed)
             || ["Bearer ", "Basic ", "Token "].iter().any(|scheme| {
-                trimmed.len() > scheme.len() && trimmed[..scheme.len()].eq_ignore_ascii_case(scheme)
+                trimmed.len() > scheme.len()
+                    && trimmed
+                        .get(..scheme.len())
+                        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(scheme))
             })
         {
             return true;
@@ -143,6 +147,48 @@ pub(crate) fn secret_env(key: &str, value: Option<&str>) -> bool {
         })
         .sum::<f64>();
     entropy >= 4.0
+}
+
+/// A trailing word that turns a credential-named env var into a non-secret setting
+/// (`TOKEN_TYPE`, `AUTH_METHOD`, `KEY_FILE`, `GIT_AUTHOR_NAME`), as opposed to an
+/// environment or slot suffix (`DB_PASSWORD_PROD`, `API_KEY_DEV`, `SMTP_PASSWORD_2`).
+fn has_setting_suffix(key: &str) -> bool {
+    const SUFFIXES: &[&str] = &[
+        "TYPE",
+        "METHOD",
+        "MODE",
+        "TTL",
+        "TIMEOUT",
+        "EXPIRY",
+        "FILE",
+        "PATH",
+        "DIR",
+        "URL",
+        "URI",
+        "HOST",
+        "PORT",
+        "ID",
+        "NAME",
+        "ENABLED",
+        "DISABLED",
+        "REQUIRED",
+        "PARALLELISM",
+        "FORMAT",
+        "SCOPE",
+        "SCOPES",
+        "ISSUER",
+        "AUDIENCE",
+        "PROVIDER",
+        "SCHEME",
+        "ALGORITHM",
+    ];
+    let Some(last) = key
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .rfind(|word| !word.is_empty())
+    else {
+        return false;
+    };
+    SUFFIXES.contains(&last)
 }
 
 /// A switch, flag or tiny count, never a credential on its own.
@@ -948,6 +994,7 @@ mod tests {
         for (key, value) in [
             ("NODE_TLS_REJECT_UNAUTHORIZED", "0"),
             ("TOKENIZERS_PARALLELISM", "false"),
+            ("TOKENIZERS_PARALLELISM", "2"),
             ("AUTH_ENABLED", "true"),
             ("AUTH_REQUIRED", "yes"),
             ("API_KEY", "off"),
@@ -955,6 +1002,9 @@ mod tests {
             ("TOKEN_TYPE", "bearer"),
             ("KEY_FILE", "/home/me/key.pem"),
             ("TOKEN_TTL", "3600"),
+            ("API_KEY_ID", "key-slot-1"),
+            // Multi-byte UTF-8 under a non-secret qualifier must never panic on prefix slicing.
+            ("GIT_AUTHOR_NAME", "山田太郎"),
         ] {
             assert!(!secret_env(key, Some(value)), "{key}={value} was vaulted");
         }
@@ -962,6 +1012,10 @@ mod tests {
             ("API_KEY", "small"),
             ("AUTH_TOKEN", "abc"),
             ("PASSWORD", "hunter2"),
+            ("DB_PASSWORD_PROD", "hunter2pass"),
+            ("API_KEY_DEV", "mysecret"),
+            ("API_KEY_1", "small"),
+            ("SMTP_PASSWORD_2", "correcthorsebatterystaple"),
             ("GITHUB_TOKEN", "ghp_0123456789abcdefghij"),
             ("AUTH_HEADER", "Bearer opaque"),
             ("TOKEN_VALUE", "a1b2c3d4e5f6g7h8i9j0"),
