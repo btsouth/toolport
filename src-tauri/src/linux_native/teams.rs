@@ -316,7 +316,7 @@ impl TeamsPage {
             self.content.remove(&child);
         }
         if let Some((notice, is_error)) = notice {
-            if personal {
+            if personal && !is_error {
                 self.show_sync_status(&registry);
             } else {
                 self.set_status(&notice, is_error);
@@ -1342,8 +1342,8 @@ impl TeamsPage {
                     match gtk::gio::spawn_blocking(crate::teams::disconnect).await {
                         Ok(Ok(None)) => page.refresh(),
                         Ok(Ok(Some(warning))) => {
+                            *page.sync_notice.borrow_mut() = Some((warning, true));
                             page.refresh();
-                            page.show_error(&warning);
                         }
                         Ok(Err(error)) => page.show_error(&error),
                         Err(_) => page.show_error(&tr("the team disconnect stopped unexpectedly")),

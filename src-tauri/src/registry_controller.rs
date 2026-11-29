@@ -1993,7 +1993,9 @@ pub fn access_set_references(registry: &Registry, profile_id: &str) -> Vec<Strin
     let uses = |reference: &str| {
         let reference = reference.trim();
         !reference.is_empty()
-            && (reference == profile.id || reference.eq_ignore_ascii_case(&profile.name))
+            && registry
+                .canonical_profile_id(reference)
+                .is_ok_and(|id| id == profile.id)
     };
     let mut clients: Vec<String> = registry
         .client_scopes
@@ -2216,11 +2218,13 @@ pub fn disconnect_client_stdio_with(
         );
     }
     let _lock = acquire_auth_lock(&format!("client-config:{client_id}"))?;
-    let outcome = clients::uninstall_gateway(client_id)?;
-    let mut result = finish_client_config_mutation(outcome, write_registry)?;
-    let warnings = clients::finish_uninstall_with_warnings(client_id, &result.outcome)?;
-    result.outcome.warnings.extend(warnings);
-    Ok(result)
+    clients::with_disconnect_read_limit(|| {
+        let outcome = clients::uninstall_gateway(client_id)?;
+        let mut result = finish_client_config_mutation(outcome, write_registry)?;
+        let warnings = clients::finish_uninstall_with_warnings(client_id, &result.outcome)?;
+        result.outcome.warnings.extend(warnings);
+        Ok(result)
+    })
 }
 
 fn read_registry_exact() -> Result<Registry, String> {
@@ -3644,14 +3648,16 @@ pub(crate) fn disconnect_client_with(
     }
 
     let _lock = acquire_auth_lock(&format!("client-config:{client_id}"))?;
-    let outcome = clients::uninstall_gateway(client_id)?;
-    let mut result = finish_client_config_mutation(outcome, |_| {
-        update_registry(&|registry| {
-            registry.set_client_scope(client_id, None);
-            registry.clear_client_managed_entry(client_id);
-            // The row is what authenticates the bearer, so dropping it in the
-            // same write as the scope revokes the token atomically.
-            registry.http_clients.retain(|row| row.id != http_id);
+    let mut result = clients::with_disconnect_read_limit(|| {
+        let outcome = clients::uninstall_gateway(client_id)?;
+        finish_client_config_mutation(outcome, |_| {
+            update_registry(&|registry| {
+                registry.set_client_scope(client_id, None);
+                registry.clear_client_managed_entry(client_id);
+                // The row is what authenticates the bearer, so dropping it in the
+                // same write as the scope revokes the token atomically.
+                registry.http_clients.retain(|row| row.id != http_id);
+            })
         })
     })?;
     finish_http_disconnect(client_id, &mut result, revoke)?;

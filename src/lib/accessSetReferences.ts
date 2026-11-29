@@ -8,13 +8,17 @@ export function accessSetReferences(registry: Registry, profileId: string): stri
   const profile = registry.profiles.find((p) => p.id === profileId);
   if (!profile) return [];
   const asciiLower = (value: string) => value.replace(/[A-Z]/g, (ch) => ch.toLowerCase());
-  const uses = (reference: string | undefined) => {
+  const resolveCanonicalId = (reference: string | undefined): string | null => {
     const value = (reference ?? "").trim();
-    return (
-      value !== "" &&
-      (value === profile.id || asciiLower(value) === asciiLower(profile.name))
-    );
+    if (value === "") return null;
+    const byId = registry.profiles.find((p) => p.id === value);
+    if (byId) return byId.id;
+    const lower = asciiLower(value);
+    const byName = registry.profiles.filter((p) => asciiLower(p.name) === lower);
+    return byName.length === 1 ? byName[0].id : null;
   };
+  const uses = (reference: string | undefined) =>
+    resolveCanonicalId(reference) === profile.id;
   const clients = Object.entries(registry.clientScopes ?? {})
     .filter(([, scope]) => uses(scope))
     .map(([client]) => client)

@@ -117,9 +117,10 @@ pub(crate) fn secret_env(key: &str, value: Option<&str>) -> bool {
             return true;
         }
     }
+    let trimmed = value.trim();
     if ["sk-", "ghp_", "github_pat_", "xox", "AKIA", "-----BEGIN"]
         .iter()
-        .any(|prefix| value.starts_with(prefix))
+        .any(|prefix| trimmed.starts_with(prefix))
     {
         return true;
     }
@@ -1017,6 +1018,7 @@ mod tests {
             ("API_KEY_1", "small"),
             ("SMTP_PASSWORD_2", "correcthorsebatterystaple"),
             ("GITHUB_TOKEN", "ghp_0123456789abcdefghij"),
+            ("AUTH_FILE", " ghp_0123456789abcdefghij "),
             ("AUTH_HEADER", "Bearer opaque"),
             ("TOKEN_VALUE", "a1b2c3d4e5f6g7h8i9j0"),
             ("AUTH_URL", "https://user:pw@host/x"),

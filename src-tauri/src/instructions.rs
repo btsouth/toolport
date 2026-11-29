@@ -219,15 +219,17 @@ fn find_block(existing: &str, scope: Scope) -> Option<(usize, usize)> {
     Some((start, end))
 }
 
-/// Whether `scope`'s markers in `existing` form at most one complete block. A START with
-/// no END after it, or a second START, is a hand-edited file: appending a fresh block there
-/// would let the next sync match the orphan START against the new END and delete the user's
-/// text between them.
+/// Whether `scope`'s markers in `existing` form at most one complete block.
+/// Orphan or duplicate START/END markers, or an END before START, mark a
+/// hand-edited file that Toolport refuses to rewrite.
 fn markers_are_sound(existing: &str, scope: Scope) -> bool {
-    let prefix = scope.sentinel_start_prefix();
-    match existing.match_indices(prefix).count() {
-        0 => true,
-        1 => find_block(existing, scope).is_some(),
+    let starts = existing
+        .match_indices(scope.sentinel_start_prefix())
+        .count();
+    let ends = existing.match_indices(scope.sentinel_end()).count();
+    match (starts, ends) {
+        (0, 0) => true,
+        (1, 1) => find_block(existing, scope).is_some(),
         _ => false,
     }
 }
@@ -1011,5 +1013,35 @@ mod tests {
         assert!(std::fs::read_to_string(&mangled)
             .unwrap()
             .contains(SENTINEL_START_PREFIX));
+    }
+
+    #[test]
+    fn orphan_and_duplicate_end_markers_are_rejected() {
+        let s = Scratch::new();
+        let valid_block = render_block(Scope::Team, TEAM, 1, "Org rule");
+        for (name, content) in [
+            ("orphan-end.md", format!("user text\n{SENTINEL_END}\n")),
+            (
+                "duplicate-end.md",
+                format!("{valid_block}\nuser text\n{SENTINEL_END}\n"),
+            ),
+            (
+                "end-before-block.md",
+                format!("{SENTINEL_END}\nuser text\n{valid_block}\n"),
+            ),
+        ] {
+            let t = block_target(s.path(name), Scope::Team);
+            std::fs::write(&t.path, &content).unwrap();
+            assert_eq!(
+                current_state(&t, TEAM, 1, "Org rule"),
+                ApplyState::Error,
+                "{name} should fail current_state"
+            );
+            assert!(
+                matches!(write_target(&t, TEAM, 1, "Org rule"), ApplyState::Error),
+                "{name} should fail write_target"
+            );
+            assert_eq!(std::fs::read_to_string(&t.path).unwrap(), content);
+        }
     }
 }
