@@ -1,5 +1,5 @@
 cask "toolport" do
-  version "2.4.3"
+  version "2.4.4"
 
   on_arm do
     sha256 "ee86add7dbf65aedc5e5c0df4c17e7f3478f1d3244a975bdeb2468657d7c045d"

@@ -6,19 +6,54 @@ Entries before the rename below shipped under the project's former name, Conduit
 
 ## [Unreleased]
 
+## [2.4.4] - 2026-11-28
+
+Toolport 2.4.4 moves client config backups into a local encrypted vault so
+Windows Credential Manager can no longer fill up, turns Code mode on by
+default, adds CodeBuddy Code support, and hardens config writes, OAuth
+refresh, and credential import.
+
 ### Added
 
 - CodeBuddy Code is a supported client. Toolport finds it, connects it through
   `~/.codebuddy/.mcp.json` (or the older `~/.codebuddy/mcp.json` or
   `~/.codebuddy.json` you already have, and `CODEBUDDY_CONFIG_DIR`), keeps the
-  file's comments, and imports the servers already set up there. (#1451)
+  file's comments, cleans up older candidate files after a switch, and imports
+  the servers already set up there. (#1451, #1453)
 
 ### Changed
 
 - Code mode is now on by default for new installs, existing 2.0-2.4.3 desktop
   installs (preserving explicit 1.x opt-outs and any opt-out in Settings), and
   headless registries that omit `codeMode`. Headless and shared HTTP operators
-  who want Code mode off can set `"codeMode": false` in the registry.
+  who want Code mode off can set `"codeMode": false` in the registry. (#1454)
+
+### Fixed
+
+- Client config backups now live in a local XChaCha20-Poly1305 encrypted vault
+  wrapped by Windows DPAPI (0 Credential Manager slots) or a single OS keychain
+  key on Linux and macOS, while existing v1 keychain backups stay readable and
+  restorable. Windows also reclaims orphaned Toolport backup entries when the
+  store is full, stops no-op backup rewrites, and avoids blocking Connect on an
+  orphaned backup envelope. (#1450, #1455)
+- Values shorter than 4 characters (such as `PYTHONUTF8=1`) no longer scrub
+  every digit from logs and tool output, while backups still redact them
+  exactly. (#1455)
+- Importing servers no longer vaults plain switch values like
+  `NODE_TLS_REJECT_UNAUTHORIZED=0`, `TOKENIZERS_PARALLELISM=false`, or
+  `AUTH_ENABLED=true`, while keeping suffixed credentials vaulted. (#1456)
+- Windows client config writes now retry transient sharing violations safely,
+  restore displaced files on partial failure, and detach the shared daemon from
+  the starting console and job. (#1456)
+- OAuth refreshes that finish after Sign out, Sign in, or a pasted token are
+  discarded instead of overwriting the newer sign-in, numeric string
+  `expires_in` values are accepted, and OAuth HTTP responses are bounded to
+  1 MiB. (#1456)
+- Disconnect now reads oversized configs such as `~/.claude.json` up to
+  512 MiB (including rollback), `toolport up` appends rule files atomically
+  without overwriting unreadable ones, team rules reject malformed START/END
+  markers, GTK saves new servers with launch inputs in one step, and both
+  shells confirm deleting an access set with what still uses it. (#1456)
 
 ## [2.4.3] - 2026-11-26
 
