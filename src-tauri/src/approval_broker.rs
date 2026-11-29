@@ -1454,14 +1454,19 @@ mod tests {
 
     #[test]
     fn a_decision_that_wins_the_timeout_race_is_the_one_delivered() {
-        // A decision made in time is returned as it is.
+        // A decision that arrives during the wait is returned as it is.
         let b = broker();
         let rx = park(&b, "prompt");
-        b.decide("prompt", true).unwrap();
+        let deciding = b.clone();
+        let decide = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            deciding.decide("prompt", true).map(|_| ())
+        });
         assert_eq!(
-            await_decision(&b, "prompt", &rx, Duration::from_secs(1)),
+            await_decision(&b, "prompt", &rx, Duration::from_secs(30)),
             ApprovalDecision::Approved
         );
+        decide.join().unwrap().unwrap();
 
         // Nobody decided: the wait times out and withdraws the prompt.
         let rx = park(&b, "idle");
