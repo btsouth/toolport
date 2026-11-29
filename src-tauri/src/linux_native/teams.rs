@@ -67,6 +67,7 @@ struct ActionError {
     message: String,
     at: std::time::Instant,
     retry: Option<ErrorRetry>,
+    plain: bool,
 }
 
 impl TeamsPage {
@@ -305,8 +306,8 @@ impl TeamsPage {
             } else if self.pending.borrow().is_some() {
                 self.set_status(&tr("Waiting for invitation approval."), false);
                 self.feedback.remove_css_class("success");
-            } else if let Some((error, retry)) = self.recent_action_error() {
-                self.present_failure(&error, retry);
+            } else if let Some((error, retry, plain)) = self.recent_action_error() {
+                self.present_failure(&error, retry, plain);
             } else {
                 self.set_status("", false);
                 self.feedback.remove_css_class("success");
@@ -340,8 +341,8 @@ impl TeamsPage {
             self.feedback.remove_css_class("success");
             if self.pending.borrow().is_some() {
                 self.set_status(&tr("Waiting for invitation approval."), false);
-            } else if let Some((error, retry)) = self.recent_action_error() {
-                self.present_failure(&error, retry);
+            } else if let Some((error, retry, plain)) = self.recent_action_error() {
+                self.present_failure(&error, retry, plain);
             } else {
                 self.set_status("", false);
             }
@@ -352,10 +353,10 @@ impl TeamsPage {
         }
     }
 
-    fn recent_action_error(&self) -> Option<(String, Option<ErrorRetry>)> {
+    fn recent_action_error(&self) -> Option<(String, Option<ErrorRetry>, bool)> {
         self.action_error.borrow().as_ref().and_then(|error| {
             (error.at.elapsed() < std::time::Duration::from_secs(30))
-                .then(|| (error.message.clone(), error.retry.clone()))
+                .then(|| (error.message.clone(), error.retry.clone(), error.plain))
         })
     }
 
@@ -364,14 +365,14 @@ impl TeamsPage {
         if !crate::personal_sync::is_personal(registry) {
             self.render_sync_status();
             // The status line stays; a failed sync or read keeps its Retry callout.
-            if let Some((error, Some(retry))) = recent_error {
+            if let Some((error, Some(retry), _)) = recent_error {
                 self.show_callout(&error, retry);
             }
             return;
         }
-        if let Some((error, retry)) = recent_error {
+        if let Some((error, retry, plain)) = recent_error {
             // Replay with the original Retry so a sync failure still retries the sync.
-            self.present_failure(&error, retry);
+            self.present_failure(&error, retry, plain);
             return;
         }
         // The status line under the title says it; the banner only carries errors.
@@ -1353,7 +1354,7 @@ impl TeamsPage {
                             page.refresh();
                         }
                         Ok(Ok(Some(warning))) => {
-                            page.show_error(&warning);
+                            page.show_warning(&warning);
                             page.refresh();
                         }
                         Ok(Err(error)) => page.show_error(&error),
@@ -1400,30 +1401,47 @@ impl TeamsPage {
         self.show_failure(error, None);
     }
 
+    /// Show a non-sync warning (such as a post-disconnect token cleanup warning)
+    /// verbatim without the "Sync error:" prefix, surviving watcher refreshes.
+    fn show_warning(&self, warning: &str) {
+        *self.action_error.borrow_mut() = Some(ActionError {
+            message: warning.to_string(),
+            at: std::time::Instant::now(),
+            retry: None,
+            plain: true,
+        });
+        self.present_failure(warning, None, true);
+    }
+
     fn show_failure(&self, error: &str, retry: Option<ErrorRetry>) {
         // A new failure starts its own 30 seconds, even when the message repeats.
         *self.action_error.borrow_mut() = Some(ActionError {
             message: error.to_string(),
             at: std::time::Instant::now(),
             retry: retry.clone(),
+            plain: false,
         });
-        self.present_failure(error, retry);
+        self.present_failure(error, retry, false);
     }
 
     /// Show a failure without restarting its deadline, for redraws that replay it.
-    fn present_failure(&self, error: &str, retry: Option<ErrorRetry>) {
+    fn present_failure(&self, error: &str, retry: Option<ErrorRetry>, plain: bool) {
         while let Some(child) = self.errors.first_child() {
             self.errors.remove(&child);
         }
         self.feedback.remove_css_class("success");
         self.feedback.add_css_class("error");
         let Some(retry) = retry else {
-            l10n::bind_formatted_label(
-                &self.feedback,
-                msg("Sync error: {error}"),
-                &[("error", (error))],
-            );
-            self.feedback.set_visible(true);
+            if plain {
+                self.set_status(error, true);
+            } else {
+                l10n::bind_formatted_label(
+                    &self.feedback,
+                    msg("Sync error: {error}"),
+                    &[("error", (error))],
+                );
+                self.feedback.set_visible(true);
+            }
             return;
         };
         // The callout carries the error, so the inline line stays hidden.
@@ -3082,7 +3100,7 @@ mod tests {
             super::super::build_content(&app, crate::approval_broker::start_native());
         let page = super::TeamsPage::new(&app, server_page);
         let warning = "Disconnected from the team, but the saved token could not be cleared.";
-        page.show_error(warning);
+        page.show_warning(warning);
         // First refresh (disconnect handler) and second refresh (100ms file watcher)
         // must both keep the recent disconnect warning visible.
         page.render(crate::registry::Registry::default());
