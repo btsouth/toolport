@@ -1125,6 +1125,7 @@ impl ResourceSubscriptionTable {
         self.check_limits(session)?;
         if self.uri_owner.contains_key(uri) {
             // Downstream already open for other sessions.
+            self.same_owner(uri, owner)?;
             self.insert_local(session, uri, owner);
             return Ok(BeginSubscribe::Joined);
         }
@@ -1161,9 +1162,22 @@ impl ResourceSubscriptionTable {
         if !self.uri_owner.contains_key(uri) {
             return Err("downstream resource subscription is not open".to_string());
         }
+        self.same_owner(uri, owner)?;
         self.check_limits(session)?;
         self.insert_local(session, uri, owner);
         Ok(())
+    }
+
+    /// Clients with different scopes can resolve one URI to different servers.
+    /// A session joins an open subscription only when its own owner holds it,
+    /// or it would get another server's updates and no subscription of its own.
+    fn same_owner(&self, uri: &str, owner: &str) -> Result<(), String> {
+        match self.uri_owner.get(uri) {
+            Some(held) if held != owner => {
+                Err("this resource is subscribed through another server; try again later".into())
+            }
+            _ => Ok(()),
+        }
     }
 
     /// Remove one subscription. Returns the owner when this was the last session
@@ -38075,6 +38089,36 @@ mod tests {
         let dropped = table.drop_session("http-1");
         assert_eq!(dropped.len(), 2);
         assert!(table.sessions_for_uri("file://b").is_empty());
+    }
+
+    /// Two clients whose scopes resolve one URI to different servers never
+    /// share that URI's subscription.
+    #[test]
+    fn a_session_never_joins_a_subscription_another_owner_holds() {
+        let mut table = ResourceSubscriptionTable::default();
+        let lead = match table
+            .begin_subscribe("s1", "docs://guide", "alpha")
+            .unwrap()
+        {
+            BeginSubscribe::Lead(gate) => gate,
+            _ => panic!("expected Lead"),
+        };
+        match table.begin_subscribe("s2", "docs://guide", "beta") {
+            Ok(BeginSubscribe::Wait(_)) => {}
+            _ => panic!("a waiter waits for the open in flight"),
+        }
+        table.finish_open_ok("docs://guide", &lead);
+        assert!(table.join_open("s2", "docs://guide", "beta").is_err());
+        assert!(table.begin_subscribe("s2", "docs://guide", "beta").is_err());
+        assert_eq!(table.sessions_for_uri("docs://guide").len(), 1);
+        // The same owner still joins.
+        assert!(matches!(
+            table
+                .begin_subscribe("s3", "docs://guide", "alpha")
+                .unwrap(),
+            BeginSubscribe::Joined
+        ));
+        assert_eq!(table.sessions_for_uri("docs://guide").len(), 2);
     }
 
     #[test]

@@ -255,18 +255,21 @@ fn backup(agent: Agent, path: &Path) -> Result<(), String> {
         Agent::ClaudeCode => "claude-code",
         Agent::Codex => "codex",
     };
-    crate::clients::backup_config(client, path)?;
-    remove_plain_backups();
-    Ok(())
+    crate::clients::backup_config(client, path).map(|_| ())
 }
 
 /// Earlier versions copied the settings file, unsealed, into `backups/hooks`
-/// and never removed a copy. Nothing reads them back, so once the file is kept
-/// in the sealed store they go. Best effort: purge owns what is left.
+/// and never removed a copy. Nothing reads them back, so every applied install
+/// or uninstall removes them, whether or not it edits a file. Best effort:
+/// purge owns what is left.
 fn remove_plain_backups() {
     let Ok(dir) = super::data_dir().map(|data| data.join("backups").join("hooks")) else {
         return;
     };
+    // Never follow a link out of the data folder to delete someone else's files.
+    if !std::fs::symlink_metadata(&dir).is_ok_and(|meta| meta.is_dir()) {
+        return;
+    }
     let Ok(entries) = std::fs::read_dir(&dir) else {
         return;
     };
@@ -608,6 +611,9 @@ pub fn command(ctx: &Ctx, args: &Args) -> Result<i32, CliError> {
             for p in planned {
                 let a = p.agent;
                 results.push((a, apply_target(p, install, dry_run, &mut notes)));
+            }
+            if !dry_run {
+                remove_plain_backups();
             }
             let failed = results.iter().any(|(_, r)| r.is_err());
             if ctx.json {

@@ -14070,11 +14070,15 @@ mod tests {
         let fixture = CoreFixture::new("prompt-keeps-deadline", "");
         let (handler, asked, answer) = held_prompt_handler();
         *fixture.core.server_handler.lock().unwrap() = Some(handler);
-        let timeout = std::time::Duration::from_millis(400);
+        let timeout = std::time::Duration::from_millis(1_000);
         let held = std::time::Duration::from_millis(300);
+        // The server spends most of its budget before it asks, so a fresh
+        // budget after the prompt would end far later than the remainder.
+        let spent = std::time::Duration::from_millis(600);
         let started = std::time::Instant::now();
         let call = timed_call(&fixture, timeout);
         fixture.wait_for_pending(1);
+        std::thread::sleep(spent);
 
         fixture.server_says(elicitation("srv-ask"));
         asked
@@ -14097,8 +14101,9 @@ mod tests {
             "{error:?}"
         );
         assert!(waited >= timeout + held, "gave up after {waited:?}");
+        // A restarted budget ends at spent + held + timeout (1.9s).
         assert!(
-            waited < timeout * 2 + held,
+            waited < timeout + held + spent / 2,
             "the prompt must not restart the whole timeout: {waited:?}"
         );
     }

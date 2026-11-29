@@ -319,6 +319,16 @@ pub(crate) fn defined_by_others(id: &str) -> bool {
     }
 }
 
+/// Whether server `id` has a local authentication binding to one of the
+/// user's own servers. [`owner`] refuses a binding that no longer holds, so a
+/// read that got past it may trust this.
+pub(crate) fn bound_to_own_server(id: &str) -> bool {
+    snapshot()
+        .ok()
+        .flatten()
+        .is_some_and(|reg| bindings(&reg).is_ok_and(|bound| bound.contains_key(id)))
+}
+
 /// Keep non-secret local inputs and profile restrictions across a normal re-sync.
 /// Neither is taken from another member or inferred merely from a matching name.
 pub(crate) fn reconcile(reg: &mut Registry, previous: &[ServerEntry]) {

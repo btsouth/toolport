@@ -238,6 +238,28 @@ fn hook_install_and_uninstall_touch_only_toolports_entry() {
     assert_eq!(kept("claude-code", "settings.json"), 2);
     assert_eq!(kept("codex", "hooks.json"), 1);
     assert_eq!(kept("codex", "config.toml"), 1);
+
+    // An install that has nothing to edit still removes a plain copy left by
+    // an earlier version: the hook was already in place before the upgrade.
+    assert!(f.run(&["hook", "install", "--yes"]).status.success());
+    std::fs::create_dir_all(plain.parent().unwrap()).unwrap();
+    std::fs::write(&plain, format!("TOKEN = \"{SECRET}\"\n")).unwrap();
+    let out = f.run(&["hook", "install", "--yes"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(!plain.exists(), "an unchanged install removes plain copies");
+
+    // A `backups/hooks` that links elsewhere is never followed.
+    #[cfg(unix)]
+    {
+        std::fs::remove_dir_all(f.data.join("backups/hooks")).ok();
+        let outside = f.home.join("not-toolport");
+        std::fs::create_dir_all(&outside).unwrap();
+        let theirs = outside.join("codex-1764300000000-config.toml");
+        std::fs::write(&theirs, "theirs").unwrap();
+        std::os::unix::fs::symlink(&outside, f.data.join("backups/hooks")).unwrap();
+        assert!(f.run(&["hook", "uninstall", "--yes"]).status.success());
+        assert_eq!(std::fs::read_to_string(&theirs).unwrap(), "theirs");
+    }
 }
 
 #[test]

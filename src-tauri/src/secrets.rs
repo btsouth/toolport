@@ -3477,14 +3477,15 @@ fn env_secret_override(key: &str) -> Option<String> {
 /// `GITHUB_TOKEN` and be handed the value set for another server, which a
 /// remote server then sends to its own URL as the bearer token. Those servers
 /// get no override: the rule `secret_refs::check_policy` already applies to
-/// their `env:` references. A team copy bound to one of the user's own servers
-/// reads that server's credentials, its override included.
+/// their `env:` references. A team copy with a local authentication binding to
+/// one of the user's own servers reads that server's credentials, its override
+/// included. Personal sync owner metadata alone is not such a binding.
 fn env_secret_override_for(asked: &str, owner: &str, key: &str) -> Option<String> {
     let value = env_secret_override(key)?;
     // The registry is read only once an override exists for this key.
     let own = asked == INTERNAL_SERVER_ID
-        || owner != asked
-        || !crate::local_auth::defined_by_others(asked);
+        || !crate::local_auth::defined_by_others(asked)
+        || (owner != asked && crate::local_auth::bound_to_own_server(asked));
     own.then_some(value)
 }
 
@@ -4411,10 +4412,29 @@ pub(crate) mod tests {
                     server("override-imported", Some("imported:cursor")),
                     server("override-shared", Some("shared")),
                     server("override-team", Some("team:t-1")),
+                    // A team copy whose personal sync owner metadata names
+                    // the user's own server, with no local auth binding.
+                    serde_json::from_value(serde_json::json!({
+                        "id": "override-synced", "name": "override-synced",
+                        "transport": "stdio", "command": "run-server",
+                        "env": [{ "key": KEY, "secret": true }],
+                        "source": "team:t-1",
+                        "personalSyncCredentialDestination": "unbound"
+                    }))
+                    .unwrap(),
                 ],
                 ..Default::default()
             };
+            let mut registry = registry;
+            registry.unknown_fields.insert(
+                "personalSyncCredentialOwners".into(),
+                serde_json::json!({ "override-synced": "override-own" }),
+            );
             crate::registry::save(&registry).unwrap();
+            assert_eq!(
+                crate::local_auth::owner("override-synced").unwrap(),
+                "override-own"
+            );
 
             for own in ["override-own", "override-imported", "override-unsaved"] {
                 assert_eq!(
@@ -4428,7 +4448,7 @@ pub(crate) mod tests {
                     "{own}"
                 );
             }
-            for others in ["override-shared", "override-team"] {
+            for others in ["override-shared", "override-team", "override-synced"] {
                 assert_eq!(get_secret_result(others, KEY).unwrap(), None, "{others}");
                 assert_eq!(
                     get_secret_without_prompt(others, KEY).unwrap(),
