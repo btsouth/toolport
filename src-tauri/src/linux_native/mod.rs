@@ -277,7 +277,7 @@ struct NativeStartup {
 fn load_native_startup(
     app: gtk::glib::SendWeakRef<adw::Application>,
 ) -> Result<NativeStartup, String> {
-    let registry = crate::registry::load()?;
+    let registry = crate::registry::load_for_desktop_startup()?;
     if !registry.live_inspect {
         crate::inspect::clear();
     }
