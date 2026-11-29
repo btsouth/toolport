@@ -43,4 +43,23 @@ describe("accessSetReferences", () => {
       ),
     ).toEqual([]);
   });
+
+  it("prefers exact profile id over name and ignores ambiguous names", () => {
+    const shadowed: Registry = {
+      ...registry,
+      profiles: [
+        { id: "my-work", name: "My Work", enabledServerIds: [] },
+        { id: "my-work-2", name: "my-work", enabledServerIds: [] },
+        { id: "dup-a", name: "Shared", enabledServerIds: [] },
+        { id: "dup-b", name: "shared", enabledServerIds: [] },
+      ],
+      clientScopes: { cursor: "my-work", zed: "Shared" },
+      httpClients: [],
+      folderProfiles: [],
+    };
+    expect(accessSetReferences(shadowed, "my-work")).toEqual(["cursor"]);
+    expect(accessSetReferences(shadowed, "my-work-2")).toEqual([]);
+    expect(accessSetReferences(shadowed, "dup-a")).toEqual([]);
+    expect(accessSetReferences(shadowed, "dup-b")).toEqual([]);
+  });
 });

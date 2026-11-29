@@ -305,6 +305,8 @@ impl TeamsPage {
             } else if self.pending.borrow().is_some() {
                 self.set_status(&tr("Waiting for invitation approval."), false);
                 self.feedback.remove_css_class("success");
+            } else if let Some((error, retry)) = self.recent_action_error() {
+                self.present_failure(&error, retry);
             } else {
                 self.set_status("", false);
                 self.feedback.remove_css_class("success");
@@ -316,7 +318,7 @@ impl TeamsPage {
             self.content.remove(&child);
         }
         if let Some((notice, is_error)) = notice {
-            if personal && !is_error {
+            if personal {
                 self.show_sync_status(&registry);
             } else {
                 self.set_status(&notice, is_error);
@@ -338,6 +340,8 @@ impl TeamsPage {
             self.feedback.remove_css_class("success");
             if self.pending.borrow().is_some() {
                 self.set_status(&tr("Waiting for invitation approval."), false);
+            } else if let Some((error, retry)) = self.recent_action_error() {
+                self.present_failure(&error, retry);
             } else {
                 self.set_status("", false);
             }
@@ -348,11 +352,15 @@ impl TeamsPage {
         }
     }
 
-    fn show_sync_status(&self, registry: &crate::registry::Registry) {
-        let recent_error = self.action_error.borrow().as_ref().and_then(|error| {
+    fn recent_action_error(&self) -> Option<(String, Option<ErrorRetry>)> {
+        self.action_error.borrow().as_ref().and_then(|error| {
             (error.at.elapsed() < std::time::Duration::from_secs(30))
                 .then(|| (error.message.clone(), error.retry.clone()))
-        });
+        })
+    }
+
+    fn show_sync_status(&self, registry: &crate::registry::Registry) {
+        let recent_error = self.recent_action_error();
         if !crate::personal_sync::is_personal(registry) {
             self.render_sync_status();
             // The status line stays; a failed sync or read keeps its Retry callout.
@@ -1340,9 +1348,12 @@ impl TeamsPage {
                 let page = page.clone();
                 gtk::glib::spawn_future_local(async move {
                     match gtk::gio::spawn_blocking(crate::teams::disconnect).await {
-                        Ok(Ok(None)) => page.refresh(),
+                        Ok(Ok(None)) => {
+                            *page.action_error.borrow_mut() = None;
+                            page.refresh();
+                        }
                         Ok(Ok(Some(warning))) => {
-                            *page.sync_notice.borrow_mut() = Some((warning, true));
+                            page.show_error(&warning);
                             page.refresh();
                         }
                         Ok(Err(error)) => page.show_error(&error),
@@ -3057,6 +3068,31 @@ mod tests {
         assert!(text.contains("HTTP 500. Sync status could not be saved"));
         assert!(!text.contains("Last sync succeeded"));
         assert_eq!(crate::team_sync_status::current().last_success_ms, success);
+    }
+
+    #[test]
+    #[ignore = "requires an isolated GTK desktop; run in omabox"]
+    fn disconnect_warning_survives_subsequent_refreshes() {
+        adw::init().unwrap();
+        let _data = crate::registry::DataDirTestEnv::new("native-disconnect-warning-refresh");
+        let app = adw::Application::builder()
+            .application_id("app.toolport.DisconnectWarningFixture")
+            .build();
+        let (_, server_page, _) =
+            super::super::build_content(&app, crate::approval_broker::start_native());
+        let page = super::TeamsPage::new(&app, server_page);
+        let warning = "Disconnected from the team, but the saved token could not be cleared.";
+        page.show_error(warning);
+        // First refresh (disconnect handler) and second refresh (100ms file watcher)
+        // must both keep the recent disconnect warning visible.
+        page.render(crate::registry::Registry::default());
+        assert!(page.feedback.is_visible());
+        assert!(page.feedback.has_css_class("error"));
+        assert_eq!(page.feedback.label(), warning);
+        page.render(crate::registry::Registry::default());
+        assert!(page.feedback.is_visible());
+        assert!(page.feedback.has_css_class("error"));
+        assert_eq!(page.feedback.label(), warning);
     }
 
     #[test]
