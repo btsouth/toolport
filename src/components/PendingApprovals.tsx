@@ -172,7 +172,6 @@ export function PendingApprovals({
   // The broker has already denied a call whose deadline passed, and refuses a late
   // decision with an error. The row stays until the next poll removes it, so its
   // controls are off for that moment instead of offering a choice that cannot land.
-  /* eslint-disable-next-line react-hooks/refs -- Same first-sighting fallback the countdown reads. */
   const deadlineOf = (a: PendingApproval) =>
     a.deadlineMs ?? (seenAt.current.get(a.id) ?? now) + TIMEOUT_MS;
   const isExpired = (a: PendingApproval) => deadlineOf(a) <= now;
