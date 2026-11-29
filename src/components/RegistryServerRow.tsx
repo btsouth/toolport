@@ -41,6 +41,7 @@ import {
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
+  DropdownMenuLabel,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { probeRegistered } from "@/lib/api";
@@ -542,6 +543,12 @@ export function RegistryServerRow({
                 >
                   {t("Remove")}
                 </DropdownMenuItem>
+                {/* Why Edit, Duplicate and Remove are off, as in the GTK menu. */}
+                {isTeam && (
+                  <DropdownMenuLabel className="max-w-56 font-normal whitespace-normal">
+                    {t("Managed by your team. Ask an admin to change or remove it.")}
+                  </DropdownMenuLabel>
+                )}
               </DropdownMenuContent>
             </DropdownMenu>
           )}

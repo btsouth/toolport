@@ -425,6 +425,34 @@ describe("RegistryServerRow actions menu", () => {
     );
   });
 
+  it("says why a team server's Edit, Duplicate and Remove are off", async () => {
+    const user = userEvent.setup();
+    renderRow(true, health({ ok: true }), { ...server, source: "team:t" });
+    await user.click(screen.getByRole("button", { name: "Actions for Example" }));
+    for (const name of ["Edit", "Duplicate", "Remove"]) {
+      expect(screen.getByRole("menuitem", { name })).toHaveAttribute(
+        "aria-disabled",
+        "true",
+      );
+    }
+    expect(
+      within(screen.getByRole("menu")).getByText(
+        "Managed by your team. Ask an admin to change or remove it.",
+      ),
+    ).toBeInTheDocument();
+  });
+
+  it("shows no team note for a server the user owns", async () => {
+    const user = userEvent.setup();
+    renderRow(true, health({ ok: true }));
+    await user.click(screen.getByRole("button", { name: "Actions for Example" }));
+    expect(
+      within(screen.getByRole("menu")).queryByText(
+        "Managed by your team. Ask an admin to change or remove it.",
+      ),
+    ).not.toBeInTheDocument();
+  });
+
   it("leaves out Authentication for a local server", async () => {
     const user = userEvent.setup();
     renderRow(true, health({ ok: true }));
