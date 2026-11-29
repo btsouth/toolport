@@ -289,131 +289,189 @@ fn alias_distance(a: &str, b: &str) -> usize {
     row[b.len()]
 }
 
-/// Bound URI/template matching so a hostile client URI cannot blow the stack
-/// or dominate the request thread with pathological backtracking.
+/// Bound URI/template matching so neither a hostile client URI nor a hostile
+/// downstream template can dominate the request thread.
 const MAX_URI_MATCH_LEN: usize = 8_192;
 const MAX_TEMPLATE_MATCH_LEN: usize = 1_024;
+/// More variables than a real template uses. A template past this never matches.
+const MAX_TEMPLATE_VARIABLES: usize = 16;
+/// Matching work, in URI bytes examined, that one ownership lookup may spend
+/// across every template it tries. One template at the length and variable caps
+/// above always fits; a server that lists thousands of costly templates does not.
+const TEMPLATE_MATCH_BUDGET: usize = 16_000_000;
+
+/// One piece of a parsed URI template.
+#[derive(Debug, PartialEq, Eq)]
+enum TemplatePart<'a> {
+    Literal(&'a str),
+    /// Level-1 `{var}`: one or more characters of a single path segment.
+    Segment,
+    /// `{+var}` / `{#var}` (Level 2): one or more characters, slashes included.
+    Rest,
+}
+
+/// How tightly a template pins the URIs it matches. Ordered so the greater
+/// value is the more specific template: longest literal prefix, then most
+/// literal text, then fewest slash-crossing variables, then fewest variables.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct TemplateSpecificity {
+    prefix: usize,
+    literal: usize,
+    rest: std::cmp::Reverse<usize>,
+    variables: std::cmp::Reverse<usize>,
+}
+
+/// The lookup ran out of [`TEMPLATE_MATCH_BUDGET`].
+#[derive(Debug, PartialEq, Eq)]
+struct TemplateBudgetSpent;
+
+/// Split an RFC 6570 template into literals and variables. `None` for a
+/// template that is too long, has an unclosed `{`, or has too many variables.
+fn parse_uri_template(template: &str) -> Option<Vec<TemplatePart<'_>>> {
+    if template.len() > MAX_TEMPLATE_MATCH_LEN {
+        return None;
+    }
+    let mut parts = Vec::new();
+    let mut variables = 0;
+    let mut rest = template;
+    while let Some(open) = rest.find('{') {
+        let (literal, after_open) = rest.split_at(open);
+        if !literal.is_empty() {
+            parts.push(TemplatePart::Literal(literal));
+        }
+        let close = after_open.find('}')?;
+        variables += 1;
+        if variables > MAX_TEMPLATE_VARIABLES {
+            return None;
+        }
+        let expression = &after_open[1..close];
+        parts.push(
+            if expression.starts_with('+') || expression.starts_with('#') {
+                TemplatePart::Rest
+            } else {
+                TemplatePart::Segment
+            },
+        );
+        rest = &after_open[close + 1..];
+    }
+    if !rest.is_empty() {
+        parts.push(TemplatePart::Literal(rest));
+    }
+    Some(parts)
+}
+
+fn template_specificity(parts: &[TemplatePart<'_>]) -> TemplateSpecificity {
+    let prefix = match parts.first() {
+        Some(TemplatePart::Literal(literal)) => literal.len(),
+        _ => 0,
+    };
+    let mut literal = 0;
+    let mut rest = 0;
+    let mut variables = 0;
+    for part in parts {
+        match part {
+            TemplatePart::Literal(text) => literal += text.len(),
+            TemplatePart::Rest => {
+                rest += 1;
+                variables += 1;
+            }
+            TemplatePart::Segment => variables += 1,
+        }
+    }
+    TemplateSpecificity {
+        prefix,
+        literal,
+        rest: std::cmp::Reverse(rest),
+        variables: std::cmp::Reverse(variables),
+    }
+}
+
+fn spend(budget: &mut usize, cost: usize) -> Result<(), TemplateBudgetSpent> {
+    *budget = budget.checked_sub(cost).ok_or(TemplateBudgetSpent)?;
+    Ok(())
+}
+
+/// Whether the whole of `uri` is an expansion of `parts`.
+///
+/// Tracks the set of URI offsets each part can end at, one pass over the URI
+/// per part, so the work is the part count times the URI length whatever the
+/// template looks like. The recursive matcher this replaces retried every split
+/// of the URI between adjacent variables, which grew exponentially with the
+/// variable count (seven `{+x}` in a row took 13 million calls on a 37-byte URI).
+fn template_parts_match(
+    parts: &[TemplatePart<'_>],
+    uri: &str,
+    budget: &mut usize,
+) -> Result<bool, TemplateBudgetSpent> {
+    let bytes = uri.as_bytes();
+    // Offsets are always char boundaries: a literal is whole chars matched at
+    // one, and a variable ends only where a char ends.
+    let mut ends = vec![false; bytes.len() + 1];
+    ends[0] = true;
+    let mut next = vec![false; bytes.len() + 1];
+    for part in parts {
+        spend(budget, bytes.len() + 1)?;
+        next.fill(false);
+        let mut any = false;
+        match part {
+            TemplatePart::Literal(literal) => {
+                let literal = literal.as_bytes();
+                for start in 0..=bytes.len() {
+                    if !ends[start] || bytes.get(start) != literal.first() {
+                        continue;
+                    }
+                    spend(budget, literal.len())?;
+                    if bytes[start..].starts_with(literal) {
+                        next[start + literal.len()] = true;
+                        any = true;
+                    }
+                }
+            }
+            TemplatePart::Segment | TemplatePart::Rest => {
+                let crosses_slashes = *part == TemplatePart::Rest;
+                let mut open = false;
+                for (start, ch) in uri.char_indices() {
+                    if ch == '/' && !crosses_slashes {
+                        open = false;
+                        continue;
+                    }
+                    open |= ends[start];
+                    if open {
+                        next[start + ch.len_utf8()] = true;
+                        any = true;
+                    }
+                }
+            }
+        }
+        if !any {
+            return Ok(false);
+        }
+        std::mem::swap(&mut ends, &mut next);
+    }
+    Ok(ends[bytes.len()])
+}
+
+/// The specificity of `template` when `uri` is one of its expansions.
+fn match_uri_template(
+    uri: &str,
+    template: &str,
+    budget: &mut usize,
+) -> Result<Option<TemplateSpecificity>, TemplateBudgetSpent> {
+    if uri.len() > MAX_URI_MATCH_LEN {
+        return Ok(None);
+    }
+    let Some(parts) = parse_uri_template(template) else {
+        return Ok(None);
+    };
+    Ok(template_parts_match(&parts, uri, budget)?.then(|| template_specificity(&parts)))
+}
 
 /// True when `uri` is an expansion of an RFC 6570 Level-1 URI template
 /// (`{var}` placeholders). Used to route `resources/read` for expanded
 /// template URIs that were never listed as concrete resources.
 pub fn uri_matches_template(uri: &str, template: &str) -> bool {
-    if uri.len() > MAX_URI_MATCH_LEN || template.len() > MAX_TEMPLATE_MATCH_LEN {
-        return false;
-    }
-    if !template.contains('{') {
-        return uri == template;
-    }
-    let mut pattern = String::from("^");
-    let mut rest = template;
-    while let Some(open) = rest.find('{') {
-        let (literal, after_open) = rest.split_at(open);
-        for ch in literal.chars() {
-            if ".+*?^$()[]{}|\\".contains(ch) {
-                pattern.push('\\');
-            }
-            pattern.push(ch);
-        }
-        let Some(close) = after_open.find('}') else {
-            return false;
-        };
-        // Level-1 `{var}`: one path segment. `{+var}` / `{#var}` (Level 2) match
-        // the remainder, including slashes.
-        let expr = &after_open[1..close];
-        if expr.starts_with('+') || expr.starts_with('#') {
-            pattern.push_str(".+");
-        } else {
-            pattern.push_str("[^/]+");
-        }
-        rest = &after_open[close + 1..];
-    }
-    for ch in rest.chars() {
-        if ".+*?^$()[]{}|\\".contains(ch) {
-            pattern.push('\\');
-        }
-        pattern.push(ch);
-    }
-    pattern.push('$');
-    regex_is_match(&pattern, uri)
-}
-
-/// Tiny anchored match helper so the router does not take a full regex crate
-/// dependency for Level-1 template matching. Only the character classes we emit
-/// above are recognized: literals, `[^/]+`, and `.+`.
-fn regex_is_match(pattern: &str, text: &str) -> bool {
-    // pattern is ^...$ from uri_matches_template.
-    let inner = pattern
-        .strip_prefix('^')
-        .and_then(|p| p.strip_suffix('$'))
-        .unwrap_or(pattern);
-    match_simple_pattern(inner, text)
-}
-
-/// Byte offsets just past each char of `s`, longest prefix first — the lengths a greedy
-/// variable segment should try, in greedy order.
-///
-/// Backtracking used to count raw bytes (`(1..=end).rev()`), which slices mid-codepoint
-/// and panics on any multi-byte URI: matching `file://café` against `file://{name}é`
-/// took the router down. Only whole chars are valid stopping points.
-fn char_end_offsets(s: &str) -> impl Iterator<Item = usize> + '_ {
-    s.char_indices().map(|(i, c)| i + c.len_utf8()).rev()
-}
-
-fn match_simple_pattern(mut pattern: &str, mut text: &str) -> bool {
-    // Iterative literal consumption keeps recursion depth proportional to the
-    // number of placeholders, not the URI length. Variable branches still
-    // backtrack, but inputs are length-capped in uri_matches_template.
-    loop {
-        if pattern.is_empty() {
-            return text.is_empty();
-        }
-        if let Some(rest) = pattern.strip_prefix("[^/]+") {
-            // Match one or more non-slash chars (greedy, then backtrack).
-            if text.is_empty() || text.starts_with('/') {
-                return false;
-            }
-            let end = text.find('/').unwrap_or(text.len());
-            for take in char_end_offsets(&text[..end]) {
-                if match_simple_pattern(rest, &text[take..]) {
-                    return true;
-                }
-            }
-            return false;
-        }
-        if let Some(rest) = pattern.strip_prefix(".+") {
-            if text.is_empty() {
-                return false;
-            }
-            for take in char_end_offsets(text) {
-                if match_simple_pattern(rest, &text[take..]) {
-                    return true;
-                }
-            }
-            return false;
-        }
-        // Consume a run of literal characters without recursing.
-        let (pat_ch, pat_rest) = if let Some(rest) = pattern.strip_prefix('\\') {
-            let mut chars = rest.chars();
-            match chars.next() {
-                Some(c) => (c, chars.as_str()),
-                None => return false,
-            }
-        } else {
-            let mut chars = pattern.chars();
-            match chars.next() {
-                Some(c) => (c, chars.as_str()),
-                None => return text.is_empty(),
-            }
-        };
-        let mut text_chars = text.chars();
-        match text_chars.next() {
-            Some(c) if c == pat_ch => {
-                pattern = pat_rest;
-                text = text_chars.as_str();
-            }
-            _ => return false,
-        }
-    }
+    let mut budget = TEMPLATE_MATCH_BUDGET;
+    matches!(match_uri_template(uri, template, &mut budget), Ok(Some(_)))
 }
 
 /// Normalize client input schemas when reading a legacy catalog snapshot.
@@ -764,6 +822,39 @@ fn report_collision(kind: &'static str, uri: &str, owner: &str, refused: &str) {
         )
     };
     drop(reported);
+    eprintln!("{line}");
+    #[cfg(test)]
+    COLLISION_LINES.with(|lines| lines.borrow_mut().push(line));
+}
+
+/// Report, once, that two servers' templates match the same URIs equally well,
+/// so reads of those URIs are refused.
+fn report_ambiguous_template(template: &str, owner: &str, rival_template: &str, rival: &str) {
+    use std::hash::{Hash as _, Hasher as _};
+    let mut hasher = std::hash::DefaultHasher::new();
+    (
+        "ambiguous resource template",
+        template,
+        owner,
+        rival_template,
+        rival,
+    )
+        .hash(&mut hasher);
+    let key = hasher.finish();
+    let mut reported = REPORTED_COLLISIONS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if reported.overflowed {
+        return;
+    }
+    let seen = reported.seen.get_or_insert_with(HashSet::new);
+    if seen.len() >= MAX_REPORTED_COLLISIONS || !seen.insert(key) {
+        return;
+    }
+    drop(reported);
+    let line = format!(
+        "toolport: resource templates '{template}' from '{owner}' and '{rival_template}' from '{rival}' match the same URIs equally well; refusing reads that both match (reported once)"
+    );
     eprintln!("{line}");
     #[cfg(test)]
     COLLISION_LINES.with(|lines| lines.borrow_mut().push(line));
@@ -4767,10 +4858,18 @@ impl Router {
     /// Falls back to template ownership when `uri` is an expansion of a known
     /// resource template and was never listed as a concrete resource.
     pub fn resource_server(&self, uri: &str) -> Option<&str> {
-        if let Some(owner) = self.resource_routes.get(uri) {
+        self.resource_server_for(uri, &|_| true)
+    }
+
+    /// [`Self::resource_server`] for a caller that may reach only the servers
+    /// `permit` admits. A concrete resource or template owned by any other
+    /// server is not considered at all, so a server the caller cannot see can
+    /// neither claim the URI nor cost the caller any matching work.
+    pub fn resource_server_for(&self, uri: &str, permit: &dyn Fn(&str) -> bool) -> Option<&str> {
+        if let Some(owner) = self.resource_routes.get(uri).filter(|owner| permit(owner)) {
             return Some(owner.as_str());
         }
-        self.template_owner_for_uri(uri)
+        self.template_owner_for_uri(uri, permit)
     }
 
     /// The server that owns resource template `uri_template`, if any.
@@ -4793,17 +4892,52 @@ impl Router {
             .map(|(_, name)| name.as_str())
     }
 
-    /// First-writer template whose `uriTemplate` expands to `uri`, if any.
-    fn template_owner_for_uri(&self, uri: &str) -> Option<&str> {
+    /// The server whose template most specifically expands to `uri`, if any.
+    ///
+    /// Servers this router's policy turns off, and servers `permit` refuses, are
+    /// skipped before any matching. Among the rest the most specific template
+    /// wins, so a catch-all such as `{+x}` cannot take a URI that another
+    /// server's narrower template names. Two servers matching equally well is
+    /// a collision no rule can settle, and the URI is refused.
+    fn template_owner_for_uri(&self, uri: &str, permit: &dyn Fn(&str) -> bool) -> Option<&str> {
+        let mut budget = TEMPLATE_MATCH_BUDGET;
+        let mut best: Option<(TemplateSpecificity, &str, &str)> = None;
+        let mut rival: Option<(&str, &str)> = None;
         for template in &self.resource_templates {
             let Some(uri_template) = template.get("uriTemplate").and_then(|u| u.as_str()) else {
                 continue;
             };
-            if uri_matches_template(uri, uri_template) {
-                return self.template_routes.get(uri_template).map(String::as_str);
+            let Some(owner) = self.template_routes.get(uri_template).map(String::as_str) else {
+                continue;
+            };
+            if !self.policy.allows_server(owner) || !permit(owner) {
+                continue;
+            }
+            let specificity = match match_uri_template(uri, uri_template, &mut budget) {
+                Ok(Some(specificity)) => specificity,
+                Ok(None) => continue,
+                // Unknown ownership is refused, never guessed.
+                Err(TemplateBudgetSpent) => return None,
+            };
+            match best {
+                Some((leading, _, _)) if specificity < leading => {}
+                Some((leading, leader, _)) if specificity == leading => {
+                    if owner != leader {
+                        rival = Some((uri_template, owner));
+                    }
+                }
+                _ => {
+                    best = Some((specificity, owner, uri_template));
+                    rival = None;
+                }
             }
         }
-        None
+        let (_, owner, uri_template) = best?;
+        if let Some((rival_template, rival_owner)) = rival {
+            report_ambiguous_template(uri_template, owner, rival_template, rival_owner);
+            return None;
+        }
+        Some(owner)
     }
 
     /// Resolve which server owns a `completion/complete` reference, and the
@@ -4884,7 +5018,21 @@ impl Router {
             .resource_server(uri)
             .ok_or_else(|| format!("no server owns resource '{uri}'"))?
             .to_string();
-        let slot = self.authorized_slot(&server_id)?;
+        self.read_resource_on_server(&server_id, uri, cancel, meta, mrtr)
+    }
+
+    /// Read `uri` from `server_id`, the owner the caller already resolved with
+    /// [`Self::resource_server_for`]. Resolving again here could pick a server
+    /// outside the caller's scope.
+    pub fn read_resource_on_server(
+        &self,
+        server_id: &str,
+        uri: &str,
+        cancel: Option<CancelContext>,
+        meta: Option<&Value>,
+        mrtr: Option<&MrtrRequest>,
+    ) -> Result<Value, String> {
+        let slot = self.authorized_slot(server_id)?;
         self.call_with_retry(
             &slot,
             cancel.as_ref(),
@@ -4903,7 +5051,17 @@ impl Router {
             .resource_server(uri)
             .ok_or_else(|| format!("no server owns resource '{uri}'"))?
             .to_string();
-        let slot = self.authorized_slot(&server_id)?;
+        self.subscribe_resource_on_server(&server_id, uri)
+    }
+
+    /// Subscribe to `uri` on `server_id`, the owner the caller already resolved
+    /// with [`Self::resource_server_for`].
+    pub fn subscribe_resource_on_server(
+        &self,
+        server_id: &str,
+        uri: &str,
+    ) -> Result<Value, String> {
+        let slot = self.authorized_slot(server_id)?;
         self.call_with_retry(
             &slot,
             None,
@@ -9542,6 +9700,286 @@ mod tests {
         assert_eq!(
             resource["completion"]["values"][0],
             "postgres:resource:postgres://item/{id}:4"
+        );
+    }
+
+    /// A server with `id` whose resource templates are exactly `templates`.
+    fn template_server(id: &str, templates: &[&str]) -> DownstreamServer {
+        let mut server = mock_server(id);
+        server.resource_templates = templates
+            .iter()
+            .map(|template| json!({ "uriTemplate": template, "name": template }))
+            .collect();
+        server
+    }
+
+    /// The work one template match spends, and its answer.
+    fn template_match_cost(uri: &str, template: &str) -> (bool, usize) {
+        let mut budget = TEMPLATE_MATCH_BUDGET;
+        let matched = match_uri_template(uri, template, &mut budget)
+            .unwrap()
+            .is_some();
+        (matched, TEMPLATE_MATCH_BUDGET - budget)
+    }
+
+    /// Seven adjacent `{+x}` before a literal that never matches took 13 million
+    /// recursive calls on this 37-byte URI. The work is now one pass per part.
+    #[test]
+    fn adjacent_template_variables_match_in_linear_work() {
+        let uri = "file:///home/user/project/src/main.rs";
+        let template = "{+a}{+b}{+c}{+d}{+e}{+f}{+g}!";
+        let (matched, cost) = template_match_cost(uri, template);
+        assert!(!matched);
+        assert!(cost <= 8 * (uri.len() + 1), "spent {cost}");
+
+        // The same shape still matches what it should.
+        assert!(uri_matches_template(
+            "abcdefg",
+            "{+a}{+b}{+c}{+d}{+e}{+f}{+g}"
+        ));
+        assert!(!uri_matches_template(
+            "abcdef",
+            "{+a}{+b}{+c}{+d}{+e}{+f}{+g}"
+        ));
+        assert!(uri_matches_template("abcdefg!", template));
+
+        // A literal that cannot start where the URI does ends the match after
+        // one pass, whatever follows it.
+        let (matched, cost) = template_match_cost(uri, "zzz{+a}{+b}{+c}");
+        assert!(!matched);
+        assert_eq!(cost, uri.len() + 1);
+        // Comparing a literal at each place it could start is charged too.
+        let run = "a".repeat(100);
+        let (matched, cost) = template_match_cost(&run, "{+x}aaaaaaaaaa!");
+        assert!(!matched);
+        assert_eq!(cost, 2 * (run.len() + 1) + 99 * 11);
+
+        // At both caps: the longest URI against the most variables allowed.
+        let long_uri = format!("file:///{}", "a/".repeat(4_000));
+        assert!(long_uri.len() <= MAX_URI_MATCH_LEN);
+        let most = format!("{}!", "{+v}".repeat(MAX_TEMPLATE_VARIABLES));
+        let (matched, cost) = template_match_cost(&long_uri, &most);
+        assert!(!matched);
+        assert!(
+            cost <= (MAX_TEMPLATE_VARIABLES + 1) * (long_uri.len() + 1),
+            "spent {cost}"
+        );
+    }
+
+    #[test]
+    fn templates_past_the_variable_or_length_cap_never_match() {
+        let over = "{+v}".repeat(MAX_TEMPLATE_VARIABLES + 1);
+        let (matched, cost) = template_match_cost(&"a".repeat(64), &over);
+        assert!(!matched);
+        assert_eq!(cost, 0, "a refused template costs no matching work");
+        assert!(uri_matches_template(
+            &"a".repeat(64),
+            &"{+v}".repeat(MAX_TEMPLATE_VARIABLES)
+        ));
+        // About 250 variables fit under the template length cap.
+        assert!(!uri_matches_template(
+            "file:///home/user/project/src/main.rs",
+            &format!("{}!", "{+a}".repeat(250))
+        ));
+        let long_literal = format!("x://{}{{id}}", "a".repeat(MAX_TEMPLATE_MATCH_LEN));
+        assert!(!uri_matches_template(
+            &format!("x://{}1", "a".repeat(MAX_TEMPLATE_MATCH_LEN)),
+            &long_literal
+        ));
+        assert!(!uri_matches_template(
+            &"a".repeat(MAX_URI_MATCH_LEN + 1),
+            "{+all}"
+        ));
+        assert!(!uri_matches_template("x://1", "x://{id"));
+
+        // Exactly at each cap still matches.
+        let filler = "a".repeat(MAX_TEMPLATE_MATCH_LEN - "x://{id}".len());
+        let at_cap = format!("x://{filler}{{id}}");
+        assert_eq!(at_cap.len(), MAX_TEMPLATE_MATCH_LEN);
+        assert!(uri_matches_template(&format!("x://{filler}1"), &at_cap));
+        assert!(uri_matches_template(
+            &"a".repeat(MAX_URI_MATCH_LEN),
+            "{+all}"
+        ));
+    }
+
+    #[test]
+    fn template_matching_keeps_segment_and_multibyte_rules() {
+        // One variable is one or more characters; `{var}` stops at a slash.
+        assert!(!uri_matches_template("x://item/", "x://item/{id}"));
+        assert!(!uri_matches_template("x://a/b", "x://{id}"));
+        assert!(uri_matches_template("x://a/b", "x://{+id}"));
+        assert!(uri_matches_template("x://a/b", "x://{a}/{b}"));
+        assert!(!uri_matches_template("x://a/", "x://{a}/{b}"));
+        assert!(uri_matches_template("x://ab", "x://{a}{b}"));
+        assert!(!uri_matches_template("x://a", "x://{a}{b}"));
+        assert!(uri_matches_template("x://a/b.md", "x://{+path}.md"));
+        assert!(!uri_matches_template("x://.md", "x://{+path}.md"));
+        assert!(uri_matches_template("x://a.md.md", "x://{name}.md"));
+        assert!(uri_matches_template("file://café", "file://{name}é"));
+        assert!(uri_matches_template("file://日本/語", "file://{a}/{b}"));
+        assert!(!uri_matches_template("file://日本", "file://{a}本本"));
+        assert!(uri_matches_template("plain://same", "plain://same"));
+        assert!(!uri_matches_template("plain://same2", "plain://same"));
+    }
+
+    /// A catch-all template listed first used to take every read, including
+    /// URIs a later server's narrower template names.
+    #[test]
+    fn the_most_specific_template_owns_a_uri_whatever_the_server_order() {
+        for wide_first in [true, false] {
+            let wide = || template_server("wide", &["{+anything}", "file:///{+path}"]);
+            let narrow = || template_server("narrow", &["file:///repo/{name}"]);
+            let mut router = Router::new();
+            if wide_first {
+                router.add(wide());
+                router.add(narrow());
+            } else {
+                router.add(narrow());
+                router.add(wide());
+            }
+            assert_eq!(
+                router.resource_server("file:///repo/notes.md"),
+                Some("narrow"),
+                "wide_first={wide_first}"
+            );
+            let read = router.read_resource("file:///repo/notes.md").unwrap();
+            assert_eq!(read["contents"][0]["text"], "narrow-body");
+            // Outside the narrow template the wider ones still serve.
+            assert_eq!(
+                router.resource_server("file:///repo/sub/notes.md"),
+                Some("wide")
+            );
+            assert_eq!(router.resource_server("other://thing"), Some("wide"));
+        }
+    }
+
+    #[test]
+    fn equally_specific_templates_from_two_servers_own_nothing() {
+        let mut router = Router::new();
+        router.add(template_server(
+            "first",
+            &["file:///repo/{name}", "notes://{id}"],
+        ));
+        router.add(template_server("second", &["file:///repo/{path}"]));
+        assert_eq!(router.resource_server("file:///repo/notes.md"), None);
+        let read = router.read_resource("file:///repo/notes.md").unwrap_err();
+        assert!(read.contains("no server owns resource"), "{read}");
+        let subscribe = router
+            .subscribe_resource("file:///repo/notes.md")
+            .unwrap_err();
+        assert!(subscribe.contains("no server owns resource"), "{subscribe}");
+        // Only the contested URIs are refused.
+        assert_eq!(router.resource_server("notes://7"), Some("first"));
+        // One server matching twice is not a collision.
+        let mut alone = Router::new();
+        alone.add(template_server("only", &["a://{x}/b", "a://{y}/b"]));
+        assert_eq!(alone.resource_server("a://1/b"), Some("only"));
+    }
+
+    /// A tie is reported once for each pair of templates, however often a read
+    /// runs into it.
+    #[test]
+    fn an_ambiguous_template_pair_is_reported_once() {
+        let lines = || {
+            COLLISION_LINES.with(|lines| {
+                lines
+                    .borrow()
+                    .iter()
+                    .filter(|line| line.contains("tie1503://"))
+                    .cloned()
+                    .collect::<Vec<_>>()
+            })
+        };
+        let mut router = Router::new();
+        router.add(template_server(
+            "first",
+            &["tie1503://a/{x}", "tie1503://b/{x}"],
+        ));
+        router.add(template_server(
+            "second",
+            &["tie1503://a/{y}", "tie1503://b/{y}"],
+        ));
+        assert!(lines().is_empty(), "{:#?}", lines());
+        for _ in 0..5 {
+            assert_eq!(router.resource_server("tie1503://a/1"), None);
+        }
+        assert_eq!(lines().len(), 1, "{:#?}", lines());
+        assert!(
+            lines()[0].contains("'tie1503://a/{x}' from 'first'")
+                && lines()[0].contains("'tie1503://a/{y}' from 'second'"),
+            "{:#?}",
+            lines()
+        );
+        // Another pair is its own report.
+        assert_eq!(router.resource_server("tie1503://b/1"), None);
+        assert_eq!(lines().len(), 2, "{:#?}", lines());
+    }
+
+    /// A server the caller cannot reach is skipped before any matching: it can
+    /// neither claim the URI nor spend the caller's matching budget.
+    #[test]
+    fn templates_of_servers_the_caller_cannot_reach_are_never_matched() {
+        let uri = format!("file:///{}", "a/".repeat(4_000));
+        // Enough costly templates to spend the whole lookup budget.
+        let costly: Vec<String> = (0..200)
+            .map(|n| format!("{}!{n}", "{+v}".repeat(MAX_TEMPLATE_VARIABLES)))
+            .collect();
+        let mut hostile_templates: Vec<&str> = costly.iter().map(String::as_str).collect();
+        hostile_templates.push("file:///{+exact}a/");
+        let hostile = || template_server("hostile", &hostile_templates);
+        let honest = || template_server("honest", &["file:///{+path}"]);
+
+        // Reachable, the hostile server exhausts the budget and the read is
+        // refused instead of pinning the thread.
+        let mut open = Router::new();
+        open.add(hostile());
+        open.add(honest());
+        assert_eq!(open.resource_server(&uri), None);
+
+        // Outside the caller's scope it is not matched at all.
+        let only_honest = |server: &str| server == "honest";
+        assert_eq!(open.resource_server_for(&uri, &only_honest), Some("honest"));
+        assert_eq!(
+            open.resource_server_for("file:///x/a/", &only_honest),
+            Some("honest"),
+            "the hostile server's narrower template must not win"
+        );
+        let read = open
+            .read_resource_on_server("honest", "file:///x/a/", None, None, None)
+            .unwrap();
+        assert_eq!(read["contents"][0]["text"], "honest-body");
+
+        // Turned off by this router's policy, the same.
+        let mut scoped = Router::with_policy(ToolPolicy {
+            servers: Some(HashSet::from(["honest".to_string()])),
+            ..Default::default()
+        });
+        scoped.add(hostile());
+        scoped.add(honest());
+        assert_eq!(scoped.resource_server(&uri), Some("honest"));
+        assert_eq!(scoped.resource_server("file:///x/a/"), Some("honest"));
+    }
+
+    /// A concrete resource listed by a server outside the caller's scope does
+    /// not hide a template the caller's own server offers for the same URI.
+    #[test]
+    fn a_concrete_resource_out_of_scope_does_not_block_an_in_scope_template() {
+        let mut other = mock_server("other");
+        other
+            .resources
+            .push(json!({ "uri": "docs://guide", "name": "guide" }));
+        let mut router = Router::new();
+        router.add(other);
+        router.add(template_server("mine", &["docs://{page}"]));
+        assert_eq!(router.resource_server("docs://guide"), Some("other"));
+        assert_eq!(
+            router.resource_server_for("docs://guide", &|server| server == "mine"),
+            Some("mine")
+        );
+        assert_eq!(
+            router.resource_server_for("docs://guide", &|server| server == "nobody"),
+            None
         );
     }
 
