@@ -50,7 +50,8 @@ impl<'a> Query<'a> {
                     .iter()
                     .filter_map(|marker| {
                         // The first occurrence at a word start. A marker inside a
-                        // word ("snapshot not") must not hide a real one after it.
+                        // word ("cannot read not delete") must not hide a real one
+                        // after it.
                         folded
                             .match_indices(marker)
                             .map(|(position, _)| position)
@@ -130,9 +131,9 @@ mod tests {
 
     #[test]
     fn a_marker_inside_a_word_does_not_hide_a_later_exclusion() {
-        // "snapshot not " contains "not " twice; only the second starts a word.
-        let parsed = Query::parse("read snapshot not delete");
-        assert_eq!(parsed.positive, "read snapshot ");
+        // "cannot " ends with the marker "not "; only the second one starts a word.
+        let parsed = Query::parse("cannot read not delete");
+        assert_eq!(parsed.positive, "cannot read ");
         let excluded: Vec<_> = parsed
             .spans
             .iter()
@@ -142,7 +143,7 @@ mod tests {
         assert_eq!(excluded[0].text, "not delete");
         assert_eq!(excluded[0].marker, Some("not "));
         // A marker only inside a word is still not an exclusion.
-        let none = Query::parse("read snapshot notes");
+        let none = Query::parse("cannot read knot files");
         assert!(none
             .spans
             .iter()

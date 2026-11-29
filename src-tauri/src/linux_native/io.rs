@@ -474,37 +474,33 @@ mod tests {
 
     #[test]
     fn debounced_changes_coalesce_and_stop_when_the_window_closes() {
-        let context = gtk::glib::MainContext::new();
-        context
-            .with_thread_default(|| {
-                context.block_on(async {
-                    let count = Rc::new(Cell::new(0));
-                    let counted = count.clone();
-                    let closed = Rc::new(Cell::new(false));
-                    let notify = debounced(
-                        closed.clone(),
-                        Rc::new(move || counted.set(counted.get() + 1)),
-                    );
-                    let wait = || gtk::glib::timeout_future(std::time::Duration::from_millis(250));
-                    for _ in 0..5 {
-                        notify();
-                    }
-                    assert_eq!(count.get(), 0, "a change is delivered after the delay");
-                    wait().await;
-                    assert_eq!(count.get(), 1, "a burst is one change");
-                    notify();
-                    wait().await;
-                    assert_eq!(count.get(), 2, "a later change is delivered again");
-                    // Closed while a change is waiting: its timer must not deliver it.
-                    notify();
-                    closed.set(true);
-                    wait().await;
-                    notify();
-                    wait().await;
-                    assert_eq!(count.get(), 2, "nothing runs after the window closed");
-                })
-            })
-            .unwrap();
+        // glib attaches a timeout to the global default context, so run that one.
+        gtk::glib::MainContext::default().block_on(async {
+            let count = Rc::new(Cell::new(0));
+            let counted = count.clone();
+            let closed = Rc::new(Cell::new(false));
+            let notify = debounced(
+                closed.clone(),
+                Rc::new(move || counted.set(counted.get() + 1)),
+            );
+            let wait = || gtk::glib::timeout_future(std::time::Duration::from_millis(250));
+            for _ in 0..5 {
+                notify();
+            }
+            assert_eq!(count.get(), 0, "a change is delivered after the delay");
+            wait().await;
+            assert_eq!(count.get(), 1, "a burst is one change");
+            notify();
+            wait().await;
+            assert_eq!(count.get(), 2, "a later change is delivered again");
+            // Closed while a change is waiting: its timer must not deliver it.
+            notify();
+            closed.set(true);
+            wait().await;
+            notify();
+            wait().await;
+            assert_eq!(count.get(), 2, "nothing runs after the window closed");
+        });
     }
 
     #[test]
