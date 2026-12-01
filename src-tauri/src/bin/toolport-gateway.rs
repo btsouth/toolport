@@ -3879,6 +3879,56 @@ fn enabled_summary(
     enabled_summary_with(host, &router, reg, cached, profile, allowed)
 }
 
+/// The servers that are not connected, grouped by what happens next.
+fn pending_sections(
+    pending: &[conduit_lib::router::PendingStatus],
+    name_of: impl Fn(&str) -> String,
+) -> String {
+    let (needs_auth, failed): (Vec<_>, Vec<_>) =
+        pending.iter().partition(|status| status.needs_auth);
+    // A server nobody asked for stops being retried (#1468); say so rather
+    // than promise a retry that is not coming.
+    let (retrying, stopped): (Vec<_>, Vec<_>) = failed
+        .into_iter()
+        .partition(|status| status.connecting || status.retry_in.is_some());
+    let mut out = String::new();
+    for (title, group) in [
+        (
+            "Not connected, and not retried until it is called:",
+            stopped,
+        ),
+        ("Not connected yet, retrying in the background:", retrying),
+        (
+            "Needs sign-in (not retried until its credentials change):",
+            needs_auth,
+        ),
+    ] {
+        if group.is_empty() {
+            continue;
+        }
+        out.push_str(&format!("\n{title}\n"));
+        for status in group {
+            out.push_str(&format!(
+                "- {}: {}\n",
+                name_of(&status.id),
+                status.describe()
+            ));
+        }
+    }
+    out
+}
+
+/// One word for why a search could not reach a server.
+fn unavailable_label(status: &conduit_lib::router::PendingStatus) -> &'static str {
+    if status.needs_auth {
+        "needs sign-in"
+    } else if status.retry_in.is_none() {
+        "not connected"
+    } else {
+        "retrying"
+    }
+}
+
 /// [`enabled_summary`] judged against `router`: its tool counts are the tools
 /// search would return to this caller ([`tool_visible_to_model`]), so a stale
 /// cache entry for a refused tool is not counted.
@@ -3959,28 +4009,7 @@ fn enabled_summary_with(
             .find(|s| s.id == id)
             .map_or(id.to_string(), |s| s.name.clone())
     };
-    let (needs_auth, retrying): (Vec<_>, Vec<_>) =
-        pending.iter().partition(|status| status.needs_auth);
-    if !retrying.is_empty() {
-        out.push_str("\nNot connected yet, retrying in the background:\n");
-        for status in &retrying {
-            out.push_str(&format!(
-                "- {}: {}\n",
-                name_of(&status.id),
-                status.describe()
-            ));
-        }
-    }
-    if !needs_auth.is_empty() {
-        out.push_str("\nNeeds sign-in (not retried until its credentials change):\n");
-        for status in &needs_auth {
-            out.push_str(&format!(
-                "- {}: {}\n",
-                name_of(&status.id),
-                status.describe()
-            ));
-        }
-    }
+    out.push_str(&pending_sections(&pending, name_of));
 
     // Tool counts by server prefix, from the live catalog, gated by the same
     // visible set so a scoped client never sees another tenant's tool counts.
@@ -9017,12 +9046,7 @@ fn handle_request_with_cancel(
                                     .iter()
                                     .take(3)
                                     .map(|status| {
-                                        let state = if status.needs_auth {
-                                            "needs sign-in"
-                                        } else {
-                                            "retrying"
-                                        };
-                                        format!("{} ({state})", status.id)
+                                        format!("{} ({})", status.id, unavailable_label(status))
                                     })
                                     .collect::<Vec<_>>()
                                     .join(", ");
@@ -24262,6 +24286,54 @@ fn gateway_main(cli_args: Vec<String>) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn status_tells_a_server_that_stopped_retrying_from_one_still_retrying() {
+        let status = |id: &str, needs_auth: bool, retry_in: Option<std::time::Duration>| {
+            conduit_lib::router::PendingStatus {
+                id: id.into(),
+                needs_auth,
+                auth_target: None,
+                connecting: false,
+                failures: 3,
+                last_error: "the server closed the connection".into(),
+                retry_in,
+            }
+        };
+        let pending = [
+            status("gave-up", false, None),
+            status("trying", false, Some(std::time::Duration::from_secs(9))),
+            status("locked", true, None),
+        ];
+        let text = pending_sections(&pending, |id| id.to_uppercase());
+        let at = |part: &str| {
+            text.find(part)
+                .unwrap_or_else(|| panic!("{part:?} in {text}"))
+        };
+        let stopped = at("\nNot connected, and not retried until it is called:\n\
+             - GAVE-UP: stopped after 3 failed attempt(s), the next call to it tries again");
+        let retrying = at("\nNot connected yet, retrying in the background:\n\
+             - TRYING: retrying in 10s after 3 failed attempt(s)");
+        let sign_in = at("\nNeeds sign-in (not retried until its credentials change):\n- LOCKED: ");
+        assert!(stopped < retrying && retrying < sign_in, "{text}");
+        assert_eq!(text.matches("\n- ").count(), 3, "{text}");
+        assert_eq!(
+            pending.each_ref().map(unavailable_label),
+            ["not connected", "retrying", "needs sign-in"]
+        );
+
+        // A new attempt on a server that had stopped is a retry again.
+        let mut again = status("again", false, None);
+        again.connecting = true;
+        let text = pending_sections(&[again], str::to_string);
+        assert!(
+            text.starts_with(
+                "\nNot connected yet, retrying in the background:\n- again: connecting"
+            ),
+            "{text}"
+        );
+        assert_eq!(pending_sections(&[], str::to_string), "");
+    }
+
     #[test]
     fn adapter_host_headers_need_the_private_bearer_and_a_valid_thread() {
         let headers = |thread: &'static str| {
