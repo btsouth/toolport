@@ -65,7 +65,14 @@ fn open_for_append(dir: &Path) -> Option<(crate::registry::FileLock, std::fs::Fi
 /// start, so the cap holds across runs. The daemon writes it as its stderr
 /// handle, without this lock; the scrub masks it in place for that reason.
 pub fn stderr_file(dir: &Path) -> Option<std::fs::File> {
-    open_for_append(dir).map(|(_lock, file)| file)
+    let (_lock, mut file) = open_for_append(dir)?;
+    // A daemon that was killed leaves its last line unfinished: the relay
+    // still held the end of it. The new daemon starts on a line of its own
+    // instead of continuing that one (#1468).
+    if ends_mid_line(&log_path(dir)) {
+        let _ = file.write_all(b"\n");
+    }
+    Some(file)
 }
 
 /// Append one line stamped with the time and this process id. Redacted under
@@ -2425,6 +2432,28 @@ mod tests {
         let file = crate::registry::open_append_private(&log_path(&dir)).unwrap();
         assert!(is_log_of(&file, &log_path(&dir)));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A killed daemon leaves its last line unfinished; the next daemon's
+    /// stderr starts below it, and a log that ends cleanly gains nothing.
+    #[test]
+    fn a_new_daemons_stderr_never_continues_a_killed_daemons_line() {
+        use std::io::Write as _;
+        let dir = scratch("stderr-own-line");
+        std::fs::write(log_path(&dir), "toolport: 's' failed: Peer disconnecte").unwrap();
+        let mut stderr = stderr_file(&dir).unwrap();
+        stderr.write_all(b"toolport: watching registry\n").unwrap();
+        drop(stderr);
+        let mut stderr = stderr_file(&dir).unwrap();
+        stderr.write_all(b"toolport: next start\n").unwrap();
+        drop(stderr);
+        let text = std::fs::read_to_string(log_path(&dir)).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(
+            text,
+            "toolport: 's' failed: Peer disconnecte\ntoolport: watching registry\n\
+             toolport: next start\n"
+        );
     }
 
     /// The relay may stop mid-line; a stamped line appended then starts on a

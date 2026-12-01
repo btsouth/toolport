@@ -1017,6 +1017,10 @@ struct Supervisor {
     last_error: String,
     next_attempt: Instant,
     last_use: Instant,
+    /// The last time a call, search or list asked for this server, connected
+    /// or not. Background recovery stops once nothing has asked for it for
+    /// the idle timeout.
+    last_demand: Instant,
     last_attempt: Instant,
     subscription_use: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     ready: Option<DownstreamServer>,
@@ -1041,6 +1045,7 @@ impl ServerSlot {
             last_error: String::new(),
             next_attempt: Instant::now(),
             last_use: Instant::now(),
+            last_demand: Instant::now(),
             last_attempt: Instant::now(),
             subscription_use: None,
             ready: None,
@@ -1109,6 +1114,9 @@ impl ServerSlot {
             let mut state = supervisor
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if demand {
+                state.last_demand = now;
+            }
             if state.publishing
                 || !(demand && state.state == SupervisorState::Stopped
                     || (state.state == SupervisorState::Backoff
@@ -1357,6 +1365,29 @@ impl ServerSlot {
                         state.failures = 0;
                     }
                 }
+            } else if state.state == SupervisorState::Backoff
+                && now.saturating_duration_since(state.last_demand.max(state.last_use))
+                    >= server_idle_timeout()
+                && self.handle_calls.load(Ordering::Acquire) == 0
+                && !state.subscription_use.as_ref().is_some_and(|used| used())
+                // A server with no catalog yet keeps retrying: connecting is
+                // the only way its tools ever reach the clients already open.
+                && (state.ever_ready
+                    || self
+                        .inner
+                        .try_lock()
+                        .is_ok_and(|server| !server.tools.is_empty()))
+            {
+                // Nobody asked for this server for as long as a working one
+                // stays warm, so stop dialing it. The next demand starts it at
+                // once, the same as after an idle stop (#1468).
+                crate::gatewaylog::append(&format!(
+                    "supervisor_transition server={} reason=idle_timeout prior=Backoff next=Stopped failures={}",
+                    sanitize_segment(&self.id),
+                    state.failures
+                ));
+                state.state = SupervisorState::Stopped;
+                state.failures = 0;
             }
         }
         self.start(false);
@@ -11246,6 +11277,95 @@ mod tests {
             slot.supervisor.as_ref().unwrap().lock().unwrap().state,
             SupervisorState::Stopped
         );
+    }
+
+    /// A failing server whose only retry is five minutes away, so nothing but
+    /// the test moves its supervisor.
+    fn failing_fixture(
+        tools: Vec<Value>,
+        calls: Arc<AtomicU64>,
+    ) -> (Router, Arc<ServerSlot>, Instant) {
+        let mut router = Router::new();
+        router.add_supervised(
+            "s".to_string(),
+            tools,
+            flaky_connect("s", usize::MAX, calls),
+            ReconnectBackoff {
+                base: Duration::from_secs(300),
+                cap: Duration::from_secs(300),
+            },
+            json!({"revision":1}),
+        );
+        let slot = Arc::clone(&router.servers[0]);
+        assert!(slot.start(true));
+        assert!(wait_until(|| slot.status().unwrap().failures == 1));
+        let asked = slot
+            .supervisor
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .last_demand;
+        (router, slot, asked)
+    }
+
+    fn supervisor_state(slot: &ServerSlot) -> SupervisorState {
+        slot.supervisor.as_ref().unwrap().lock().unwrap().state
+    }
+
+    #[test]
+    fn supervisor_stops_recovering_a_server_nobody_asked_for_and_demand_restarts_it() {
+        let _data = crate::registry::DataDirTestEnv::new("supervisor-stops-unwanted-recovery");
+        let calls = Arc::new(AtomicU64::new(0));
+        let (_router, slot, asked) =
+            failing_fixture(vec![json!({"name":"echo"})], Arc::clone(&calls));
+
+        slot.maintain(asked + SERVER_IDLE_TIMEOUT - Duration::from_secs(1));
+        assert_eq!(supervisor_state(&slot), SupervisorState::Backoff);
+
+        // A request inside the 15 second floor starts no attempt, but it still
+        // says someone wants the server.
+        let again = asked + Duration::from_secs(10);
+        assert!(!slot.start_at(true, again));
+        slot.maintain(asked + SERVER_IDLE_TIMEOUT);
+        assert_eq!(supervisor_state(&slot), SupervisorState::Backoff);
+        slot.maintain(again + SERVER_IDLE_TIMEOUT - Duration::from_secs(1));
+        assert_eq!(supervisor_state(&slot), SupervisorState::Backoff);
+
+        slot.maintain(again + SERVER_IDLE_TIMEOUT);
+        assert_eq!(supervisor_state(&slot), SupervisorState::Stopped);
+        assert_eq!(slot.status().unwrap().failures, 0);
+        // Stopped is terminal for the background: even a due retry stays put.
+        assert!(!slot.start_at(false, again + Duration::from_secs(3600)));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // The next request does not wait out any schedule.
+        assert!(slot.start(true));
+        assert!(wait_until(|| calls.load(Ordering::SeqCst) == 2));
+    }
+
+    #[test]
+    fn supervisor_keeps_recovering_a_server_whose_catalog_never_loaded() {
+        let _data = crate::registry::DataDirTestEnv::new("supervisor-recovers-first-catalog");
+        let (_router, slot, asked) = failing_fixture(Vec::new(), Arc::new(AtomicU64::new(0)));
+        slot.maintain(asked + SERVER_IDLE_TIMEOUT * 4);
+        assert_eq!(supervisor_state(&slot), SupervisorState::Backoff);
+        assert_eq!(slot.status().unwrap().failures, 1);
+    }
+
+    #[test]
+    fn supervisor_keeps_recovering_a_subscribed_server() {
+        let _data = crate::registry::DataDirTestEnv::new("supervisor-recovers-subscribed");
+        let (router, slot, asked) =
+            failing_fixture(vec![json!({"name":"echo"})], Arc::new(AtomicU64::new(0)));
+        let subscribed = Arc::new(AtomicBool::new(true));
+        let used = Arc::clone(&subscribed);
+        router.set_subscription_use("s", Arc::new(move || used.load(Ordering::Acquire)));
+        slot.maintain(asked + SERVER_IDLE_TIMEOUT);
+        assert_eq!(supervisor_state(&slot), SupervisorState::Backoff);
+        subscribed.store(false, Ordering::Release);
+        slot.maintain(asked + SERVER_IDLE_TIMEOUT);
+        assert_eq!(supervisor_state(&slot), SupervisorState::Stopped);
     }
 
     #[test]
