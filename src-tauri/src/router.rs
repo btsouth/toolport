@@ -1083,12 +1083,18 @@ impl ServerSlot {
     }
 
     fn status(&self) -> Option<PendingStatus> {
+        self.status_and_state().map(|(status, _)| status)
+    }
+
+    /// The status and the state it describes, read under one lock so a
+    /// caller that filters on the state never pairs it with an older status.
+    fn status_and_state(&self) -> Option<(PendingStatus, SupervisorState)> {
         let state = self
             .supervisor
             .as_ref()?
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Some(PendingStatus {
+        let status = PendingStatus {
             id: self.id.clone(),
             needs_auth: state.state == SupervisorState::NeedsAuth,
             auth_target: state.auth_target,
@@ -1098,7 +1104,8 @@ impl ServerSlot {
             // A stopped server has no retry scheduled.
             retry_in: (state.state != SupervisorState::Stopped)
                 .then(|| state.next_attempt.saturating_duration_since(Instant::now())),
-        })
+        };
+        Some((status, state.state))
     }
 
     fn start(self: &Arc<Self>, demand: bool) -> bool {
@@ -3150,13 +3157,7 @@ impl Router {
             .iter()
             .map(|p| p.status(now))
             .chain(self.servers.iter().filter_map(|slot| {
-                let status = slot.status()?;
-                let state = slot
-                    .supervisor
-                    .as_ref()?
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .state;
+                let (status, state) = slot.status_and_state()?;
                 // An idle server is not pending. One that stopped retrying
                 // after failures still is: it must not look healthy.
                 (state != SupervisorState::Ready
