@@ -3959,8 +3959,23 @@ fn enabled_summary_with(
             .find(|s| s.id == id)
             .map_or(id.to_string(), |s| s.name.clone())
     };
-    let (needs_auth, retrying): (Vec<_>, Vec<_>) =
+    let (needs_auth, failed): (Vec<_>, Vec<_>) =
         pending.iter().partition(|status| status.needs_auth);
+    // A server nobody asked for stops being retried (#1468); say so rather
+    // than promise a retry that is not coming.
+    let (retrying, stopped): (Vec<_>, Vec<_>) = failed
+        .into_iter()
+        .partition(|status| status.connecting || status.retry_in.is_some());
+    if !stopped.is_empty() {
+        out.push_str("\nNot connected, and not retried until something asks for it:\n");
+        for status in &stopped {
+            out.push_str(&format!(
+                "- {}: {}\n",
+                name_of(&status.id),
+                status.describe()
+            ));
+        }
+    }
     if !retrying.is_empty() {
         out.push_str("\nNot connected yet, retrying in the background:\n");
         for status in &retrying {
@@ -9019,6 +9034,8 @@ fn handle_request_with_cancel(
                                     .map(|status| {
                                         let state = if status.needs_auth {
                                             "needs sign-in"
+                                        } else if status.retry_in.is_none() {
+                                            "not connected"
                                         } else {
                                             "retrying"
                                         };

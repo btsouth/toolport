@@ -1095,7 +1095,9 @@ impl ServerSlot {
             connecting: state.state == SupervisorState::Starting,
             failures: state.failures,
             last_error: state.last_error.clone(),
-            retry_in: Some(state.next_attempt.saturating_duration_since(Instant::now())),
+            // A stopped server has no retry scheduled.
+            retry_in: (state.state != SupervisorState::Stopped)
+                .then(|| state.next_attempt.saturating_duration_since(Instant::now())),
         })
     }
 
@@ -1386,8 +1388,10 @@ impl ServerSlot {
                     sanitize_segment(&self.id),
                     state.failures
                 ));
+                // The failure count stays: nothing succeeded, so a demand that
+                // fails again waits out the long schedule instead of starting
+                // the short one over.
                 state.state = SupervisorState::Stopped;
-                state.failures = 0;
             }
         }
         self.start(false);
@@ -1839,10 +1843,15 @@ impl PendingStatus {
             "connecting".to_string()
         } else if self.connecting {
             format!("connecting (last error: {error})")
-        } else {
-            let secs = self.retry_in.map_or(0, |d| d.as_secs() + 1);
+        } else if let Some(retry_in) = self.retry_in {
             format!(
-                "retrying in {secs}s after {} failed attempt(s) (last error: {error})",
+                "retrying in {}s after {} failed attempt(s) (last error: {error})",
+                retry_in.as_secs() + 1,
+                self.failures
+            )
+        } else {
+            format!(
+                "stopped after {} failed attempt(s), the next call or search tries again (last error: {error})",
                 self.failures
             )
         }
@@ -3133,7 +3142,8 @@ impl Router {
             })
     }
 
-    /// Every server still waiting to connect, with its retry state.
+    /// Every server that is not connected and has not simply gone idle, with
+    /// its retry state.
     pub fn pending_statuses(&self) -> Vec<PendingStatus> {
         let now = Instant::now();
         self.pending
@@ -3147,7 +3157,10 @@ impl Router {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .state;
-                (state != SupervisorState::Ready && state != SupervisorState::Stopped)
+                // An idle server is not pending. One that stopped retrying
+                // after failures still is: it must not look healthy.
+                (state != SupervisorState::Ready
+                    && (state != SupervisorState::Stopped || status.failures > 0))
                     .then_some(status)
             }))
             .collect()
@@ -11317,7 +11330,7 @@ mod tests {
     fn supervisor_stops_recovering_a_server_nobody_asked_for_and_demand_restarts_it() {
         let _data = crate::registry::DataDirTestEnv::new("supervisor-stops-unwanted-recovery");
         let calls = Arc::new(AtomicU64::new(0));
-        let (_router, slot, asked) =
+        let (router, slot, asked) =
             failing_fixture(vec![json!({"name":"echo"})], Arc::clone(&calls));
 
         slot.maintain(asked + SERVER_IDLE_TIMEOUT - Duration::from_secs(1));
@@ -11332,16 +11345,34 @@ mod tests {
         slot.maintain(again + SERVER_IDLE_TIMEOUT - Duration::from_secs(1));
         assert_eq!(supervisor_state(&slot), SupervisorState::Backoff);
 
+        // A call still running keeps recovery going, however long ago it began.
+        slot.handle_calls.fetch_add(1, Ordering::AcqRel);
+        slot.maintain(again + SERVER_IDLE_TIMEOUT);
+        assert_eq!(supervisor_state(&slot), SupervisorState::Backoff);
+        slot.handle_calls.fetch_sub(1, Ordering::AcqRel);
+
         slot.maintain(again + SERVER_IDLE_TIMEOUT);
         assert_eq!(supervisor_state(&slot), SupervisorState::Stopped);
-        assert_eq!(slot.status().unwrap().failures, 0);
         // Stopped is terminal for the background: even a due retry stays put.
         assert!(!slot.start_at(false, again + Duration::from_secs(3600)));
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+        // It still shows as failed, with no retry promised.
+        let status = &router.pending_statuses()[0];
+        assert_eq!((status.failures, status.retry_in), (1, None));
+        let described = status.describe();
+        assert!(
+            described.starts_with(
+                "stopped after 1 failed attempt(s), the next call or search tries again (last error: "
+            ),
+            "{described}"
+        );
 
-        // The next request does not wait out any schedule.
+        // The next request does not wait out any schedule, and a second
+        // failure counts on from the first.
         assert!(slot.start(true));
-        assert!(wait_until(|| calls.load(Ordering::SeqCst) == 2));
+        assert!(wait_until(|| slot.status().unwrap().failures == 2));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert!(slot.status().unwrap().retry_in.is_some());
     }
 
     #[test]
@@ -11351,6 +11382,10 @@ mod tests {
         slot.maintain(asked + SERVER_IDLE_TIMEOUT * 4);
         assert_eq!(supervisor_state(&slot), SupervisorState::Backoff);
         assert_eq!(slot.status().unwrap().failures, 1);
+        // A server that did connect once is known, even with no tools at all.
+        slot.supervisor.as_ref().unwrap().lock().unwrap().ever_ready = true;
+        slot.maintain(asked + SERVER_IDLE_TIMEOUT);
+        assert_eq!(supervisor_state(&slot), SupervisorState::Stopped);
     }
 
     #[test]
