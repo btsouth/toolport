@@ -2441,12 +2441,10 @@ mod tests {
         use std::io::Write as _;
         let dir = scratch("stderr-own-line");
         std::fs::write(log_path(&dir), "toolport: 's' failed: Peer disconnecte").unwrap();
-        let mut stderr = stderr_file(&dir).unwrap();
-        stderr.write_all(b"toolport: watching registry\n").unwrap();
-        drop(stderr);
-        let mut stderr = stderr_file(&dir).unwrap();
-        stderr.write_all(b"toolport: next start\n").unwrap();
-        drop(stderr);
+        for line in ["toolport: watching registry\n", "toolport: next start\n"] {
+            let mut stderr = stderr_file(&dir).unwrap();
+            stderr.write_all(line.as_bytes()).unwrap();
+        }
         let text = std::fs::read_to_string(log_path(&dir)).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(

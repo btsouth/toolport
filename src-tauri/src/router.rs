@@ -1851,7 +1851,7 @@ impl PendingStatus {
             )
         } else {
             format!(
-                "stopped after {} failed attempt(s), the next call or search tries again (last error: {error})",
+                "stopped after {} failed attempt(s), the next call to it tries again (last error: {error})",
                 self.failures
             )
         }
@@ -11362,7 +11362,7 @@ mod tests {
         let described = status.describe();
         assert!(
             described.starts_with(
-                "stopped after 1 failed attempt(s), the next call or search tries again (last error: "
+                "stopped after 1 failed attempt(s), the next call to it tries again (last error: "
             ),
             "{described}"
         );
