@@ -6,6 +6,12 @@ Entries before the rename below shipped under the project's former name, Conduit
 
 ## [Unreleased]
 
+### Fixed
+
+- Toolport no longer tells clients it supports the MCP Skills extension when a
+  connected server declares it. Toolport does not relay skills yet, so those
+  calls ended in "Method not found".
+
 ## [2.4.5] - 2026-11-29
 
 Toolport 2.4.5 is a bug fix and security release. Shared setups no longer

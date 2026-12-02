@@ -687,6 +687,8 @@ const MODERN_UPSTREAM_VERSIONS: [&str; 1] = [MODERN_PROTOCOL_VERSION];
 const TOOLPORT_GATEWAY_EXTENSION: &str = "app.toolport/gateway";
 /// Standard MCP Apps extension identifier (SEP-1865).
 const MCP_APPS_EXTENSION: &str = "io.modelcontextprotocol/ui";
+/// The MCP Skills extension (SEP-2640). Toolport does not serve its methods.
+const MCP_SKILLS_EXTENSION: &str = "io.modelcontextprotocol/skills";
 const MCP_APP_HTML_MIME: &str = "text/html;profile=mcp-app";
 
 fn mcp_app_resource_uri(tool: &Value) -> Option<&str> {
@@ -793,6 +795,10 @@ fn gateway_capabilities(
         // on the upstream hop. Remove the whole namespace, not only the one
         // extension known to this build, before adding Toolport's declaration.
         extensions.retain(|identifier, _| !identifier.starts_with("app.toolport/"));
+        // Toolport does not answer skills/list or skills/get, so passing on a
+        // downstream server's declaration would promise calls that end in
+        // "Method not found".
+        extensions.remove(MCP_SKILLS_EXTENSION);
         // Toolport currently relays only the reserved MCP App HTML payload.
         // Advertise the intersection rather than copying downstream MIME types
         // that this gateway did not negotiate or validate.
@@ -39512,6 +39518,7 @@ mod tests {
                             "extensions": {
                                 "com.example/passive": { "version": 1 },
                                 "io.modelcontextprotocol/tasks": {},
+                                "io.modelcontextprotocol/skills": {},
                                 "app.toolport/gateway": { "version": "spoofed" },
                                 "app.toolport/other": { "version": "spoofed" }
                             }
@@ -39566,6 +39573,9 @@ mod tests {
         );
         assert!(response["result"]["capabilities"]["extensions"]
             .get("app.toolport/other")
+            .is_none());
+        assert!(response["result"]["capabilities"]["extensions"]
+            .get(MCP_SKILLS_EXTENSION)
             .is_none());
 
         let allowed = std::collections::HashSet::from(["other".to_string()]);
