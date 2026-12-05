@@ -94,6 +94,11 @@ to identify the corresponding server and remain the property of their owners.
 The agent-qa mark is taken from [vostride’s official brand asset](https://vostride.com/brand/vostride-colored-logo.svg).
 It is used only to identify the corresponding server and remains the property of vostride.
 
+The agent-inception mark in `src/assets/server-logos/agent-inception.svg` and
+`src-tauri/icons/server-logos/agent-inception.png` is taken from
+[ethanwiegert/agent-inception](https://github.com/ethanwiegert/agent-inception/blob/main/web/favicon.svg)
+(MIT License, Copyright (c) 2026 Ethan Wiegert).
+
 ## Client vendor marks
 
 The Crush, Jan, Witsy, WorkBuddy (also used for WorkBuddy AI) and ZCode client icons are taken from each
