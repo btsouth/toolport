@@ -19388,7 +19388,10 @@ fn openapi_tool_is_known(
 /// (e.g. `Mcp-Session-Id` for streamable-HTTP MCP).
 // Browser API consumers must be able to read the provenance response headers.
 const EXPOSED_HTTP_HEADERS: &str =
-    "Mcp-Session-Id, X-Toolport-Content-Trust, X-Toolport-Content-Source";
+    "Mcp-Session-Id, WWW-Authenticate, X-Toolport-Content-Trust, X-Toolport-Content-Source";
+
+/// The challenge on every 401: a bearer token, with no OAuth metadata to discover.
+const BEARER_CHALLENGE: &str = "Bearer realm=\"toolport\"";
 
 struct HttpOut {
     status: u16,
@@ -19480,11 +19483,18 @@ impl HttpOut {
     }
 
     fn json_err(status: u16, msg: &str) -> Self {
-        Self::new(
+        let out = Self::new(
             status,
             "application/json",
             json!({ "error": msg }).to_string(),
-        )
+        );
+        // RFC 9110 requires a challenge on every 401. Without one, MCP clients
+        // can't tell a static bearer token from a server that wants OAuth.
+        if status == 401 {
+            out.with_header("WWW-Authenticate", BEARER_CHALLENGE)
+        } else {
+            out
+        }
     }
 }
 
@@ -22659,6 +22669,13 @@ fn spawn_daemon_identity_responder(
                 tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..])
             {
                 response = response.with_header(header);
+            }
+            if !authorized {
+                if let Ok(header) =
+                    tiny_http::Header::from_bytes(&b"WWW-Authenticate"[..], BEARER_CHALLENGE)
+                {
+                    response = response.with_header(header);
+                }
             }
             let _ = request.respond(response);
         }
@@ -33223,7 +33240,12 @@ mod tests {
             answer.starts_with("HTTP/1.1 200") && answer.contains("\"protocol\""),
             "a saturated daemon must still prove it is alive: {answer}"
         );
-        assert!(probe("wrong").starts_with("HTTP/1.1 401"));
+        let refused = probe("wrong");
+        assert!(refused.starts_with("HTTP/1.1 401"));
+        assert!(
+            refused.contains("WWW-Authenticate: Bearer realm=\"toolport\""),
+            "{refused}"
+        );
         // Ordinary requests still meet the cap.
         assert!(http_get(port, "/").contains("503 Service Unavailable"));
         drop(guards);
@@ -52299,6 +52321,14 @@ mod tests {
         state.daemon_mode.store(true, Ordering::SeqCst);
         let anonymous = probe(&state, None, false);
         assert_eq!(anonymous.status, 401, "body={}", anonymous.body);
+        assert!(
+            anonymous
+                .extra
+                .iter()
+                .any(|(name, value)| name == "WWW-Authenticate" && value == BEARER_CHALLENGE),
+            "a 401 must carry a bearer challenge: {:?}",
+            anonymous.extra
+        );
         let registered_client = probe(&state, Some(&caller), false);
         assert_eq!(
             registered_client.status, 401,
