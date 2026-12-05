@@ -11,14 +11,16 @@
 
 Claude Code, Codex, Cursor, OpenCode and 40+ other agents each keep their own MCP
 servers, skills, rules files and credentials. Over time they drift apart, and API keys
-end up in plain text in config files you never look at. One command checks all of them:
+end up in plain text in config files you never look at. One command checks every agent
+for plaintext secrets, MCP servers that differ between agents, broken skill links, and
+the tokens each one loads before your first prompt:
 
 ```sh
 npx @toolport/cli
 ```
 
-Free and MIT licensed. No account, no telemetry. The check reads local files only,
-nothing leaves your machine, and secret values are never printed.
+Free and MIT licensed. The check runs on your machine with no account and no
+telemetry, and secret values are never printed.
 
 ```text
 toolport scan · project ~/work/demo
@@ -39,29 +41,33 @@ MCP drift  1 shared, 1 conflicting
   · github  configured separately in 2 agents; add it to Toolport once and every agent shares it
       Claude Code, Cursor
 
-Skills & rules  2 skills, 1 rules files
+Skills & rules  3 skills, 2 rules files
   ✓ Works with skills.sh: ~/.agents/skills is read by Codex, Cursor
   ✗ 1 link to a missing folder  [fixable]
       ~/.claude/skills/old-skill points at nothing. Clients skip it without saying so.
 
 Turn-0 context  rules + skill listings each agent loads before your first prompt
-  Codex        ██████████████████  3,318 tok  rules 3.1k · 2 skills 214
-  Cursor       ██████████████████  3,318 tok  rules 3.1k · 2 skills 214
-  Claude Code  ████████████████▊   3,104 tok  rules 3.1k · 0 skills 0
+  Codex        ██████████████████  2,444 tok  rules 2.4k · 2 skills 38
+  Claude Code  █████████████████▊  2,406 tok  rules 2.4k · 0 skills 0
+  Cursor       ▎                      38 tok  rules 0 · 2 skills 38
 
 ✗ 3 problems, 1 warning
   → Run 'toolport fix --dry-run' to preview safe fixes
+  → Run 'toolport init' in a repo to keep its servers, rules and skills in one toolport.toml
+  → Run 'toolport usage' to see where your tokens go
 ```
 
-It takes a few seconds and finds:
+What it finds:
 
-- **Plaintext secrets** in agent configs, and moves them into your OS keychain.
+- **Plaintext secrets** in MCP server configs. `toolport fix --only secrets` copies
+  them into your OS keychain; add `--connect` with the gateway installed to remove the
+  plaintext copies as well.
 - **MCP drift**: the same server set up differently in two agents, or set up again
   in every one.
 - **Broken skills and rules**: links to missing folders, skills you turned off in one
   agent that still load in another, agents that miss your global rules.
-- **Turn-0 context**: how many tokens each agent spends on rules and skills before you
-  type anything.
+- **Turn-0 context**: an estimate of the tokens each agent spends on rules and skills
+  before you type anything.
 
 [CLI guide](docs/cli.md) · [Supported agents](docs/clients.md) · [Desktop app](https://toolport.app/download) · [Website](https://toolport.app) · [Discord](https://discord.gg/Xsn27MxdBA)
 
@@ -180,10 +186,10 @@ Installers and release notes are also on
 the [pacman repository](docs/arch-pacman-repo.md) keeps Toolport on your normal update
 path.
 
-Optional hosted features: [Pro](https://toolport.app/pricing) syncs your servers to
-each computer you sign in on, with secrets staying on each machine, and
-[Toolport Teams](https://toolport.app/teams) shares server configuration and policies
-while each member keeps their own credentials.
+Optional sync and team features: [Pro](https://toolport.app/pricing) syncs your servers
+to each computer you sign in on, with secrets staying on each machine, and
+[Toolport Teams](https://toolport.app/teams), hosted or self-hosted, shares server
+configuration and policies while each member keeps their own credentials.
 
 ## Documentation
 
@@ -206,6 +212,8 @@ Issues and pull requests are welcome, and the [Discord](https://discord.gg/Xsn27
 is the fastest place to ask a question. Good first changes: support for a new agent or
 a fix to how Toolport reads one, a verified catalog entry, or a clearer error message.
 See [Contributing](CONTRIBUTING.md#good-places-to-start).
+
+### Development
 
 Development requires Node.js and stable Rust, plus the platform dependencies described
 in [Contributing](CONTRIBUTING.md).
