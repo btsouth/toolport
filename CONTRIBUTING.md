@@ -416,7 +416,7 @@ optional extras can come later, and we can finish them for you.
 ### Before you start
 
 1. **Check that the agent reads a file.** It must read its user-level MCP servers from a
-   plain JSON, JSONC, TOML or YAML file when it starts. Some apps keep servers in a
+   plain JSON, JSONC, JSON5, TOML or YAML file when it starts. Some apps keep servers in a
    database instead (Cherry Studio and 5ire, for example), and a file Toolport writes
    never reaches them.
 2. **Collect the evidence.** From the agent's own docs or source, find the file path on
@@ -429,25 +429,25 @@ optional extras can come later, and we can finish them for you.
 
 Match the file to a `Format` variant in `src-tauri/src/clients.rs`:
 
-| Format                  | Shape                                                            | Used by                                                       |
-| ----------------------- | ---------------------------------------------------------------- | ------------------------------------------------------------- |
-| `JsonMcpServers`        | `{"mcpServers": {...}}`                                          | Claude Code, Claude Desktop, Gemini CLI, Cline, Kiro and more |
-| `JsonCursorMcpServers`  | `mcpServers`, with `"type": "stdio"` on local entries            | Cursor                                                        |
-| `JsonCopilotMcpServers` | `mcpServers`, each entry needs a `tools` allowlist               | Copilot CLI                                                   |
-| `JsonDroidMcpServers`   | `mcpServers`, every entry needs a `type`                         | Factory Droid                                                 |
-| `JsonAmpMcpServers`     | the literal dotted key `amp.mcpServers`                          | Amp                                                           |
-| `JsonQwenMcpServers`    | `mcpServers`, remote servers use `httpUrl` (HTTP) or `url` (SSE) | Qwen Code                                                     |
-| `JsonKimiMcpServers`    | `mcpServers`, remote servers set `transport: "sse"` for SSE      | Kimi Code                                                     |
-| `JsonAuggieMcpServers`  | `mcpServers` in a settings file that must stay an object         | Auggie CLI                                                    |
-| `JsonZCodeMcp`          | nested `mcp.servers`                                             | ZCode                                                         |
-| `JsonServers`           | `{"servers": {...}}`, every entry needs a `type`                 | VS Code                                                       |
-| `JsonMcp`               | top-level `mcp` object                                           | Crush                                                         |
-| `JsonOpenCodeMcp`       | `{"mcp": {"name": {"command": [...]}}}`, env under `environment` | OpenCode, Kilo Code                                           |
-| `JsonContextServers`    | `{"context_servers": {...}}` (JSONC)                             | Zed                                                           |
-| `TomlMcpServers`        | `[mcp_servers.name]` tables                                      | Codex, Grok Build                                             |
-| `YamlExtensions`        | `extensions:` map with `cmd` and `envs`                          | Goose                                                         |
-| `YamlMcpServers`        | `mcp_servers:` map with `command` and `env`                      | Hermes                                                        |
-| `YamlMcpServersList`    | `mcpServers:` list                                               | Continue                                                      |
+| Format                  | Shape                                                                | Used by                                                       |
+| ----------------------- | -------------------------------------------------------------------- | ------------------------------------------------------------- |
+| `JsonMcpServers`        | `{"mcpServers": {...}}`                                              | Claude Code, Claude Desktop, Gemini CLI, Cline, Kiro and more |
+| `JsonCursorMcpServers`  | `mcpServers`, with `"type": "stdio"` on local entries                | Cursor                                                        |
+| `JsonCopilotMcpServers` | `mcpServers`, each entry needs `tools`, local ones `"type": "local"` | Copilot CLI                                                   |
+| `JsonDroidMcpServers`   | `mcpServers`, every entry needs a `type`                             | Factory Droid                                                 |
+| `JsonAmpMcpServers`     | the literal dotted key `amp.mcpServers`                              | Amp                                                           |
+| `JsonQwenMcpServers`    | `mcpServers`, remote servers use `httpUrl` (HTTP) or `url` (SSE)     | Qwen Code                                                     |
+| `JsonKimiMcpServers`    | `mcpServers`, remote servers set `transport: "sse"` for SSE          | Kimi Code                                                     |
+| `JsonAuggieMcpServers`  | `mcpServers` in a settings file that must stay an object             | Auggie CLI                                                    |
+| `JsonZCodeMcp`          | nested `mcp.servers`                                                 | ZCode                                                         |
+| `JsonServers`           | `{"servers": {...}}`, every entry needs a `type`                     | VS Code                                                       |
+| `JsonMcp`               | top-level `mcp` object, every entry needs a transport `type`         | Crush                                                         |
+| `JsonOpenCodeMcp`       | `mcp` (or 2.x `mcp.servers`), `command` holds the full argv          | OpenCode, Kilo Code                                           |
+| `JsonContextServers`    | `{"context_servers": {...}}` (JSONC)                                 | Zed                                                           |
+| `TomlMcpServers`        | `[mcp_servers.name]` tables                                          | Codex, Grok Build                                             |
+| `YamlExtensions`        | `extensions:` map with `cmd` and `envs`                              | Goose                                                         |
+| `YamlMcpServers`        | `mcp_servers:` map with `command` and `env`                          | Hermes                                                        |
+| `YamlMcpServersList`    | `mcpServers:` list                                                   | Continue                                                      |
 
 Six more formats belong to one agent each and live in their own module under
 `src-tauri/src/clients/` (`dsh.rs`, `reasonix.rs`, `codewhale.rs`, `openclaw.rs`,
@@ -464,10 +464,19 @@ separate so it can honor `XDG_CONFIG_HOME` and `XDG_DATA_HOME`.
 "my-agent" => home.join(".my-agent").join("mcp.json"),
 ```
 
-If an environment variable moves the file, or the agent falls back between several
-files, write a small resolver instead. `resolve_codebuddy_path()` is a good model. Add
-the variable to `is_client_path_key()` in `src-tauri/src/clients/test_paths.rs` and to
-`isolated_client_env()` in `clients.rs`, so tests never read the value on your machine.
+Keep those two arms even when the real path needs more logic, because the path test
+checks the default location through them. If an environment variable moves the file,
+or the agent falls back between several files, also write a small resolver and a
+wrapper for `ClientDef.path` to call. CodeBuddy Code is a good model:
+`resolve_codebuddy_path()` picks the file and `codebuddy_path()` calls it with
+`client_path_env`. Add the variable to `is_client_path_key()` in
+`src-tauri/src/clients/test_paths.rs` and to `isolated_client_env()` in `clients.rs`,
+so tests never read the value on your machine.
+
+When the agent falls back between files, a higher priority file can appear after
+Toolport has connected, leaving the gateway entry in the old one. List every candidate
+in `resolve_legacy_config_paths()` in `src-tauri/src/clients/relocate.rs` so Disconnect
+cleans them all up.
 
 Toolport treats the config file's parent folder as the sign that the agent is
 installed. If that folder is too broad (your home folder) or only appears after the
@@ -488,18 +497,19 @@ ClientDef {
     format: Format::JsonMcpServers, // from step 1
     uses_connectors: false,         // true only for agents managed through their own UI
     // Say where the file is and which docs or source show it.
-    path: || client_config_path("my-agent"),
+    path: || client_config_path("my-agent"), // or your wrapper, like codebuddy_path
     plugin_scan: None,
 },
 ```
 
-Two lists change how Toolport edits the file:
+Two lists describe the file:
 
 - If the file holds the agent's other settings too, add the id to
-  `config_is_whole_app_state()`.
-- If the agent reads the file as JSONC (comments and trailing commas), add the id to the
-  list in `run_inner()` in `src-tauri/src/clients/mutation.rs` so Toolport keeps them.
-  A file named `.jsonc` is handled already.
+  `config_is_whole_app_state()`. This records intent. Toolport already refuses to
+  overwrite any config that has content it can't parse.
+- If the agent reads a `.json` file as JSONC (comments and trailing commas), add the id
+  to the list in `run_inner()` in `src-tauri/src/clients/mutation.rs`, so Toolport
+  doesn't reject the file as invalid JSON. A file named `.jsonc` is exempt already.
 
 ### 4. Add tests
 
@@ -508,16 +518,26 @@ Two lists change how Toolport edits the file:
   operating systems.
 - For a `JsonMcpServers` agent, add the id to `new_json_clients_are_registered` in
   `clients.rs`.
+- Test what is specific to the agent, even when it reuses a format: read its documented
+  local and remote examples, and check that Connect and Disconnect keep the user's other
+  servers. `tabnine_reads_its_documented_examples` and
+  `tabnine_connect_and_disconnect_keep_other_servers` in `clients.rs` show the pattern.
+  `scan --all` only shows that Toolport finds and reads the file, so it doesn't replace
+  these tests.
 - If you wrote a resolver, test its environment variable and fallback files the way
-  `codebuddy_code_follows_its_config_dir_and_legacy_files` does.
+  `codebuddy_code_follows_its_config_dir_and_legacy_files` does. If the agent falls back
+  between files, also test that Disconnect cleans up after the active file changes, like
+  `codebuddy_code_disconnect_cleans_earlier_candidate_after_switch`. For JSONC, check
+  that Disconnect restores the file exactly, like
+  `codebuddy_code_connects_its_jsonc_file_and_restores_it_exactly`.
 - A new `Format` needs a round trip test (write servers, read them back, compare). See
   `json_mcpservers_round_trips`.
 
 ### 5. Add a conformance profile
 
-Every agent needs an entry in `test/client-conformance/profiles.json`, and the client
-conformance suite fails until it has one. Without a captured handshake, add a
-documentation-only entry:
+Every agent needs an entry in the `profiles` array in
+`test/client-conformance/profiles.json`, and the client conformance checks fail until
+it has one. Without a captured handshake, add a documentation-only entry:
 
 ```json
 {
@@ -544,7 +564,7 @@ documentation-only entry:
   `src/components/ClientLogo.tsx`, and a PNG in `src-tauri/icons/client-logos/` mapped in
   `src-tauri/src/linux_native/branding.rs` for the Linux app. Use a mark the vendor
   publishes or one under an open license, and credit it in `THIRD_PARTY_NOTICES.md`.
-  Without a logo the app shows the agent's initials.
+  Without one, the app shows the agent's initials and the Linux app a generic icon.
 - **Skills and rules.** If the agent loads skills or rules files, describe where it looks
   in `src-tauri/src/skills.rs` (the `docs_agent` entries are the pattern) and in
   `docs/skills-and-rules.md`.
@@ -555,7 +575,8 @@ documentation-only entry:
 
 ```bash
 cargo test --manifest-path src-tauri/Cargo.toml --no-default-features --lib clients
-node --test scripts/client-conformance-support.test.mjs
+node --test scripts/client-conformance-support.test.mjs  # every agent has a profile
+npm run test:client-conformance                          # full replay, Linux, slower
 ```
 
 With the agent installed, check that the CLI finds it:
