@@ -10,12 +10,15 @@
 **One setup for every coding agent.**
 
 Claude Code, Codex, Cursor, OpenCode and 40+ other agents each keep their own MCP
-servers, skills, rules files and credentials. Toolport finds all of them, shows what
-drifted or leaked, and gives every agent the same setup.
+servers, skills, rules files and credentials. Over time they drift apart, and API keys
+end up in plain text in config files you never look at. One command checks all of them:
 
 ```sh
 npx @toolport/cli
 ```
+
+Free and MIT licensed. No account, no telemetry. The check reads local files only,
+nothing leaves your machine, and secret values are never printed.
 
 ```text
 toolport scan · project ~/work/demo
@@ -40,14 +43,27 @@ Skills & rules  2 skills, 1 rules files
   ✓ Works with skills.sh: ~/.agents/skills is read by Codex, Cursor
   ✗ 1 link to a missing folder  [fixable]
       ~/.claude/skills/old-skill points at nothing. Clients skip it without saying so.
+
+Turn-0 context  rules + skill listings each agent loads before your first prompt
+  Codex        ██████████████████  3,318 tok  rules 3.1k · 2 skills 214
+  Cursor       ██████████████████  3,318 tok  rules 3.1k · 2 skills 214
+  Claude Code  ████████████████▊   3,104 tok  rules 3.1k · 0 skills 0
+
+✗ 3 problems, 1 warning
+  → Run 'toolport fix --dry-run' to preview safe fixes
 ```
 
-That one command checks every agent on your machine in a few seconds: plaintext
-secrets in configs, MCP servers that differ between agents, broken skill links, and
-how many tokens each agent loads before your first prompt. Nothing leaves your machine,
-and secret values are never printed.
+It takes a few seconds and finds:
 
-[CLI guide](docs/cli.md) · [Desktop app](https://toolport.app/download) · [Website](https://toolport.app) · [Discord](https://discord.gg/Xsn27MxdBA)
+- **Plaintext secrets** in agent configs, and moves them into your OS keychain.
+- **MCP drift**: the same server set up differently in two agents, or set up again
+  in every one.
+- **Broken skills and rules**: links to missing folders, skills you turned off in one
+  agent that still load in another, agents that miss your global rules.
+- **Turn-0 context**: how many tokens each agent spends on rules and skills before you
+  type anything.
+
+[CLI guide](docs/cli.md) · [Supported agents](docs/clients.md) · [Desktop app](https://toolport.app/download) · [Website](https://toolport.app) · [Discord](https://discord.gg/Xsn27MxdBA)
 
 ## The CLI
 
@@ -117,25 +133,33 @@ Or paste this directly into Claude Code, Codex or any coding agent:
 > Run `npx @toolport/cli --json`, explain what it found, then run
 > `npx @toolport/cli fix --dry-run` and apply the fixes I agree with.
 
+## Supported agents
+
+Claude Code, Codex, Cursor, OpenCode, Gemini CLI, Copilot CLI, VS Code, Zed, Cline,
+Roo Code, Kilo Code, Continue, Amp, Goose, Kiro, Amazon Q, Warp, Antigravity, Claude
+Desktop, LM Studio and more. See [supported clients](docs/clients.md) for the full list
+and the config file Toolport reads for each.
+
+Missing one, or reading the wrong file? That is the easiest first contribution:
+[adding a new client](CONTRIBUTING.md#adding-a-new-client).
+
 ## The desktop app and gateway
 
 The free [Toolport app](https://toolport.app/download) for Windows, macOS and Linux
 adds everything the CLI points you toward:
 
-- **A local gateway for MCP.** Add a server once and every agent reaches it through
-  one Toolport entry. Fix a server once and every agent gets the fix. Access sets
-  choose which servers each agent can reach.
-- **Every machine, too.** [Pro](https://toolport.app/pricing) syncs your servers to each
-  computer you sign in on. Secrets stay on each machine.
-- **Skills and rules in one place.** See which skills and rules files each agent
-  loads, turn skills on or off per agent, and link agents to the rules file the others
-  share. See [skills and rules](docs/skills-and-rules.md).
 - **Safe by default.** API keys move out of plain-text configs into your OS keychain.
   Toolport pins every tool definition and flags changes, such as a tool you approved
   rewriting its description, plus hidden instructions in descriptions and results. The
   default Ask level holds destructive calls for your OK. Strict also quarantines changed
   tools and blocks detected injection. Every call is in Activity. See
   [security](SECURITY.md).
+- **A local gateway for MCP.** Add a server once and every agent reaches it through
+  one Toolport entry. Fix a server once and every agent gets the fix. Access sets
+  choose which servers each agent can reach.
+- **Skills and rules in one place.** See which skills and rules files each agent
+  loads, turn skills on or off per agent, and link agents to the rules file the others
+  share. See [skills and rules](docs/skills-and-rules.md).
 - **Lighter on context where it helps.** For agents that send every tool definition on
   every request, Toolport's search tools can cut input tokens by several times. Code
   Mode runs a burst of calls as one script so only the result enters context. See the
@@ -156,15 +180,17 @@ Installers and release notes are also on
 the [pacman repository](docs/arch-pacman-repo.md) keeps Toolport on your normal update
 path.
 
-Working with a team? [Toolport Teams](https://toolport.app/teams) shares server
-configuration and policies while each member keeps their own credentials.
+Optional hosted features: [Pro](https://toolport.app/pricing) syncs your servers to
+each computer you sign in on, with secrets staying on each machine, and
+[Toolport Teams](https://toolport.app/teams) shares server configuration and policies
+while each member keeps their own credentials.
 
 ## Documentation
 
 - [The toolport CLI](docs/cli.md)
 - [Upgrade from 1.24.x to 2.0](docs/migration.md)
 - [Supported clients and setup](docs/clients.md)
-- [Toolport with T3 Code](docs/t3-code.md): the rows it uses, the T3 Code card and Connect all on Clients, and "via T3 Code" in Activity
+- [Toolport with T3 Code](docs/t3-code.md)
 - [Skills and rules each agent loads](docs/skills-and-rules.md)
 - [Access sets, environment variables, and configuration](docs/configuration.md)
 - [Headless gateway and Docker](docs/headless.md)
@@ -174,10 +200,15 @@ configuration and policies while each member keeps their own credentials.
 - [Uninstall](docs/uninstall.md)
 - [Changelog](CHANGELOG.md)
 
-## Development
+## Contributing
 
-Requires Node.js and stable Rust, plus the platform dependencies described in
-[Contributing](CONTRIBUTING.md).
+Issues and pull requests are welcome, and the [Discord](https://discord.gg/Xsn27MxdBA)
+is the fastest place to ask a question. Good first changes: support for a new agent or
+a fix to how Toolport reads one, a verified catalog entry, or a clearer error message.
+See [Contributing](CONTRIBUTING.md#good-places-to-start).
+
+Development requires Node.js and stable Rust, plus the platform dependencies described
+in [Contributing](CONTRIBUTING.md).
 
 ```sh
 npm ci
@@ -192,13 +223,6 @@ cargo build --manifest-path src-tauri/Cargo.toml --no-default-features --feature
 ```
 
 Release packages use `--profile release-cli`, which adds full LTO and strips symbols.
-
-See [Contributing](CONTRIBUTING.md) for testing and build instructions.
-
-## Toolport Teams
-
-Share server configuration and policies across a team while each member keeps their
-own credentials. [Hosted and self-hosted options](https://toolport.app/teams).
 
 ## License
 
