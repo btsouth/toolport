@@ -143,6 +143,13 @@ fn vendors() -> &'static [Vendor] {
             token_url: Some("https://www.notion.so/my-integrations"),
             instructions: "Create an internal integration and paste its token.",
         },
+        Vendor {
+            needle: "agent-inception.com",
+            name: "agent-inception",
+            force_kind: Some("none"),
+            token_url: None,
+            instructions: "No sign-in or token is needed beyond your world's /mcp/<code> link from agent-inception.com. Keep the game tab open while playing.",
+        },
     ]
 }
 
@@ -268,9 +275,14 @@ mod tests {
 
     #[test]
     fn forced_vendors_skip_the_network() {
-        // RevenueCat and Clerk have known behaviour, so no live probe is needed.
+        // RevenueCat, Clerk, and agent-inception have known behaviour, so no live probe is needed.
         assert_eq!(probe_auth("https://mcp.revenuecat.ai/mcp").kind, "token");
         assert_eq!(probe_auth("https://mcp.clerk.dev/mcp").kind, "none");
+        let inception = probe_auth("https://agent-inception.com/mcp/AbCdEfGhIjKlMnOpQrStUv");
+        assert_eq!(inception.kind, "none");
+        assert_eq!(inception.vendor.as_deref(), Some("agent-inception"));
+        assert!(inception.token_url.is_none());
+        assert!(match_vendor("https://agent-inception.com.evil.dev/mcp/abc").is_none());
     }
 
     #[test]
