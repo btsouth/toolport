@@ -55,7 +55,7 @@ impl ProfileProduct {
 
 /// The short discovery summary for a connected client, and the full sentence for its tooltip.
 pub(super) fn discovery_summary(client: &state::ClientView) -> (String, String) {
-    let capabilities = crate::clients::discovery_capabilities(&client.id);
+    let capabilities = crate::clients::discovery_capabilities(client.entry_owner_id());
     // An unrecognized override is Auto, so it inherits like the gateway and React do.
     let chosen = client
         .discovery_mode
@@ -421,7 +421,7 @@ pub(super) fn client_row(
     if client.gateway_state != state::ClientGatewayState::Disconnected {
         controls.append(&status_badge(client));
     }
-    if client.legacy_bearer_argv {
+    if client.legacy_bearer_argv && !client.shared().is_some_and(|shared| shared.joined) {
         let migrate = l10n::button("Review migration to stdio");
         let reviewed_client = client.clone();
         let reviewed_page = page.clone();
@@ -459,12 +459,7 @@ pub(super) fn client_row(
             let menus = gtk::Box::new(gtk::Orientation::Horizontal, 8);
             let scope = client_scope_menu(client.clone(), page.clone());
             // A joined client uses the carrier's access settings.
-            scope.set_sensitive(
-                !client
-                    .detected
-                    .as_ref()
-                    .is_some_and(|d| d.shared.as_ref().is_some_and(|shared| shared.joined)),
-            );
+            scope.set_sensitive(!client.shared().is_some_and(|shared| shared.joined));
             menus.append(&scope);
             menus.append(&connected_client_actions_menu(client.clone(), page.clone()));
             controls.append(&menus);

@@ -139,10 +139,7 @@ export function ClientDetail({ client, registry, onChanged, onRegistryChange }: 
   const present = client.appPresent;
   const profiles = useMemo(() => registry?.profiles ?? [], [registry?.profiles]);
   // The access Toolport last connected this client with (empty uses the default). Keep the picker in sync with it as the selected client changes.
-  let scopeOwner = client.id;
-  if (client.shared?.joined) {
-    scopeOwner = client.shared.carrierId;
-  }
+  const scopeOwner = client.shared?.joined ? client.shared.carrierId : client.id;
   const accessContext = registry?.defaultAccessContextId ?? "";
   let currentScope = registry?.clientScopes?.[scopeOwner] ?? "";
   if (currentScope === `@all-enabled:${accessContext}`) {
@@ -697,7 +694,7 @@ export function ClientDetail({ client, registry, onChanged, onRegistryChange }: 
               {translate("Apply access")}
             </Button>
           )}
-          {(customized || legacyBearer) && (
+          {!joined && (customized || legacyBearer) && (
             <ConfirmDialog
               open={resetOpen}
               onOpenChange={changeResetOpen}
@@ -758,18 +755,23 @@ export function ClientDetail({ client, registry, onChanged, onRegistryChange }: 
               }
               title={t("Disconnect Toolport from {value1}?", { value1: client.name })}
               description={
-                keeps
+                joined
                   ? t(
-                      "{member} uses the same config file, so Toolport stays in it for {member}, with the same access settings. This disconnects only {client}.",
-                      { member: keeps, client: client.name },
+                      "This removes {client} from the shared Toolport connection. The config file and {member}'s setup stay as they are.",
+                      { client: client.name, member: joined },
                     )
-                  : customized
+                  : keeps
                     ? t(
-                        "This removes the custom toolport entry from the client's MCP config. You can reconnect anytime.",
+                        "{member} uses the same config file, so Toolport stays in it for {member}, with the same access settings. This disconnects only {client}.",
+                        { member: keeps, client: client.name },
                       )
-                    : t(
-                        "This rewrites the client's MCP config to remove the gateway and puts back any servers Toolport moved out of it. You can reconnect anytime.",
-                      )
+                    : customized
+                      ? t(
+                          "This removes the custom toolport entry from the client's MCP config. You can reconnect anytime.",
+                        )
+                      : t(
+                          "This rewrites the client's MCP config to remove the gateway and puts back any servers Toolport moved out of it. You can reconnect anytime.",
+                        )
               }
               confirmLabel={t("Disconnect")}
               destructive
@@ -845,6 +847,7 @@ export function ClientDetail({ client, registry, onChanged, onRegistryChange }: 
             </p>
           </div>
           <Select
+            disabled={busy || !!client.error || !!joined}
             value={clientMode || "__auto__"}
             onValueChange={(v) => applyDiscovery(v === "__auto__" ? "" : v)}
           >
@@ -852,7 +855,6 @@ export function ClientDetail({ client, registry, onChanged, onRegistryChange }: 
               size="sm"
               aria-label={translate("Discovery mode")}
               className="w-auto max-w-full"
-              disabled={busy || !!client.error}
             >
               <SelectValue />
             </SelectTrigger>
@@ -1097,7 +1099,7 @@ export function ClientDetail({ client, registry, onChanged, onRegistryChange }: 
         <ConnectReviewDialog
           clientId={client.id}
           clientName={client.name}
-          profile={profile || undefined}
+          profile={profile || (currentScope ? "" : undefined)}
           force={customized}
           onClose={() => setMigrateOpen(false)}
           onConnected={(next) => {

@@ -1665,8 +1665,10 @@ pub(super) fn connect_step(
         let id = client_id.clone();
         let flag = step.keyring_quiet.clone();
         let quiet = quiet_try(&flag, step.retried);
+        let preview_profile = profile.clone();
         let preview = gtk::gio::spawn_blocking(move || {
-            let review = crate::registry_controller::preview_step(&id, quiet);
+            let review =
+                crate::registry_controller::preview_step(&id, preview_profile.as_deref(), quiet);
             if let Err(error) = &review {
                 note_keyring(&flag, error);
             }

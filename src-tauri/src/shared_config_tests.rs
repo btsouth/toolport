@@ -254,11 +254,37 @@ fn shared_rewrite_requires_confirmation_for_a_customized_entry_after_handover() 
     crate::secrets::tests::with_isolated_vault(|| {
         let fx = fixture();
         joined("windsurf", "devin-cli");
-        disconnect_client("windsurf").unwrap();
-        assert_eq!(carrier(&fx.path).as_deref(), Some("devin-cli"));
         let edited = edit_config(&fx.path, |root| {
-            root["mcpServers"]["toolport"]["env"]["USER_ADDED"] = "keep me".into();
+            let entry = &mut root["mcpServers"]["toolport"];
+            entry["env"]["USER_ADDED"] = "keep me".into();
+            entry["args"] = serde_json::json!(["--custom"]);
+            entry["extra"] = serde_json::json!({"keep": true});
         });
+        assert_eq!(state("windsurf"), GatewayEntryState::Customized);
+        assert_eq!(
+            shared("windsurf"),
+            Some(clients::SharedEntry {
+                joined: false,
+                with: clients::shared::name("devin-cli"),
+                carrier_id: None,
+            })
+        );
+        assert_eq!(state("devin-cli"), GatewayEntryState::Customized);
+        assert_eq!(
+            shared("devin-cli"),
+            Some(clients::SharedEntry {
+                joined: true,
+                with: clients::shared::name("windsurf"),
+                carrier_id: Some("windsurf".into()),
+            })
+        );
+        let result = disconnect_client("windsurf").unwrap();
+        let expected = result.registry.client_managed_entry("devin-cli").unwrap();
+        assert_eq!(expected.env[crate::brand::CLIENT_ID], "devin-cli");
+        assert!(!expected.env.contains_key("USER_ADDED"));
+        assert!(expected.args.is_empty());
+        let edited = edited.replace("\"windsurf\"", "\"devin-cli\"");
+        assert_eq!(read(&fx.path), edited);
         assert_eq!(state("devin-cli"), GatewayEntryState::Customized);
         let error = connect_client_stdio("devin-cli", None, false).unwrap_err();
         assert!(error.contains("Confirm the reset"), "{error}");
@@ -268,6 +294,175 @@ fn shared_rewrite_requires_confirmation_for_a_customized_entry_after_handover() 
         assert_eq!(read(&fx.path), edited);
         connect_client_stdio("devin-cli", None, true).unwrap();
         assert!(!read(&fx.path).contains("USER_ADDED"));
+    });
+}
+
+#[test]
+fn a_managed_handover_repoints_a_recognized_old_gateway_path() {
+    crate::secrets::tests::with_isolated_vault(|| {
+        let fx = fixture();
+        joined("windsurf", "devin-cli");
+        let current = command(&fx.path).unwrap();
+        let old = fx.path.with_file_name("conduit-gateway-old");
+        edit_config(&fx.path, |root| {
+            root["mcpServers"]["toolport"]["command"] = old.to_string_lossy().as_ref().into();
+        });
+        assert_eq!(state("windsurf"), GatewayEntryState::Managed);
+        disconnect_client("windsurf").unwrap();
+        assert_eq!(command(&fx.path).as_deref(), Some(current.as_str()));
+        assert_eq!(carrier(&fx.path).as_deref(), Some("devin-cli"));
+    });
+}
+
+#[test]
+fn customized_handover_keeps_a_user_removed_profile_key_customized() {
+    crate::secrets::tests::with_isolated_vault(|| {
+        let fx = fixture();
+        let profile = crate::registry::ALL_ENABLED_ACCESS;
+        connect_client_stdio("windsurf", Some(profile), false).unwrap();
+        connect_client_stdio("devin-cli", None, false).unwrap();
+        let edited = edit_config(&fx.path, |root| {
+            let env = root["mcpServers"]["toolport"]["env"]
+                .as_object_mut()
+                .unwrap();
+            assert_eq!(env.remove(crate::brand::PROFILE).unwrap(), profile);
+        });
+        assert_eq!(state("windsurf"), GatewayEntryState::Customized);
+        let result = disconnect_client("windsurf").unwrap();
+        assert_eq!(
+            read(&fx.path),
+            edited.replace("\"windsurf\"", "\"devin-cli\"")
+        );
+        assert_eq!(
+            result.registry.client_managed_entries["devin-cli"].env[crate::brand::PROFILE],
+            profile,
+        );
+        assert_eq!(state("devin-cli"), GatewayEntryState::Customized);
+    });
+}
+
+#[test]
+fn customized_handover_updates_the_legacy_carrier_key_in_place() {
+    crate::secrets::tests::with_isolated_vault(|| {
+        let fx = fixture();
+        joined("windsurf", "devin-cli");
+        let edited = edit_config(&fx.path, |root| {
+            let env = root["mcpServers"]["toolport"]["env"]
+                .as_object_mut()
+                .unwrap();
+            let client_id = env.remove(crate::brand::CLIENT_ID).unwrap();
+            env.insert(crate::brand::CLIENT_ID_LEGACY.into(), client_id);
+        });
+        disconnect_client("windsurf").unwrap();
+        assert_eq!(
+            read(&fx.path),
+            edited.replace("\"windsurf\"", "\"devin-cli\"")
+        );
+        assert_eq!(group("devin-cli").carrier.as_deref(), Some("devin-cli"));
+        assert_eq!(state("devin-cli"), GatewayEntryState::Customized);
+    });
+}
+
+#[test]
+fn a_former_carriers_connect_cannot_overwrite_the_customized_successor() {
+    for discard_owner in [false, true] {
+        crate::secrets::tests::with_isolated_vault(|| {
+            let (owner, successor) = ("windsurf", "devin-cli");
+            let fx = fixture();
+            joined(owner, successor);
+            disconnect_client(owner).unwrap();
+            if discard_owner {
+                discard(owner, &fx.path);
+            }
+            assert_eq!(
+                group(owner).owner.as_deref(),
+                (!discard_owner).then_some(owner)
+            );
+            let edited = edit_config(&fx.path, |root| {
+                root["mcpServers"]["toolport"]["env"]["USER_ADDED"] = "keep me".into();
+            });
+            assert_eq!(state(owner), GatewayEntryState::Absent);
+            assert_eq!(state(successor), GatewayEntryState::Customized);
+            let revision = clients::setup_revision(owner).unwrap();
+            let name = clients::shared::name(successor);
+            let refusal = format!(
+                "{name}'s Toolport entry in {} was changed or removed. Disconnect or reconnect {name} first.",
+                fx.path.display(),
+            );
+            assert_eq!(preview_client_setup(owner).unwrap_err(), refusal);
+            assert_eq!(
+                connect_client_stdio(owner, None, true).unwrap_err(),
+                refusal
+            );
+            let reviewed =
+                migrate_client_reviewed_with(owner, None, true, &[], &revision, |_, _, _, _| {
+                    Ok(Vec::new().into())
+                });
+            assert_eq!(reviewed.err().unwrap(), refusal);
+            assert_eq!(read(&fx.path), edited);
+            assert_eq!(records(), [successor]);
+        });
+    }
+}
+
+#[test]
+fn join_review_discloses_the_selected_scope_when_it_differs_from_the_carriers() {
+    crate::secrets::tests::with_isolated_vault(|| {
+        let fx = fixture();
+        let before = connect_client_stdio("windsurf", None, false)
+            .unwrap()
+            .registry;
+        assert!(!before.client_scopes.contains_key("devin-cli"));
+        let matching =
+            preview_client_setup_for_profile("devin-cli", Some(&before.default_access_id()))
+                .unwrap()
+                .shared_notice
+                .unwrap();
+        assert!(!matching.contains("will be replaced"), "{matching}");
+        let different = preview_client_setup_for_profile(
+            "devin-cli",
+            Some(crate::registry::ALL_ENABLED_ACCESS),
+        )
+        .unwrap()
+        .shared_notice
+        .unwrap();
+        assert!(
+            different.contains("access: All enabled servers"),
+            "{different}"
+        );
+        assert!(
+            different.contains("will be replaced by Devin Desktop"),
+            "{different}"
+        );
+        let edited = read(&fx.path);
+        let after = connect_client_stdio(
+            "devin-cli",
+            Some(crate::registry::ALL_ENABLED_ACCESS),
+            false,
+        )
+        .unwrap()
+        .registry;
+        assert_eq!(
+            after.client_scopes["devin-cli"],
+            before.client_scopes["windsurf"]
+        );
+        assert_eq!(read(&fx.path), edited);
+        disconnect_client("devin-cli").unwrap();
+        connect_client_stdio("windsurf", Some(crate::registry::ALL_ENABLED_ACCESS), false).unwrap();
+        let default = preview_client_setup_for_profile("devin-cli", Some(""))
+            .unwrap()
+            .shared_notice
+            .unwrap();
+        assert!(default.contains("access: Default access"), "{default}");
+        assert!(default.contains("will be replaced"), "{default}");
+
+        let (_, work) = registry::update(|registry| Ok(registry.add_profile("Work"))).unwrap();
+        let named = preview_client_setup_for_profile("devin-cli", Some(&work))
+            .unwrap()
+            .shared_notice
+            .unwrap();
+        assert!(named.contains("access: Work"), "{named}");
+        assert!(named.contains("will be replaced"), "{named}");
     });
 }
 

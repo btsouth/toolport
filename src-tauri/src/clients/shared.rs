@@ -348,6 +348,48 @@ impl Group {
         )
     }
 
+    /// Hand over a customized entry without replacing its user-edited fields.
+    pub(crate) fn handover_customized(
+        &self,
+        from: &str,
+        to: &str,
+        expected_profile: Option<&str>,
+    ) -> Result<WriteOutcome, String> {
+        let expected = gateway_entry(expected_profile, to)?;
+        write_expected_entry(
+            self.owner.as_deref(),
+            to,
+            &self.path,
+            self.format,
+            &expected,
+            |_| {
+                // The shared Devin config uses the same JSON shape for both clients.
+                let Format::JsonMcpServers = self.format else {
+                    return Err("Unsupported shared config format".into());
+                };
+                let original = read_config_file(&self.path)?;
+                let servers = parse_client_content(self.format, &original)?;
+                let entry =
+                    owned_gateway_entry(&servers).ok_or("The shared Toolport entry changed")?;
+                let mut root = parse_json_value(&original)?;
+                let env = root["mcpServers"][&entry.name]["env"]
+                    .as_object_mut()
+                    .ok_or("The shared Toolport entry changed")?;
+                let key = if env.contains_key(crate::brand::CLIENT_ID) {
+                    crate::brand::CLIENT_ID
+                } else {
+                    crate::brand::CLIENT_ID_LEGACY
+                };
+                let id = env
+                    .get_mut(key)
+                    .filter(|id| id.as_str() == Some(from))
+                    .ok_or("The shared Toolport entry changed")?;
+                *id = to.into();
+                atomic_write_json_config(&self.path, Some(&original), &root, "mcpServers")
+            },
+        )
+    }
+
     /// The last member out restores the owner's original file. The caller
     /// releases the receipt only after its registry write succeeds.
     pub(crate) fn restore_owner(
@@ -359,8 +401,7 @@ impl Group {
     }
 }
 
-/// Write `entry` into `path` as the owner: its folder holds the backup and its
-/// receipt is updated. With no owner receipt nothing is recorded.
+/// Write `entry` as the owner: its folder holds the backup and its receipt is updated.
 pub(super) fn write_entry(
     owner: Option<&str>,
     member: &str,
@@ -368,15 +409,30 @@ pub(super) fn write_entry(
     format: Format,
     entry: &ServerEntry,
 ) -> Result<WriteOutcome, String> {
+    write_expected_entry(owner, member, path, format, entry, |writer| {
+        edit_format(format, path, Some(entry), config_is_whole_app_state(writer))
+    })
+}
+
+/// Stage the edit and record the expected managed entry. With no owner receipt
+/// the backup alone supports rollback.
+fn write_expected_entry(
+    owner: Option<&str>,
+    member: &str,
+    path: &Path,
+    format: Format,
+    expected: &ServerEntry,
+    edit: impl Fn(&str) -> Result<(), String>,
+) -> Result<WriteOutcome, String> {
     let writer = owner.unwrap_or(member);
     let write = || {
         mutation::run(writer, path, format, || {
             revision_outcome(writer, path, || {
                 let backup = backup_file(writer, path)?;
-                edit_format(format, path, Some(entry), config_is_whole_app_state(writer))?;
+                edit(writer)?;
                 let mut outcome = WriteOutcome::unchanged(path);
                 outcome.backup = backup.map(|backup| backup.display().to_string());
-                outcome.managed = Some(ManagedEntry::from_gateway_entry(entry));
+                outcome.managed = Some(ManagedEntry::from_gateway_entry(expected));
                 Ok(outcome)
             })
         })
@@ -408,7 +464,7 @@ pub(super) fn classify(clients: &mut [DetectedClient], managed: &HashMap<String,
                     GatewayEntryState::Absent
                 };
                 client.gateway_installed = client.entry_state != GatewayEntryState::Absent;
-                if client.entry_state == GatewayEntryState::Managed {
+                if member {
                     client.shared = Some(SharedEntry {
                         joined: true,
                         with: name(carrier),
@@ -418,7 +474,7 @@ pub(super) fn classify(clients: &mut [DetectedClient], managed: &HashMap<String,
             }
             Some(carrier) => {
                 let others: Vec<_> = group
-                    .connected
+                    .registered
                     .iter()
                     .filter(|member| *member != carrier)
                     .map(|member| name(member))

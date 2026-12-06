@@ -1255,8 +1255,9 @@ export function disconnectAllClients(): Promise<DisconnectResult[]> {
 export function previewClientSetup(
   clientId: string,
   quiet = false,
+  profile?: string,
 ): Promise<import("@/lib/types").ClientSetupReview> {
-  return invoke("preview_client_setup", { clientId, quiet });
+  return invoke("preview_client_setup", { clientId, quiet, profile });
 }
 
 /** Whether a failed Connect all step left the keyring locked. Never asks to unlock. */
