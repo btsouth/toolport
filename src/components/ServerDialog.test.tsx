@@ -470,6 +470,58 @@ describe("ServerDialog", () => {
     );
   });
 
+  it("takes a fresh credential snapshot on each opening", async () => {
+    const user = userEvent.setup();
+    const registry = savedRegistry("demo");
+    const onSaved = vi.fn();
+    const props = {
+      editId: "demo",
+      initial: registry.servers[0],
+      secretsGeneration: 1,
+      onSaved,
+      trigger: <button>Edit fixture server</button>,
+    };
+    const { rerender } = render(<ServerDialog {...props} />);
+    await user.click(screen.getByRole("button", { name: "Edit fixture server" }));
+    await user.click(screen.getByRole("button", { name: "Cancel" }));
+    const next = { ...props.initial, name: "Synced name" };
+    rerender(<ServerDialog {...props} initial={next} secretsGeneration={2} />);
+    await user.click(screen.getByRole("button", { name: "Edit fixture server" }));
+    expect(screen.getByLabelText("Name")).toHaveValue("Synced name");
+    api.updateServer.mockResolvedValueOnce(registry);
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+    expect(api.updateServer).toHaveBeenCalledWith(
+      expect.objectContaining({ name: "Synced name" }),
+      expect.objectContaining({ secretsGeneration: 2 }),
+    );
+  });
+
+  it("blocks a credential rename onto a launch input", async () => {
+    const initial: ServerEntry = {
+      ...savedRegistry("demo").servers[0],
+      args: ["--token", "<launch-input>"],
+      launch: {
+        inputs: [
+          { key: "ARG_TOKEN", label: "Launch token", secret: true, required: true },
+        ],
+        bindings: [{ index: 1, parts: [{ kind: "input", key: "ARG_TOKEN" }] }],
+      },
+    };
+    const user = userEvent.setup();
+    render(<ServerDialog autoOpen editId="demo" initial={initial} onSaved={vi.fn()} />);
+    const name = screen.getByDisplayValue("KEY_A");
+    await user.clear(name);
+    await user.type(name, "ARG_TOKEN");
+    expect(
+      screen.getByText(
+        "This name is already used by a secret argument. Choose another name.",
+      ),
+    ).toBeVisible();
+    expect(screen.getByRole("button", { name: "Save" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Test connection" })).toBeDisabled();
+  });
+
   it("waits for each field to blur before showing its validation error", async () => {
     const user = userEvent.setup();
     render(<ServerDialog autoOpen onSaved={vi.fn()} />);
