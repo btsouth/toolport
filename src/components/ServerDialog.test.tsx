@@ -119,7 +119,13 @@ describe("ServerDialog", () => {
     expect(screen.getByText(/Toolport would send KEY_A/)).toBeVisible();
     expect(screen.getByRole("button", { name: "Save" })).toBeDisabled();
     expect(screen.getByRole("button", { name: "Test connection" })).toBeDisabled();
-    expect(screen.getAllByPlaceholderText("ENV_NAME")[0]).toHaveAttribute("readonly");
+    const keyName = screen.getByDisplayValue("KEY_A");
+    await user.type(keyName, "_RENAMED");
+    expect(screen.getByText(/Toolport would send KEY_A_RENAMED/)).toBeVisible();
+    expect(screen.getByRole("button", { name: "Save" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Test connection" })).toBeDisabled();
+    await user.clear(keyName);
+    await user.type(keyName, "KEY_A");
     for (const key of ["KEY_A", "KEY_B", "KEY_C"]) {
       expect(screen.getByText(new RegExp(`Toolport would send ${key}`))).toBeVisible();
       await user.click(screen.getAllByRole("button", { name: "Remove variable" })[0]);
@@ -153,6 +159,7 @@ describe("ServerDialog", () => {
           { key: "LEGACY_TOKEN", value: null, secret: true },
         ],
       }),
+      expect.objectContaining({ storedRows: expect.any(Array) }),
     );
     expect(api.setSecret).not.toHaveBeenCalled();
     expect(token).toHaveValue("Bearer synthetic-new");
@@ -180,6 +187,7 @@ describe("ServerDialog", () => {
       expect.objectContaining({
         env: [{ key: "Authorization", value: "Bearer synthetic-new", secret: true }],
       }),
+      expect.objectContaining({ storedRows: expect.any(Array) }),
     );
     expect(api.setSecret).not.toHaveBeenCalled();
   });
@@ -358,7 +366,6 @@ describe("ServerDialog", () => {
       env: [{ key: "Authorization", secret: true, value: null }],
     };
     api.updateServer.mockResolvedValueOnce(registry);
-    api.setSecret.mockResolvedValueOnce(registry);
     render(<ServerDialog autoOpen editId="demo" initial={initial} onSaved={vi.fn()} />);
     await user.type(
       screen.getByPlaceholderText("•••• (saved)"),
@@ -366,17 +373,74 @@ describe("ServerDialog", () => {
     );
     expect(screen.getByRole("button", { name: "Save" })).toBeEnabled();
     await user.click(screen.getByRole("button", { name: "Save" }));
-    await waitFor(() =>
-      expect(api.setSecret).toHaveBeenCalledWith(
-        "demo",
-        "Authorization",
-        "synthetic-local-secret",
-      ),
-    );
+    await waitFor(() => expect(api.updateServer).toHaveBeenCalledTimes(1));
+    expect(api.setSecret).not.toHaveBeenCalled();
     expect(api.updateServer).toHaveBeenCalledWith(
       expect.objectContaining({
-        env: [{ key: "Authorization", secret: true, value: null }],
+        env: [{ key: "Authorization", secret: true, value: "synthetic-local-secret" }],
       }),
+      expect.objectContaining({ storedRows: expect.any(Array) }),
+    );
+  });
+
+  it("blocks an empty credential name and a blank plain replacement", async () => {
+    const initial: ServerEntry = {
+      ...savedRegistry("demo").servers[0],
+      env: [{ key: "TOKEN", secret: true, value: null }],
+    };
+    const user = userEvent.setup();
+    render(<ServerDialog autoOpen editId="demo" initial={initial} onSaved={vi.fn()} />);
+    const key = screen.getByDisplayValue("TOKEN");
+    await user.clear(key);
+    expect(screen.getByText("Give this variable a name, or remove it.")).toBeVisible();
+    expect(screen.getByRole("button", { name: "Save" })).toBeDisabled();
+    await user.type(key, "RENAMED");
+    await user.click(screen.getByRole("checkbox", { name: "Keep RENAMED in keychain" }));
+    expect(screen.getByText("Enter a value, or leave it in the keychain.")).toBeVisible();
+    expect(screen.getByRole("button", { name: "Save" })).toBeDisabled();
+    expect(api.updateServer).not.toHaveBeenCalled();
+  });
+
+  it("submits row identities and the credential generation from when the editor opened", async () => {
+    const user = userEvent.setup();
+    const registry = savedRegistry("demo");
+    const initial: ServerEntry = {
+      ...registry.servers[0],
+      env: [
+        { key: "TOKEN", secret: true, value: null },
+        { key: "REMOVE", secret: true, value: null },
+      ],
+    };
+    api.updateServer.mockResolvedValueOnce(registry);
+    const onSaved = vi.fn();
+    const { rerender } = render(
+      <ServerDialog
+        autoOpen
+        editId="demo"
+        initial={initial}
+        secretsGeneration={1}
+        onSaved={onSaved}
+      />,
+    );
+    const key = screen.getByDisplayValue("TOKEN");
+    await user.clear(key);
+    await user.type(key, "RENAMED");
+    await user.click(screen.getAllByRole("button", { name: "Remove variable" })[1]);
+    rerender(
+      <ServerDialog
+        autoOpen
+        editId="demo"
+        initial={initial}
+        secretsGeneration={2}
+        onSaved={onSaved}
+      />,
+    );
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+    expect(onSaved).toHaveBeenCalledWith(registry);
+    expect(api.updateServer).toHaveBeenCalledWith(
+      expect.objectContaining({ env: [{ key: "RENAMED", value: null, secret: true }] }),
+      { secretsGeneration: 1, storedRows: [["TOKEN", "RENAMED"]] },
     );
   });
 
@@ -482,6 +546,7 @@ describe("ServerDialog", () => {
     await waitFor(() => expect(api.updateServer).toHaveBeenCalledTimes(1));
     expect(api.updateServer).toHaveBeenCalledWith(
       expect.objectContaining({ launch: null, source: "manual" }),
+      expect.objectContaining({ storedRows: expect.any(Array) }),
     );
   });
 
@@ -540,6 +605,7 @@ describe("ServerDialog", () => {
         transport: "http",
         requestTimeoutMs: null,
       }),
+      expect.objectContaining({ storedRows: expect.any(Array) }),
     );
   });
 
@@ -574,6 +640,7 @@ describe("ServerDialog", () => {
         inheritEnv: true,
         futureField: "kept",
       }),
+      expect.objectContaining({ storedRows: expect.any(Array) }),
     );
   });
 
@@ -614,12 +681,15 @@ describe("ServerDialog", () => {
     const user = userEvent.setup();
 
     render(<ServerDialog autoOpen editId="local" initial={initial} onSaved={vi.fn()} />);
-    await user.click(screen.getByRole("switch", { name: "Use my shell environment" }));
+    const inherit = screen.getByRole("switch", { name: "Use my shell environment" });
+    await user.click(inherit);
+    expect(inherit).not.toBeChecked();
     await user.click(screen.getByRole("button", { name: "Save" }));
 
-    await waitFor(() => expect(api.updateServer).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
     expect(api.updateServer).toHaveBeenCalledWith(
       expect.objectContaining({ inheritEnv: false }),
+      expect.objectContaining({ storedRows: expect.any(Array) }),
     );
   });
 
@@ -650,6 +720,7 @@ describe("ServerDialog", () => {
         hidePrompts: true,
         disabledTools: ["delete_everything"],
       }),
+      expect.objectContaining({ storedRows: expect.any(Array) }),
     );
   });
 
@@ -678,6 +749,7 @@ describe("ServerDialog", () => {
     await waitFor(() => expect(api.updateServer).toHaveBeenCalledTimes(1));
     expect(api.updateServer).toHaveBeenCalledWith(
       expect.objectContaining({ id: "dual", preferModern: true }),
+      expect.objectContaining({ storedRows: expect.any(Array) }),
     );
     unmount();
 
@@ -724,6 +796,7 @@ describe("ServerDialog", () => {
         id: "remote",
         initializeTimeoutMs: 300_500,
       }),
+      expect.objectContaining({ storedRows: expect.any(Array) }),
     );
   });
 

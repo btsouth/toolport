@@ -1,6 +1,7 @@
 import { translate, useI18n, Trans } from "@/lib/i18n";
 import { envRowSyncs } from "@/lib/envRowSyncs";
 import { errorHeadline } from "@/lib/errors";
+import { editorSnapshot, secretRowProblem } from "@/lib/secretKeyChanges";
 import { secretReferenceReview } from "@/lib/secretRefs";
 import { SecretReferenceField } from "@/components/SecretReferenceField";
 import { useEffect, useRef, useState, type ReactNode } from "react";
@@ -20,8 +21,6 @@ import {
   addServerWithRows,
   addSnippetServers,
   parseServerSnippet,
-  setSecret,
-  setLaunchSecret,
   testServer,
   updateServer,
 } from "@/lib/api";
@@ -64,6 +63,7 @@ interface Props {
   onSaved: (registry: Registry) => void;
   /** When set, the dialog edits this server (vs. adding a new one). */
   editId?: string;
+  secretsGeneration?: number;
   /** Pre-fill values (for edit, or duplicating an existing server). */
   initial?: ServerEntry;
   /** Names of servers that already exist, to warn on a duplicate name. */
@@ -112,7 +112,8 @@ export function ServerDialog({
   trigger,
   onSaved,
   editId,
-  initial,
+  secretsGeneration,
+  initial: candidate,
   existingNames,
   autoOpen,
   onClose,
@@ -120,6 +121,8 @@ export function ServerDialog({
 }: Props) {
   const { t } = useI18n();
   const [open, setOpen] = useState(autoOpen ?? false);
+  const [opened, setOpened] = useState({ initial: candidate, secretsGeneration });
+  const initial = open ? opened.initial : candidate;
   const [form, setForm] = useState({
     name: initial?.name ?? "",
     transport: (initial?.transport ?? "stdio") as Transport,
@@ -144,7 +147,7 @@ export function ServerDialog({
       secret?: boolean;
       portable?: boolean;
       source?: { ref: string };
-      stored?: boolean;
+      storedAs?: string;
     }[]
   >(
     initial?.env.map((e) => ({
@@ -153,7 +156,7 @@ export function ServerDialog({
       secret: e.secret,
       source: e.source,
       portable: e.portable,
-      stored: e.secret || !!e.source,
+      storedAs: editId && (e.secret || e.source) ? e.key : undefined,
     })) ?? [],
   );
   // Keys a paste brought in without a value (a `$TOKEN` it could not read, or a
@@ -241,6 +244,7 @@ export function ServerDialog({
       return;
     }
     if (next) {
+      setOpened({ initial: candidate, secretsGeneration });
       setLocalOnly(initial?.syncLocalOnly === true);
       setForm({
         name: initial?.name ?? "",
@@ -264,7 +268,7 @@ export function ServerDialog({
           secret: e.secret,
           source: e.source,
           portable: e.portable,
-          stored: e.secret || !!e.source,
+          storedAs: editId && (e.secret || e.source) ? e.key : undefined,
         })) ?? [],
       );
       setLaunch(initial?.launch ?? null);
@@ -376,10 +380,9 @@ export function ServerDialog({
     !headerRow(key) &&
     (key.toLowerCase() === "authorization" || key === "__http_auth__");
 
-  // Build the entry from the form. For a real save the secret values are vaulted
-  // separately (never written to the registry); for a connection test they ride
-  // along on `env` so the probe can actually launch/authenticate the server.
-  function buildEntry(withSecretValues: boolean): ServerEntry {
+  // The same draft rides over IPC for a probe, an edit, or a transactional add.
+  // The backend keeps pasted secrets out of the registry.
+  function buildEntry(): ServerEntry {
     const declared = envRows.filter((r) => r.key.trim());
     return {
       // Saving replaces the whole entry, so an edit starts from the saved one
@@ -398,34 +401,29 @@ export function ServerDialog({
               ...launch,
               inputs: launch.inputs.map((input) => ({
                 ...input,
-                value: input.source
-                  ? null
-                  : input.secret
-                    ? withSecretValues
-                      ? launchValues[input.key] || null
-                      : null
-                    : launchValues[input.key] || null,
+                value: input.source ? null : launchValues[input.key] || null,
               })),
             }
           : null,
       headerKeys: initial?.headerKeys,
       secretSources: initial?.secretSources,
-      env: declared.map((r) => ({
-        key: r.key.trim(),
-        value:
-          !r.source &&
-          (withSecretValues || r.secret === false || bearerRow(r.key.trim())) &&
-          r.value
-            ? r.value
-            : null,
-        secret: r.source ? true : r.secret !== false,
-        ...(r.source ? { source: r.source } : {}),
-        // Left out unless saved or chosen, so sync's default for a new
-        // value applies (the box shows that default).
-        ...(!r.source && r.secret === false && r.portable !== undefined
-          ? { portable: r.portable && !riskySyncEnv(r.key) }
-          : {}),
-      })),
+      env: declared.map((r) => {
+        const previous = editing
+          ? initial?.env.find((row) => row.key === (r.storedAs ?? r.key.trim()))
+          : undefined;
+        const row = {
+          ...previous,
+          key: r.key.trim(),
+          value: !r.source && r.value ? r.value : null,
+          secret: r.source ? true : r.secret !== false,
+        };
+        if (r.source) row.source = r.source;
+        else delete row.source;
+        if (!r.source && r.secret === false && r.portable !== undefined)
+          row.portable = r.portable && !riskySyncEnv(r.key);
+        else delete row.portable;
+        return row;
+      }),
       url: isStdio ? null : form.url.trim() || null,
       source: bindingCleared ? "manual" : (initial?.source ?? "manual"),
       cwd: isStdio ? form.cwd.trim() || null : null,
@@ -491,6 +489,11 @@ export function ServerDialog({
     errors.push(message);
     visibleErrors.push(message);
   }
+  const launchKeys = launch?.inputs.map((input) => input.key) ?? [];
+  const rowProblems = envRows.map((row) => secretRowProblem(row, launchKeys));
+  for (const problem of rowProblems) {
+    if (problem) errors.push(t(problem));
+  }
   const ownName = editing ? initial?.name?.trim().toLowerCase() : undefined;
   let remoteEnvError = "";
   if (!isStdio) {
@@ -536,7 +539,10 @@ export function ServerDialog({
     const requestId = ++testRequestId.current;
     setTest({ status: "testing", message: "", requestId, stale: false });
     try {
-      const r = await testServer(buildEntry(true));
+      const entry = buildEntry();
+      const snapshot = editorSnapshot(opened.secretsGeneration, envRows);
+      const renamed = snapshot.storedRows.some(([from, to]) => from !== to);
+      const r = renamed ? await testServer(entry, snapshot) : await testServer(entry);
       if (r.ok) {
         finishTest(requestId, {
           status: "ok",
@@ -570,46 +576,16 @@ export function ServerDialog({
       await handleAdd();
       return;
     }
-    const entry = buildEntry(false);
+    const entry = buildEntry();
     const started = session.current;
-    const declared = envRows.filter((r) => r.key.trim());
     setFooterError("");
     setBusy(true);
     try {
-      let result = await updateServer(entry);
-      // Vault any values the user entered now. setSecret keys by server id.
-      const id = currentEditId;
-      const failedKeys: string[] = [];
-      if (id) {
-        for (const r of declared) {
-          if (r.source || !r.value || r.secret === false || bearerRow(r.key.trim()))
-            continue;
-          const key = r.key.trim();
-          try {
-            result = await setSecret(id, key, r.value);
-          } catch {
-            failedKeys.push(key);
-          }
-        }
-        for (const input of launch?.inputs ?? []) {
-          if (input.source || !input.secret || !launchValues[input.key]) continue;
-          try {
-            result = await setLaunchSecret(id, input.key, launchValues[input.key]);
-          } catch {
-            failedKeys.push(input.label);
-          }
-        }
-      }
+      const result = await updateServer(
+        entry,
+        editorSnapshot(opened.secretsGeneration, envRows),
+      );
       onSaved(result);
-      if (failedKeys.length > 0) {
-        toast.warning(
-          t("Saved {value2}, but couldn't save: {value3}", {
-            value2: entry.name,
-            value3: failedKeys.join(", "),
-          }),
-        );
-        return;
-      }
       toast.success(translate("Saved {name}", { name: entry.name }));
       onOpenChange(false);
     } catch (e) {
@@ -625,7 +601,7 @@ export function ServerDialog({
   // A new server is saved in one step with its values and launch inputs, or not
   // at all: on an error the dialog stays open with what was typed.
   async function handleAdd() {
-    const entry = buildEntry(true);
+    const entry = buildEntry();
     const started = session.current;
     setFooterError("");
     setBusy(true);
@@ -1095,14 +1071,6 @@ export function ServerDialog({
                   placeholder={t("ENV_NAME")}
                   className="font-mono"
                   value={row.key}
-                  readOnly={editing && row.stored}
-                  title={
-                    editing && row.stored
-                      ? t(
-                          "A saved credential can't be renamed. Remove it and add a new one with the name you want.",
-                        )
-                      : undefined
-                  }
                   onChange={(e) => setEnvRow(i, "key", e.target.value)}
                 />
                 {row.secret !== false && (
@@ -1153,7 +1121,9 @@ export function ServerDialog({
                         : "password"
                     }
                     placeholder={
-                      initial?.env.some((e) => e.key === row.key)
+                      row.secret !== false &&
+                      (row.storedAs ||
+                        (!editing && initial?.env.some((env) => env.key === row.key)))
                         ? t("•••• (saved)")
                         : t("value")
                     }
@@ -1221,6 +1191,11 @@ export function ServerDialog({
                 >
                   <X className="size-4" />
                 </Button>
+                {rowProblems[i] && (
+                  <p className="basis-full text-meta text-destructive" role="alert">
+                    {t(rowProblems[i])}
+                  </p>
+                )}
               </div>
             ))}
             <Button
