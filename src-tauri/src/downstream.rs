@@ -12543,9 +12543,6 @@ mod tests {
         }
     }
 
-    /// SBS-891: a relayed form elicitation says which server is asking, an imitation of
-    /// that line is replaced rather than kept, stamping twice leaves one line, and URL
-    /// mode (which has its own verified-origin line) and other methods are untouched.
     /// A server's sampling or elicitation request is screened like a result: in
     /// block mode a hostile one is refused before it reaches the client.
     #[test]
@@ -12618,6 +12615,9 @@ mod tests {
         crate::integrity::set_screening_policy(crate::integrity::ScreeningPolicy::default());
     }
 
+    /// SBS-891: a relayed form elicitation says which server is asking, an imitation of
+    /// that line is replaced rather than kept, stamping twice leaves one line, and URL
+    /// mode (which has its own verified-origin line) and other methods are untouched.
     #[test]
     fn form_elicitation_names_the_asking_server_and_replaces_an_imitation() {
         let mut request = json!({

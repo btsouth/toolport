@@ -2930,7 +2930,7 @@ fn preview_approval_requires_gateway_review(
         assert!(records[name]["pending_pin"]["fp"]
             .as_str()
             .unwrap()
-            .starts_with("v3:"));
+            .starts_with("v4:"));
         records[name].as_object_mut().unwrap().remove("definition");
         std::fs::write(store, records.to_string()).unwrap();
     }
