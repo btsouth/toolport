@@ -1,7 +1,7 @@
 //! `toolport usage`: a local, offline token and cache profiler across coding agents.
 //!
 //! Reads Claude Code transcripts (`<profile>/projects/**/*.jsonl`), Codex rollouts
-//! (`<codex home>/sessions/**/*.jsonl`), OpenCode's JSON message storage when present, and
+//! (`<codex home>/sessions/**/*.jsonl`), OpenCode's SQLite and legacy JSON storage, and
 //! Toolport's own `audit.jsonl`. Each transcript is streamed line by line on a worker pool
 //! and reduced to a small [`FileSummary`]; summaries are cached by path, size and
 //! modification time, so a repeat run only reads what changed.
@@ -16,7 +16,9 @@ use std::io::BufRead as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
+use std::time::Duration;
 
+use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
@@ -24,7 +26,7 @@ use super::format::{self, Align, Severity, Style};
 use super::{Args, CliError, Ctx, EXIT_OK};
 
 /// Bump when [`FileSummary`] or the parsers change meaning, so old cache entries are ignored.
-const CACHE_VERSION: u32 = 6;
+const CACHE_VERSION: u32 = 7;
 /// A session with this many calls to one MCP server is a burst: a Code Mode candidate.
 pub const BURST_CALLS: u64 = 9;
 /// An image that stays in context this many turns is lingering.
@@ -133,6 +135,90 @@ fn push_unique(list: &mut Vec<PathBuf>, dir: PathBuf) {
     }
 }
 
+/// Canonicalize existing directories and group linked worktrees under the common repository.
+fn project_path(directory: &Path) -> Option<String> {
+    use std::path::Component;
+
+    if !directory.is_absolute() {
+        return None;
+    }
+    let path = std::fs::canonicalize(directory).unwrap_or_else(|_| {
+        let mut path = PathBuf::new();
+        for component in directory.components() {
+            match component {
+                Component::ParentDir if path.file_name().is_some() => {
+                    path.pop();
+                }
+                Component::ParentDir | Component::CurDir => {}
+                _ => path.push(component),
+            }
+        }
+        path
+    });
+    let root = path
+        .is_dir()
+        .then(|| path.ancestors().find(|p| p.join(".git").exists()))
+        .flatten();
+    let Some(root) = root else {
+        return Some(project_path_string(&path));
+    };
+    let git_file = root.join(".git");
+    let main = git_file
+        .is_file()
+        .then(|| std::fs::read_to_string(git_file).ok())
+        .flatten()
+        .and_then(|text| {
+            let gitdir = root.join(text.trim().strip_prefix("gitdir: ")?);
+            let common = std::fs::read_to_string(gitdir.join("commondir")).ok()?;
+            let common = std::fs::canonicalize(gitdir.join(common.trim())).ok()?;
+            common
+                .parent()
+                .filter(|_| common.file_name().is_some_and(|name| name == ".git"))
+                .map(Path::to_path_buf)
+        });
+    Some(project_path_string(main.as_deref().unwrap_or(root)))
+}
+
+fn project_path_string(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    // Windows canonicalization returns extended-length paths, which would not
+    // match the normal home prefix used by home_relative.
+    #[cfg(windows)]
+    match path.components().next() {
+        Some(std::path::Component::Prefix(prefix)) => match prefix.kind() {
+            std::path::Prefix::VerbatimDisk(_) => return text[4..].to_string(),
+            std::path::Prefix::VerbatimUNC(_, _) => return format!(r"\\{}", &text[8..]),
+            _ => {}
+        },
+        _ => {}
+    }
+    text.into_owned()
+}
+
+/// Claude's Unix project folder encoding is lossy. Prefer the longest matching
+/// on-disk component at each level so a repository named "my-app" keeps its name.
+fn claude_project_directory(path: &Path) -> Option<PathBuf> {
+    let project = path.ancestors().find(|p| {
+        p.parent()
+            .and_then(Path::file_name)
+            .is_some_and(|name| name == "projects")
+    })?;
+    let mut encoded = project.file_name()?.to_str()?.strip_prefix('-')?;
+    let mut dir = PathBuf::from("/");
+    while !encoded.is_empty() {
+        let matching = std::iter::once(encoded)
+            .chain(encoded.rmatch_indices('-').map(|(i, _)| &encoded[..i]))
+            .find(|component| !component.is_empty() && dir.join(component).is_dir());
+        let Some(component) = matching else {
+            dir.push(encoded.replace('-', "/").trim_start_matches('/'));
+            break;
+        };
+        dir.push(component);
+        encoded = encoded.get(component.len() + 1..).unwrap_or("");
+    }
+    Some(dir)
+}
+
 /// One unit of parsing and caching: a transcript file, or an OpenCode session folder.
 /// For a folder, `size`, `mtime_ms` and `files` cover the message files inside it, so a
 /// message rewritten in place invalidates the cached summary.
@@ -205,7 +291,12 @@ fn is_claude_workflow_journal(path: &Path) -> bool {
         && subagents_dir.file_name().is_some_and(|n| n == "subagents")
 }
 
-fn units(sources: &Sources, filter: &BTreeSet<Client>, since_ms: u64) -> Vec<Unit> {
+fn units(
+    sources: &Sources,
+    filter: &BTreeSet<Client>,
+    since_ms: u64,
+    sqlite_ids: &BTreeMap<PathBuf, BTreeSet<String>>,
+) -> Vec<Unit> {
     let mut out = Vec::new();
     let mut add = |client: Client, root: &Path, dir: PathBuf, depth: usize| {
         let mut files = Vec::new();
@@ -236,6 +327,14 @@ fn units(sources: &Sources, filter: &BTreeSet<Client>, since_ms: u64) -> Vec<Uni
         for root in &sources.opencode {
             let messages = root.join("storage").join("message");
             for entry in std::fs::read_dir(&messages).into_iter().flatten().flatten() {
+                if sqlite_ids.get(root).is_some_and(|ids| {
+                    entry
+                        .file_name()
+                        .to_str()
+                        .is_some_and(|id| ids.contains(id))
+                }) {
+                    continue;
+                }
                 let Ok(meta) = entry.metadata() else { continue };
                 if !meta.is_dir() {
                     continue;
@@ -302,6 +401,58 @@ impl Tokens {
     }
 }
 
+const BUCKET_MS: u64 = 900_000;
+const FIVE_HOURS_MS: u64 = 18_000_000;
+const DAY_MS: u64 = 86_400_000;
+const WEEK_MS: u64 = 7 * DAY_MS;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct WindowUsage {
+    pub turns: u64,
+    pub total_tokens: u64,
+    pub uncached_tokens: u64,
+    pub list_price_usd: Option<f64>,
+}
+
+impl WindowUsage {
+    fn add(&mut self, other: &Self) {
+        self.turns += other.turns;
+        self.total_tokens += other.total_tokens;
+        self.uncached_tokens += other.uncached_tokens;
+        if let Some(cost) = other.list_price_usd {
+            *self.list_price_usd.get_or_insert(0.0) += cost;
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+struct WindowSample(u64, u64, u64, Option<f64>);
+
+impl WindowSample {
+    fn add(&mut self, other: &Self) {
+        self.0 += other.0;
+        self.1 += other.1;
+        self.2 += other.2;
+        if let Some(cost) = other.3 {
+            *self.3.get_or_insert(0.0) += cost;
+        }
+    }
+
+    fn usage(&self) -> WindowUsage {
+        WindowUsage {
+            turns: self.0,
+            total_tokens: self.1,
+            uncached_tokens: self.2,
+            list_price_usd: self.3,
+        }
+    }
+}
+
+/// UTC bucket -> millisecond offset -> usage. Keep the offsets so the first and last
+/// buckets can be split exactly when the report time changes between cache hits.
+type UsageBuckets = BTreeMap<u32, BTreeMap<u32, WindowSample>>;
+
 /// What one transcript contributes. Small, serializable and free of content: counts, token
 /// figures, tool categories and MCP server names only.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -339,12 +490,36 @@ pub struct FileSummary {
     pub misses_break_tokens: u64,
     pub compactions: u64,
     pub malformed_lines: u64,
-    /// A Claude Code subagent transcript: its own context, but not a user session.
+    /// A subagent transcript: its own context, but not a user session.
     #[serde(default)]
     pub subagent: bool,
+    #[serde(default)]
+    pub project: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    buckets: UsageBuckets,
 }
 
 impl FileSummary {
+    fn model_usage(&mut self, model: &str, ts: u64, tokens: &Tokens) {
+        self.models
+            .entry(model.to_string())
+            .or_default()
+            .add(tokens);
+        if ts != 0 {
+            self.buckets
+                .entry((ts / BUCKET_MS) as u32)
+                .or_default()
+                .entry((ts % BUCKET_MS) as u32)
+                .or_default()
+                .add(&WindowSample(
+                    tokens.turns,
+                    tokens.context() + tokens.output,
+                    tokens.input + tokens.output,
+                    cost(model, tokens),
+                ));
+        }
+    }
+
     /// Add another summary of the same transcript (another day of it).
     fn merge(&mut self, o: FileSummary) {
         fn add_map(into: &mut BTreeMap<String, u64>, from: BTreeMap<String, u64>) {
@@ -386,10 +561,15 @@ impl FileSummary {
         self.compactions += o.compactions;
         self.malformed_lines += o.malformed_lines;
         self.subagent |= o.subagent;
+        self.project = self.project.take().or(o.project);
+        for (bucket, samples) in o.buckets {
+            let target = self.buckets.entry(bucket).or_default();
+            for (offset, usage) in samples {
+                target.entry(offset).or_default().add(&usage);
+            }
+        }
     }
 }
-
-const DAY_MS: u64 = 86_400_000;
 
 /// One transcript's summary per UTC day its records fall on, so a `--days` window counts
 /// the turns inside it, not every turn of a file that was touched inside it.
@@ -401,6 +581,7 @@ struct Days {
     map: BTreeMap<u32, FileSummary>,
     day: u32,
     subagent: bool,
+    project: Option<String>,
 }
 
 impl Days {
@@ -409,6 +590,7 @@ impl Days {
             map: BTreeMap::new(),
             day: 0,
             subagent,
+            project: None,
         }
     }
 
@@ -433,6 +615,11 @@ impl Days {
                 }
             }
         }
+        if self.project.is_some() {
+            for summary in self.map.values_mut() {
+                summary.project.clone_from(&self.project);
+            }
+        }
         self.map.into_iter().collect()
     }
 }
@@ -441,10 +628,20 @@ impl Days {
 /// A transcript without timestamps (day 0) is kept whole; its file time already matched.
 pub fn in_window(days: &DaySummaries, since_ms: u64) -> FileSummary {
     let first = (since_ms / DAY_MS) as u32;
+    merge_days(
+        days.iter()
+            .filter(|(day, _)| *day == 0 || *day >= first)
+            .cloned(),
+        since_ms,
+    )
+}
+
+fn merge_days(days: impl IntoIterator<Item = (u32, FileSummary)>, since_ms: u64) -> FileSummary {
+    let first = (since_ms / DAY_MS) as u32;
     let mut out = FileSummary::default();
     for (day, s) in days {
-        if *day == 0 || *day >= first {
-            out.merge(s.clone());
+        if day == 0 || day >= first {
+            out.merge(s);
         }
     }
     out
@@ -2253,6 +2450,8 @@ struct ClaudeLine<'a> {
     kind: Option<std::borrow::Cow<'a, str>>,
     #[serde(borrow)]
     timestamp: Option<std::borrow::Cow<'a, str>>,
+    #[serde(borrow)]
+    cwd: Option<std::borrow::Cow<'a, str>>,
     #[serde(rename = "isSidechain")]
     sidechain: Option<bool>,
     #[serde(rename = "isCompactSummary")]
@@ -2341,7 +2540,7 @@ struct PendingTool {
 struct ClaudeState {
     main: Stream,
     side: Stream,
-    seen: HashMap<String, (bool, u64)>,
+    seen: HashMap<String, (u64, u64)>,
     pending: HashMap<String, PendingTool>,
     reads: HashMap<String, u64>,
     bash_ids: HashMap<String, (String, Option<&'static str>)>,
@@ -2376,22 +2575,38 @@ pub fn parse_claude(path: &Path) -> DaySummaries {
     let mut days = Days::new(path.components().any(|c| c.as_os_str() == "subagents"));
     let mut st = ClaudeState::default();
     read_lines(path, |line| {
-        if !(contains(line, b"\"assistant\"")
+        let matched_event = contains(line, b"\"assistant\"")
             || contains(line, b"tool_result")
-            || contains(line, b"compact"))
-        {
+            || contains(line, b"compact");
+        if !matched_event && !(days.project.is_none() && contains(line, b"\"cwd\"")) {
             return;
         }
         let Ok(parsed) = serde_json::from_slice::<ClaudeLine>(line) else {
-            days.at(0).malformed_lines += 1;
+            if matched_event {
+                days.at(0).malformed_lines += 1;
+            }
             return;
         };
+        if days.project.is_none() && (days.subagent || parsed.sidechain != Some(true)) {
+            days.project = parsed
+                .cwd
+                .as_deref()
+                .and_then(|cwd| project_path(Path::new(cwd)));
+        }
+        if !matched_event {
+            return;
+        }
         let ts = parsed.timestamp.as_deref().map(parse_iso_ms).unwrap_or(0);
         claude_line(days.at(ts), &mut st, parsed);
     });
     let s = days.at(0);
     st.main.finish(s);
     st.side.finish(s);
+    if days.project.is_none() {
+        days.project = claude_project_directory(path)
+            .as_deref()
+            .and_then(project_path);
+    }
     days.finish()
 }
 
@@ -2420,28 +2635,38 @@ fn claude_line(s: &mut FileSummary, st: &mut ClaudeState, line: ClaudeLine) {
                     _ => (usage.cache_creation_input_tokens, 0),
                 };
                 match st.seen.get_mut(id) {
-                    Some((_, output)) => {
+                    Some((original_ts, output)) => {
                         // Later lines of one message repeat its usage; keep the final output.
                         if usage.output_tokens > *output {
                             let extra = usage.output_tokens - *output;
                             *output = usage.output_tokens;
                             if model != "<synthetic>" {
-                                s.models.entry(model.to_string()).or_default().output += extra;
+                                s.model_usage(
+                                    model,
+                                    *original_ts,
+                                    &Tokens {
+                                        output: extra,
+                                        ..Default::default()
+                                    },
+                                );
                             }
                         }
                     }
                     None => {
-                        st.seen.insert(id.to_string(), (side, usage.output_tokens));
+                        st.seen.insert(id.to_string(), (ts, usage.output_tokens));
                         if model != "<synthetic>" {
-                            let t = s.models.entry(model.to_string()).or_default();
-                            t.add(&Tokens {
-                                turns: 1,
-                                input: usage.input_tokens,
-                                output: usage.output_tokens,
-                                cache_read: usage.cache_read_input_tokens,
-                                cache_write_5m: w5,
-                                cache_write_1h: w1,
-                            });
+                            s.model_usage(
+                                model,
+                                ts,
+                                &Tokens {
+                                    turns: 1,
+                                    input: usage.input_tokens,
+                                    output: usage.output_tokens,
+                                    cache_read: usage.cache_read_input_tokens,
+                                    cache_write_5m: w5,
+                                    cache_write_1h: w1,
+                                },
+                            );
                             let ctx = usage.input_tokens + usage.cache_read_input_tokens + w5 + w1;
                             let stream = if side { &mut st.side } else { &mut st.main };
                             if side {
@@ -2652,6 +2877,8 @@ struct CodexPayload<'a> {
     output: Option<&'a RawValue>,
     #[serde(borrow)]
     model: Option<std::borrow::Cow<'a, str>>,
+    #[serde(borrow)]
+    cwd: Option<std::borrow::Cow<'a, str>>,
     info: Option<CodexInfo>,
     action: Option<CodexAction>,
 }
@@ -2760,6 +2987,7 @@ pub fn parse_codex(path: &Path) -> DaySummaries {
     read_lines(path, |line| {
         if !(contains(line, b"token_count")
             || contains(line, b"turn_context")
+            || (days.project.is_none() && contains(line, b"\"session_meta\""))
             || contains(line, b"call")
             || contains(line, b"compacted"))
         {
@@ -2770,9 +2998,8 @@ pub fn parse_codex(path: &Path) -> DaySummaries {
             return;
         };
         let ts = parsed.timestamp.as_deref().map(parse_iso_ms).unwrap_or(0);
-        let s = days.at(ts);
         if parsed.kind.as_deref() == Some("compacted") {
-            stream.compact(s);
+            stream.compact(days.at(ts));
             stream.prev_ctx = 0;
             return;
         }
@@ -2782,6 +3009,18 @@ pub fn parse_codex(path: &Path) -> DaySummaries {
         let Ok(p) = serde_json::from_str::<CodexPayload>(payload.get()) else {
             return;
         };
+        if days.project.is_none()
+            && matches!(
+                parsed.kind.as_deref(),
+                Some("session_meta" | "turn_context")
+            )
+        {
+            days.project = p
+                .cwd
+                .as_deref()
+                .and_then(|cwd| project_path(Path::new(cwd)));
+        }
+        let s = days.at(ts);
         match (parsed.kind.as_deref(), p.kind.as_deref()) {
             (Some("turn_context"), _) => {
                 if let Some(m) = p.model {
@@ -2802,14 +3041,18 @@ pub fn parse_codex(path: &Path) -> DaySummaries {
                 let cached = last.cached_input_tokens.min(last.input_tokens);
                 let write = last.cache_write_input_tokens;
                 let fresh = last.input_tokens.saturating_sub(cached + write);
-                s.models.entry(model.clone()).or_default().add(&Tokens {
-                    turns: 1,
-                    input: fresh,
-                    output: last.output_tokens,
-                    cache_read: cached,
-                    cache_write_5m: write,
-                    cache_write_1h: 0,
-                });
+                s.model_usage(
+                    &model,
+                    ts,
+                    &Tokens {
+                        turns: 1,
+                        input: fresh,
+                        output: last.output_tokens,
+                        cache_read: cached,
+                        cache_write_5m: write,
+                        cache_write_1h: 0,
+                    },
+                );
                 // OpenAI caches without an explicit write; a big uncached input after a turn
                 // that was cached is what a cache miss looks like there.
                 stream.turn(s, ts, last.input_tokens, cached, write.max(fresh), false);
@@ -2935,10 +3178,19 @@ pub fn parse_codex(path: &Path) -> DaySummaries {
 #[derive(Deserialize)]
 struct OpencodeMessage {
     role: Option<String>,
+    #[serde(rename = "providerID")]
+    provider: Option<String>,
     #[serde(rename = "modelID")]
     model: Option<String>,
     time: Option<OpencodeTime>,
     tokens: Option<OpencodeTokens>,
+    path: Option<OpencodePath>,
+}
+
+#[derive(Deserialize)]
+struct OpencodePath {
+    cwd: Option<PathBuf>,
+    root: Option<PathBuf>,
 }
 
 #[derive(Deserialize)]
@@ -2990,34 +3242,307 @@ pub fn parse_opencode(dir: &Path) -> DaySummaries {
     messages.sort_by_key(|m| m.time.as_ref().and_then(|t| t.created).unwrap_or(0));
     let mut stream = Stream::default();
     for m in messages {
-        let ts = m.time.as_ref().and_then(|t| t.created).unwrap_or(0);
-        let s = days.at(ts);
-        stamp(s, ts);
-        if m.role.as_deref() != Some("assistant") {
-            continue;
+        if days.project.is_none() {
+            days.project = m
+                .path
+                .as_ref()
+                .and_then(|p| opencode_project_path(p.root.as_deref(), p.cwd.as_deref()));
         }
-        let Some(t) = m.tokens else { continue };
-        let model = m.model.unwrap_or_else(|| "unknown".into());
-        s.models.entry(model).or_default().add(&Tokens {
-            turns: 1,
-            input: t.input,
-            output: t.output + t.reasoning,
-            cache_read: t.cache.read,
-            cache_write_5m: t.cache.write,
-            cache_write_1h: 0,
-        });
-        stream.turn(
-            s,
-            ts,
-            t.input + t.cache.read + t.cache.write,
-            t.cache.read,
-            t.cache.write,
-            false,
-        );
+        opencode_message(&mut days, &mut stream, m, 0);
     }
     stream.finish(days.at(0));
     days.at(0).malformed_lines += malformed;
     days.finish()
+}
+
+fn opencode_project_path(worktree: Option<&Path>, directory: Option<&Path>) -> Option<String> {
+    worktree
+        .filter(|path| path.parent().is_some())
+        .and_then(project_path)
+        .or_else(|| directory.and_then(project_path))
+}
+
+fn opencode_message(days: &mut Days, stream: &mut Stream, m: OpencodeMessage, row_ts: u64) {
+    let ts = m
+        .time
+        .and_then(|t| t.created)
+        .filter(|ts| *ts != 0)
+        .unwrap_or(row_ts);
+    let s = days.at(ts);
+    stamp(s, ts);
+    if m.role.as_deref() != Some("assistant") {
+        return;
+    }
+    let Some(t) = m.tokens else { return };
+    if t.input == 0 && t.output == 0 && t.reasoning == 0 && t.cache.read == 0 && t.cache.write == 0
+    {
+        return;
+    }
+    let model = m
+        .model
+        .as_deref()
+        .or(m.provider.as_deref())
+        .unwrap_or("unknown");
+    let tokens = Tokens {
+        turns: 1,
+        input: t.input,
+        output: t.output + t.reasoning,
+        cache_read: t.cache.read,
+        cache_write_5m: t.cache.write,
+        cache_write_1h: 0,
+    };
+    s.model_usage(model, ts, &tokens);
+    stream.turn(s, ts, tokens.context(), t.cache.read, t.cache.write, false);
+}
+
+#[derive(Deserialize)]
+struct OpencodePart<'a> {
+    #[serde(rename = "type", borrow)]
+    kind: Option<std::borrow::Cow<'a, str>>,
+    #[serde(borrow)]
+    tool: Option<std::borrow::Cow<'a, str>>,
+    #[serde(borrow)]
+    state: Option<OpencodeToolState<'a>>,
+}
+
+#[derive(Deserialize)]
+struct OpencodeToolState<'a> {
+    #[serde(borrow)]
+    input: Option<&'a RawValue>,
+    #[serde(borrow)]
+    output: Option<std::borrow::Cow<'a, str>>,
+    #[serde(borrow)]
+    error: Option<std::borrow::Cow<'a, str>>,
+}
+
+/// OpenCode registers native MCP tools as `<server>_<tool>`. Resolve the
+/// longest configured prefix, since a server name can contain underscores.
+fn opencode_mcp_names(configured: &Configured) -> Vec<(String, String)> {
+    let mut names = BTreeMap::from([("toolport_".to_string(), "toolport".to_string())]);
+    for (normalized, (name, clients)) in configured {
+        if !clients.contains(Client::Opencode.label()) {
+            continue;
+        }
+        let prefix: String = name
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '_' | '-') {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        names.insert(format!("{prefix}_"), normalized.clone());
+    }
+    let mut names: Vec<_> = names.into_iter().collect();
+    names.sort_by_key(|(prefix, _)| std::cmp::Reverse(prefix.len()));
+    names
+}
+
+fn opencode_part(
+    s: &mut FileSummary,
+    stream: &mut Stream,
+    data: &str,
+    mcp_names: &[(String, String)],
+) {
+    let Ok(part) = serde_json::from_str::<OpencodePart<'_>>(data) else {
+        s.malformed_lines += 1;
+        return;
+    };
+    if part.kind.as_deref() != Some("tool") {
+        return;
+    }
+    let tool = part.tool.as_deref().unwrap_or_default();
+    let input = part.state.as_ref().and_then(|state| state.input);
+    let size = part
+        .state
+        .as_ref()
+        .and_then(|state| state.output.as_deref().or(state.error.as_deref()))
+        .map_or(0, |output| text_tokens(output.len()));
+    let mut command = None;
+    let category = match tool {
+        "bash" | "shell" => {
+            let class = extract_claude_shell_command(input)
+                .as_deref()
+                .map(classify_shell_command);
+            command = class.as_ref().and_then(|c| c.command);
+            shell_category_key(class.map_or("other", |c| c.bucket))
+        }
+        "read" | "list" => "read".into(),
+        "grep" | "glob" | "codesearch" => "search".into(),
+        "edit" | "write" | "apply_patch" | "multiedit" => "edit".into(),
+        "webfetch" | "websearch" => "web".into(),
+        "toolport_toolport_call_tool" | "mcp__toolport__toolport_call_tool" => {
+            claude_category("mcp__toolport__toolport_call_tool", input)
+        }
+        _ => mcp_server_of(tool)
+            .or_else(|| {
+                mcp_names
+                    .iter()
+                    .find(|(prefix, _)| tool.starts_with(prefix))
+                    .map(|(_, server)| server.clone())
+            })
+            .map_or_else(|| "other".into(), |server| format!("mcp:{server}")),
+    };
+    *s.tool_calls.entry(category.clone()).or_default() += 1;
+    if let Some(server) = category.strip_prefix("mcp:") {
+        *s.mcp_calls.entry(server.to_string()).or_default() += 1;
+    }
+    record_shell_command(s, &category, command, size);
+    stream.result(s, &category, size);
+}
+
+struct OpencodeSession {
+    id: String,
+    created: u64,
+    updated: u64,
+    subagent: bool,
+    directory: String,
+    worktree: Option<String>,
+    row_count: u64,
+}
+
+fn parse_opencode_session(
+    db: &Connection,
+    session: &OpencodeSession,
+    mcp_names: &[(String, String)],
+) -> rusqlite::Result<(DaySummaries, u64)> {
+    let mut days = Days::new(session.subagent);
+    days.project = opencode_project_path(
+        session.worktree.as_deref().map(Path::new),
+        Some(Path::new(&session.directory)),
+    );
+    let mut stream = Stream::default();
+    let mut bytes = 0;
+    let mut messages = db.prepare_cached(
+        "SELECT id, time_created, data FROM message WHERE session_id = ?1 ORDER BY time_created, id",
+    )?;
+    let mut parts =
+        db.prepare_cached("SELECT time_created, data FROM part WHERE message_id = ?1")?;
+    let mut messages = messages.query([&session.id])?;
+    while let Some(message) = messages.next()? {
+        let id: &str = message.get_ref(0)?.as_str()?;
+        let ts = message.get::<_, i64>(1)?.max(0) as u64;
+        let data: &str = message.get_ref(2)?.as_str()?;
+        bytes += data.len() as u64;
+        match serde_json::from_str::<OpencodeMessage>(data) {
+            Ok(m) => opencode_message(&mut days, &mut stream, m, ts),
+            Err(_) => days.at(ts).malformed_lines += 1,
+        }
+        let mut parts = parts.query([id])?;
+        while let Some(part) = parts.next()? {
+            let ts = part.get::<_, i64>(0)?.max(0) as u64;
+            let data: &str = part.get_ref(1)?.as_str()?;
+            bytes += data.len() as u64;
+            opencode_part(days.at(ts), &mut stream, data, mcp_names);
+        }
+    }
+    Ok((days.finish(), bytes))
+}
+
+fn open_opencode_db(path: &Path) -> rusqlite::Result<Connection> {
+    let db = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    db.busy_timeout(Duration::from_secs(2))?;
+    Ok(db)
+}
+
+fn read_opencode_db(
+    root: &Path,
+    path: &Path,
+    since_ms: u64,
+    cached: Option<&OpencodeDbCache>,
+    mcp_names: &[(String, String)],
+    done: &mut Vec<(Unit, DaySummaries)>,
+    stats: &mut RunStats,
+) -> rusqlite::Result<(BTreeSet<String>, OpencodeDbCache)> {
+    let mut db = open_opencode_db(path)?;
+    let mut ids = BTreeSet::new();
+    let mut next_cache = OpencodeDbCache {
+        mcp_names: mcp_names.to_vec(),
+        ..Default::default()
+    };
+    let cached = cached.filter(|cache| cache.mcp_names == mcp_names);
+    let mut next_done = Vec::new();
+    let (mut parsed, mut hits, mut bytes_read) = (0, 0, 0);
+    {
+        // Fingerprints and messages must come from one WAL snapshot. Dropping
+        // the read-only transaction at the end of this scope releases it.
+        let db = db.transaction()?;
+        let mut sessions = db.prepare(
+            "SELECT s.id,
+                    s.time_created,
+                    max(s.time_updated, COALESCE(m.max_updated, 0), COALESCE(p.max_updated, 0)) AS updated,
+                    s.parent_id IS NOT NULL,
+                    s.directory,
+                    p_proj.worktree,
+                    COALESCE(m.cnt, 0) + COALESCE(p.cnt, 0) AS row_count
+             FROM session s
+             LEFT JOIN project p_proj ON p_proj.id = s.project_id
+             LEFT JOIN (SELECT session_id, max(time_updated) AS max_updated, count(*) AS cnt FROM message GROUP BY session_id) m ON m.session_id = s.id
+             LEFT JOIN (SELECT session_id, max(time_updated) AS max_updated, count(*) AS cnt FROM part GROUP BY session_id) p ON p.session_id = s.id
+             ORDER BY s.id",
+        )?;
+        let sessions = sessions.query_map([], |row| {
+            Ok(OpencodeSession {
+                id: row.get(0)?,
+                created: row.get::<_, i64>(1)?.max(0) as u64,
+                updated: row.get::<_, i64>(2)?.max(0) as u64,
+                subagent: row.get(3)?,
+                directory: row.get(4)?,
+                worktree: row.get(5)?,
+                row_count: row.get::<_, i64>(6)?.max(0) as u64,
+            })
+        })?;
+        for session in sessions {
+            let session = session?;
+            let entry = cached.and_then(|cache| cache.sessions.get(&session.id));
+            if session.created.max(session.updated) >= since_ms {
+                let summary = match entry {
+                    Some(e) if e.mtime == session.updated && e.files == session.row_count => {
+                        hits += 1;
+                        e.clone()
+                    }
+                    _ => {
+                        let (days, bytes) = parse_opencode_session(&db, &session, mcp_names)?;
+                        parsed += 1;
+                        bytes_read += bytes;
+                        CacheEntry {
+                            size: bytes,
+                            mtime: session.updated,
+                            files: session.row_count,
+                            days,
+                        }
+                    }
+                };
+                next_done.push((
+                    Unit {
+                        client: Client::Opencode,
+                        root: root.to_path_buf(),
+                        path: path.to_path_buf(),
+                        size: summary.size,
+                        mtime_ms: session.updated.max(session.created),
+                        files: summary.files,
+                    },
+                    summary.days.clone(),
+                ));
+                next_cache.sessions.insert(session.id.clone(), summary);
+            } else if let Some(entry) = entry {
+                next_cache
+                    .sessions
+                    .insert(session.id.clone(), entry.clone());
+            }
+            ids.insert(session.id);
+        }
+    }
+    done.extend(next_done);
+    stats.cached += hits;
+    stats.parsed += parsed;
+    stats.bytes_read += bytes_read;
+    Ok((ids, next_cache))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -3028,6 +3553,14 @@ pub fn parse_opencode(dir: &Path) -> DaySummaries {
 struct CacheFile {
     version: u32,
     files: BTreeMap<String, CacheEntry>,
+    #[serde(default)]
+    opencode: BTreeMap<String, OpencodeDbCache>,
+}
+
+#[derive(Serialize, Deserialize, Default)]
+struct OpencodeDbCache {
+    mcp_names: Vec<(String, String)>,
+    sessions: BTreeMap<String, CacheEntry>,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -3207,6 +3740,176 @@ pub struct UsageReport {
     pub recommendations: Vec<Recommendation>,
     pub notes: Vec<String>,
     pub stats: RunStats,
+    #[serde(default)]
+    pub projects: Vec<ProjectRow>,
+    #[serde(default)]
+    pub windows: WindowSummary,
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectRow {
+    pub label: String,
+    pub clients: BTreeSet<Client>,
+    pub sessions: usize,
+    pub turns: u64,
+    pub tokens: u64,
+    pub list_price_usd: Option<f64>,
+    pub cache_read_share: f64,
+    pub resident_tokens: u64,
+    pub top_driver: Option<String>,
+}
+
+#[derive(Default)]
+struct ProjectTotals {
+    row: ProjectRow,
+    cache_read: u64,
+    context: u64,
+    resident: BTreeMap<String, u64>,
+}
+
+impl ProjectTotals {
+    fn add(&mut self, client: Client, summary: &FileSummary) {
+        self.row.clients.insert(client);
+        self.row.sessions += usize::from(!summary.subagent);
+        for (model, tokens) in &summary.models {
+            self.row.turns += tokens.turns;
+            self.row.tokens += tokens.context() + tokens.output;
+            self.context += tokens.context();
+            self.cache_read += tokens.cache_read;
+            if let Some(price) = cost(model, tokens) {
+                *self.row.list_price_usd.get_or_insert(0.0) += price;
+            }
+        }
+        for (source, tokens) in &summary.resident {
+            let source = if source.starts_with("bash:") {
+                "bash"
+            } else {
+                source
+            };
+            *self.resident.entry(source.to_string()).or_default() += tokens;
+            self.row.resident_tokens += tokens;
+        }
+    }
+
+    fn finish(mut self, path: &str) -> ProjectRow {
+        self.row.label = format::home_relative(Path::new(path));
+        self.row.cache_read_share = ratio(self.cache_read, self.context);
+        self.row.top_driver = self
+            .resident
+            .iter()
+            .filter(|(_, tokens)| **tokens > 0)
+            .max_by_key(|(_, tokens)| *tokens)
+            .map(|(source, _)| label_for(source));
+        self.row
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CurrentWindows {
+    pub five_hour: WindowUsage,
+    pub seven_day: WindowUsage,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PeakWindow {
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub usage: WindowUsage,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WindowSummary {
+    pub as_of_ms: u64,
+    pub overall: CurrentWindows,
+    pub by_client: BTreeMap<Client, CurrentWindows>,
+    pub peak_five_hour: Option<PeakWindow>,
+}
+
+fn subscription_windows(
+    transcripts: &[(Unit, DaySummaries)],
+    clients: &BTreeSet<Client>,
+    since_ms: u64,
+    now_ms: u64,
+) -> WindowSummary {
+    let five_hour = now_ms.saturating_sub(FIVE_HOURS_MS);
+    let seven_day = now_ms.saturating_sub(WEEK_MS);
+    let earliest = since_ms.min(seven_day);
+    let buckets = (earliest / BUCKET_MS) as u32..=(now_ms / BUCKET_MS) as u32;
+    let mut report = WindowSummary {
+        as_of_ms: now_ms,
+        by_client: clients
+            .iter()
+            .map(|client| (*client, CurrentWindows::default()))
+            .collect(),
+        ..Default::default()
+    };
+    let mut history: BTreeMap<u64, WindowUsage> = BTreeMap::new();
+    for (unit, days) in transcripts {
+        let client = report.by_client.entry(unit.client).or_default();
+        for (_, day) in days {
+            for (&bucket, samples) in day.buckets.range(buckets.clone()) {
+                for (&offset, sample) in samples {
+                    let ts = u64::from(bucket) * BUCKET_MS + u64::from(offset);
+                    if ts > now_ms {
+                        continue;
+                    }
+                    let usage = sample.usage();
+                    if ts >= seven_day {
+                        client.seven_day.add(&usage);
+                        report.overall.seven_day.add(&usage);
+                    }
+                    if ts >= five_hour {
+                        client.five_hour.add(&usage);
+                        report.overall.five_hour.add(&usage);
+                    }
+                    if ts >= since_ms {
+                        history.entry(ts).or_default().add(&usage);
+                    }
+                }
+            }
+        }
+    }
+    report.peak_five_hour = peak_window(history, since_ms);
+    report
+}
+
+/// Maximize total tokens over a trailing 5-hour block, breaking ties by turns
+/// and then by earliest end. A peak ends at a turn or at the end of the first
+/// eligible 5-hour block if the history starts with a shorter burst.
+fn peak_window(history: BTreeMap<u64, WindowUsage>, since_ms: u64) -> Option<PeakWindow> {
+    let history: Vec<_> = history.into_iter().collect();
+    let (mut left, mut tokens, mut turns) = (0, 0, 0);
+    let mut best: Option<((u64, u64), std::ops::RangeInclusive<usize>)> = None;
+    for (right, (ts, usage)) in history.iter().enumerate() {
+        tokens += usage.total_tokens;
+        turns += usage.turns;
+        while ts - history[left].0 > FIVE_HOURS_MS {
+            tokens -= history[left].1.total_tokens;
+            turns -= history[left].1.turns;
+            left += 1;
+        }
+        let score = (tokens, turns);
+        if best.as_ref().is_none_or(|(peak, _)| score > *peak) {
+            best = Some((score, left..=right));
+        }
+    }
+    let (_, range) = best?;
+    let end_ms = history[*range.end()]
+        .0
+        .max(since_ms.saturating_add(FIVE_HOURS_MS));
+    let mut usage = WindowUsage::default();
+    for (_, amount) in &history[range] {
+        usage.add(amount);
+    }
+    Some(PeakWindow {
+        start_ms: end_ms.saturating_sub(FIVE_HOURS_MS),
+        end_ms,
+        usage,
+    })
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -3358,8 +4061,8 @@ pub type Configured = BTreeMap<String, (String, BTreeSet<String>)>;
 
 pub fn analyze(sources: &Sources, opts: &Options, configured: &Configured) -> UsageReport {
     let started = std::time::Instant::now();
-    let since_ms = opts.now_ms.saturating_sub(opts.days as u64 * 86_400_000);
-    let all = units(sources, &opts.clients, since_ms);
+    let since_ms = opts.now_ms.saturating_sub(u64::from(opts.days) * DAY_MS);
+    let discover_since = since_ms.min(opts.now_ms.saturating_sub(WEEK_MS));
     let mut cache = if opts.use_cache {
         load_cache(opts.cache_path.as_deref())
     } else {
@@ -3368,6 +4071,36 @@ pub fn analyze(sources: &Sources, opts: &Options, configured: &Configured) -> Us
     cache.version = CACHE_VERSION;
     let mut todo = Vec::new();
     let mut done: Vec<(Unit, DaySummaries)> = Vec::new();
+    let mut stats = RunStats::default();
+    let mut notes = Vec::new();
+    let mut sqlite_ids = BTreeMap::new();
+    let mut cache_changed = false;
+    if opts.clients.contains(&Client::Opencode) {
+        let mcp_names = opencode_mcp_names(configured);
+        for root in &sources.opencode {
+            let path = root.join("opencode.db");
+            if matches!(path.try_exists(), Ok(false)) {
+                continue;
+            }
+            let key = path.to_string_lossy().into_owned();
+            let old = cache.opencode.get(&key);
+            let parsed = stats.parsed;
+            match read_opencode_db(root, &path, discover_since, old, &mcp_names, &mut done, &mut stats) {
+                Ok((ids, db_cache)) => {
+                    cache_changed |= stats.parsed != parsed
+                        || old.is_some_and(|old| old.sessions.len() != db_cache.sessions.len());
+                    sqlite_ids.insert(root.clone(), ids);
+                    cache.opencode.insert(key, db_cache);
+                }
+                Err(error) => notes.push(format!(
+                    "Could not read the OpenCode database at {}: {error}. Legacy OpenCode JSON is still included where available.",
+                    format::home_relative(&path)
+                )),
+            }
+        }
+    }
+    let all = units(sources, &opts.clients, discover_since, &sqlite_ids);
+    let sqlite_hits = done.len();
     for unit in all {
         let key = unit.path.to_string_lossy().into_owned();
         match cache.files.get(&key) {
@@ -3377,12 +4110,9 @@ pub fn analyze(sources: &Sources, opts: &Options, configured: &Configured) -> Us
             _ => todo.push(unit),
         }
     }
-    let mut stats = RunStats {
-        cached: done.len(),
-        parsed: todo.len(),
-        bytes_read: todo.iter().map(|u| u.size).sum(),
-        ..Default::default()
-    };
+    stats.cached += done.len() - sqlite_hits;
+    stats.parsed += todo.len();
+    stats.bytes_read += todo.iter().map(|u| u.size).sum::<u64>();
     let parsed = parse_all(todo, opts.progress);
     for (unit, summary) in &parsed {
         cache.files.insert(
@@ -3395,12 +4125,16 @@ pub fn analyze(sources: &Sources, opts: &Options, configured: &Configured) -> Us
             },
         );
     }
-    if opts.use_cache && !parsed.is_empty() {
+    if opts.use_cache && (cache_changed || !parsed.is_empty()) {
         // Keep entries for a year so a wider --days stays fast; drop files that are gone.
-        let keep = opts.now_ms.saturating_sub(366 * 86_400_000);
+        let keep = opts.now_ms.saturating_sub(366 * DAY_MS);
         cache
             .files
             .retain(|path, e| e.mtime >= keep && Path::new(path).exists());
+        cache.opencode.retain(|path, db| {
+            db.sessions.retain(|_, session| session.mtime >= keep);
+            Path::new(path).exists()
+        });
         save_cache(opts.cache_path.as_deref(), &cache);
     }
     done.extend(parsed);
@@ -3409,9 +4143,17 @@ pub fn analyze(sources: &Sources, opts: &Options, configured: &Configured) -> Us
         .as_deref()
         .filter(|p| p.is_file())
         .map(|p| read_audit(p, since_ms));
+    let windows = subscription_windows(&done, &opts.clients, since_ms, opts.now_ms);
     let in_range = done
         .into_iter()
-        .map(|(unit, days)| (unit, in_window(&days, since_ms)))
+        .filter(|(unit, _)| unit.mtime_ms >= since_ms)
+        .map(|(unit, days)| {
+            let summaries = days.into_iter().map(|(day, mut summary)| {
+                summary.buckets.clear();
+                (day, summary)
+            });
+            (unit, merge_days(summaries, since_ms))
+        })
         .collect();
     let mut report = reduce(in_range, since_ms, audit.as_ref(), configured);
     report.days = opts.days;
@@ -3420,14 +4162,8 @@ pub fn analyze(sources: &Sources, opts: &Options, configured: &Configured) -> Us
     stats.malformed_lines = report.stats.malformed_lines;
     stats.elapsed_ms = started.elapsed().as_millis() as u64;
     report.stats = stats;
-    for root in &sources.opencode {
-        if !root.join("storage").join("message").is_dir() && root.join("opencode.db").is_file() {
-            report.notes.push(format!(
-                "OpenCode keeps its history in {} (SQLite), which this version doesn't read yet; OpenCode sessions are not counted.",
-                format::home_relative(&root.join("opencode.db"))
-            ));
-        }
-    }
+    report.notes.extend(notes);
+    report.windows = windows;
     report
 }
 
@@ -3511,6 +4247,7 @@ fn reduce(
     let mut context = 0u64;
     let mut linger_turns = 0u64;
     let mut transcript_mcp: BTreeMap<String, (u64, u64, u64)> = BTreeMap::new();
+    let mut projects = BTreeMap::<String, ProjectTotals>::new();
     for (unit, s) in files {
         r.stats.malformed_lines += s.malformed_lines;
         if s.turns == 0 && s.models.is_empty() {
@@ -3520,6 +4257,12 @@ fn reduce(
             continue;
         }
         let session = usize::from(!s.subagent);
+        if let Some(project) = &s.project {
+            projects
+                .entry(project.clone())
+                .or_default()
+                .add(unit.client, &s);
+        }
         r.totals.sessions += session;
         r.totals.subagents += 1 - session;
         *by_root.entry((unit.client, unit.root.clone())).or_default() += session;
@@ -3588,6 +4331,21 @@ fn reduce(
             }
         }
     }
+    r.projects = projects
+        .into_iter()
+        .map(|(path, totals)| totals.finish(&path))
+        .collect();
+    r.projects.sort_by(|a, b| {
+        b.tokens
+            .cmp(&a.tokens)
+            .then_with(|| {
+                b.list_price_usd
+                    .unwrap_or(0.0)
+                    .total_cmp(&a.list_price_usd.unwrap_or(0.0))
+            })
+            .then_with(|| b.resident_tokens.cmp(&a.resident_tokens))
+            .then_with(|| a.label.cmp(&b.label))
+    });
     r.waste.mean_linger_turns = linger_turns
         .checked_div(r.waste.lingering_images)
         .unwrap_or(0);
@@ -3917,6 +4675,10 @@ fn recommendations(r: &UsageReport) -> Vec<Recommendation> {
 // ---------------------------------------------------------------------------------------------
 
 pub fn render(r: &UsageReport, style: &Style) -> String {
+    render_with_details(r, style, false, false)
+}
+
+fn render_with_details(r: &UsageReport, style: &Style, by_project: bool, windows: bool) -> String {
     let mut out = String::new();
     let clients: Vec<String> = r
         .clients
@@ -3936,7 +4698,7 @@ pub fn render(r: &UsageReport, style: &Style) -> String {
             }
         ))
     ));
-    if r.totals.sessions == 0 {
+    if r.totals.sessions == 0 && r.totals.subagents == 0 {
         out.push_str(&format!(
             "\n  {} No agent sessions found in the last {} days.\n",
             style.mark(Severity::Info),
@@ -3953,6 +4715,7 @@ pub fn render(r: &UsageReport, style: &Style) -> String {
                 style.dim(note)
             ));
         }
+        render_windows(&mut out, r, style, windows);
         return out;
     }
     let t = &r.totals;
@@ -3979,6 +4742,9 @@ pub fn render(r: &UsageReport, style: &Style) -> String {
         )));
     }
     out.push('\n');
+
+    render_projects(&mut out, r, style, by_project);
+    render_windows(&mut out, r, style, windows);
 
     // Per-model table.
     out.push_str(&style.heading("Models"));
@@ -4267,6 +5033,144 @@ pub fn render(r: &UsageReport, style: &Style) -> String {
     out
 }
 
+fn render_projects(out: &mut String, report: &UsageReport, style: &Style, full: bool) {
+    if report.projects.is_empty() {
+        return;
+    }
+    let limit = if full { report.projects.len() } else { 8 };
+    out.push_str(&style.heading("Projects"));
+    let mut columns = vec![
+        "Project",
+        "Clients",
+        "Sessions",
+        "Turns",
+        "Tokens",
+        "List price",
+    ];
+    let mut align = vec![
+        Align::Left,
+        Align::Left,
+        Align::Right,
+        Align::Right,
+        Align::Right,
+        Align::Right,
+    ];
+    if full {
+        columns.extend(["Cache hit", "Top resident driver"]);
+        align.extend([Align::Right, Align::Left]);
+    }
+    let mut rows = vec![columns.into_iter().map(str::to_string).collect()];
+    for project in report.projects.iter().take(limit) {
+        let path: String = project
+            .label
+            .chars()
+            .map(|c| if c.is_control() { '�' } else { c })
+            .collect();
+        let mut row = vec![
+            path,
+            project
+                .clients
+                .iter()
+                .map(|c| c.label())
+                .collect::<Vec<_>>()
+                .join(", "),
+            format::thousands(project.sessions as u64),
+            format::compact(project.turns),
+            format::compact(project.tokens),
+            display_cost(project.list_price_usd),
+        ];
+        if full {
+            row.push(format::percent(project.cache_read_share));
+            row.push(project.top_driver.as_deref().unwrap_or("n/a").into());
+        }
+        rows.push(row);
+    }
+    out.push_str(&format::table(&rows, &align, 2));
+    if report.projects.len() > limit {
+        out.push_str(&format!(
+            "  {}\n",
+            style.dim("Use --by-project to show all projects.")
+        ));
+    }
+}
+
+fn display_cost(price: Option<f64>) -> String {
+    price.map(format::money).unwrap_or_else(|| "n/a".into())
+}
+
+fn window_label(ts: u64) -> String {
+    let (year, month, day) = crate::usage_report::civil_from_days((ts / DAY_MS) as i64);
+    let hour = ts / 3_600_000 % 24;
+    let minute = ts / 60_000 % 60;
+    let second = ts / 1000 % 60;
+    format!(
+        "{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}.{:03} UTC",
+        ts % 1000
+    )
+}
+
+fn render_windows(out: &mut String, report: &UsageReport, style: &Style, full: bool) {
+    let windows = &report.windows;
+    out.push_str(&style.heading("Subscription windows"));
+    out.push_str(&format!(
+        "  {}\n",
+        style.dim("Rolling usage from local transcripts. Cost uses available list prices.")
+    ));
+    let mut rows = vec![vec![
+        "Period".into(),
+        "Turns".into(),
+        "Tokens".into(),
+        "Uncached input + output".into(),
+        "List price".into(),
+    ]];
+    let mut push = |label, usage: &WindowUsage| {
+        rows.push(vec![
+            label,
+            format::compact(usage.turns),
+            format::compact(usage.total_tokens),
+            format::compact(usage.uncached_tokens),
+            display_cost(usage.list_price_usd),
+        ]);
+    };
+    push("Last 5 hours".into(), &windows.overall.five_hour);
+    push("Last 7 days".into(), &windows.overall.seven_day);
+    if full {
+        for (client, usage) in &windows.by_client {
+            push(format!("{} · 5 hours", client.label()), &usage.five_hour);
+            push(format!("{} · 7 days", client.label()), &usage.seven_day);
+        }
+        if let Some(peak) = &windows.peak_five_hour {
+            push("Peak 5 hours".into(), &peak.usage);
+        }
+    }
+    out.push_str(&format::table(
+        &rows,
+        &[
+            Align::Left,
+            Align::Right,
+            Align::Right,
+            Align::Right,
+            Align::Right,
+        ],
+        2,
+    ));
+    if full {
+        if let Some(peak) = &windows.peak_five_hour {
+            out.push_str(&format!(
+                "  Peak in last {} days · {} to {}\n",
+                report.days,
+                window_label(peak.start_ms),
+                window_label(peak.end_ms)
+            ));
+        } else {
+            out.push_str(&format!(
+                "  No timestamped usage in the last {} days.\n",
+                report.days
+            ));
+        }
+    }
+}
+
 fn stat(style: &Style, value: &str, label: &str) -> String {
     format!("{} {}", style.bold(value), style.dim(label))
 }
@@ -4355,6 +5259,16 @@ pub fn build(ctx: &Ctx, days: u32, clients: BTreeSet<Client>, use_cache: bool) -
     report
 }
 
+fn render_for_args(report: &UsageReport, style: &Style, args: &Args) -> String {
+    let by_project = args.has("by-project");
+    let windows = args.has("windows");
+    if by_project || windows {
+        render_with_details(report, style, by_project, windows)
+    } else {
+        render(report, style)
+    }
+}
+
 pub fn command(ctx: &Ctx, args: &Args) -> Result<i32, CliError> {
     let days = args.number("days", 30, 3650)?;
     let clients = parse_clients(args.value("client"))?;
@@ -4362,7 +5276,7 @@ pub fn command(ctx: &Ctx, args: &Args) -> Result<i32, CliError> {
     if ctx.json {
         ctx.emit_json(&report)?;
     } else {
-        super::out(&render(&report, &ctx.style));
+        super::out(&render_for_args(&report, &ctx.style, args));
     }
     Ok(EXIT_OK)
 }
@@ -4472,6 +5386,627 @@ mod tests {
             cache_path,
             progress: false,
         }
+    }
+
+    fn opencode_fixture(root: &Path) -> Connection {
+        let db = Connection::open(root.join("opencode.db")).unwrap();
+        db.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA wal_autocheckpoint = 0;
+             CREATE TABLE project (id TEXT PRIMARY KEY, worktree TEXT NOT NULL, name TEXT);
+             CREATE TABLE session (
+                 id TEXT PRIMARY KEY, project_id TEXT, directory TEXT NOT NULL,
+                 parent_id TEXT, time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL
+             );
+             CREATE TABLE message (
+                 id TEXT PRIMARY KEY, session_id TEXT NOT NULL, time_created INTEGER NOT NULL,
+                 time_updated INTEGER NOT NULL, data TEXT NOT NULL
+             );
+             CREATE INDEX message_session_time_idx ON message (session_id, time_created, id);
+             CREATE TABLE part (
+                 id TEXT PRIMARY KEY, message_id TEXT NOT NULL, session_id TEXT NOT NULL,
+                 time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL, data TEXT NOT NULL
+             );
+             CREATE INDEX part_message_idx ON part (message_id, id);
+             CREATE INDEX part_session_idx ON part (session_id);",
+        )
+        .unwrap();
+        db
+    }
+
+    fn opencode_model(input: u64) -> serde_json::Value {
+        serde_json::json!({
+            "role": "assistant", "providerID": "anthropic", "modelID": "claude-sonnet-4-6",
+            "tokens": {"input": input, "output": 10, "reasoning": 2, "cache": {"read": 3, "write": 4}}
+        })
+    }
+
+    #[test]
+    fn opencode_wal_sessions_cache_and_tool_residency() {
+        let root = scratch("opencode-wal");
+        let db = opencode_fixture(&root);
+        let mut opts = options(
+            BTreeSet::from([Client::Opencode]),
+            Some(root.join("cache.json")),
+        );
+        opts.now_ms = parse_iso_ms("2026-11-24T12:00:00Z");
+        let now = opts.now_ms;
+        let ts = now - 60_000;
+        let checkout = root.join("repo");
+        std::fs::create_dir_all(checkout.join(".git")).unwrap();
+        let repo = checkout.to_str().unwrap();
+        db.execute("INSERT INTO project VALUES ('p', ?1, 'Name')", [repo])
+            .unwrap();
+        db.execute(
+            "INSERT INTO session VALUES ('parent', 'p', '/ignored', NULL, ?1, ?1),
+                                        ('side', 'p', '/ignored', 'parent', ?1, ?1)",
+            [ts as i64],
+        )
+        .unwrap();
+        for (id, session, offset, input) in [
+            ("a", "parent", 0, 100),
+            ("b", "parent", 1000, 300),
+            ("c", "side", 0, 200),
+        ] {
+            db.execute(
+                "INSERT INTO message VALUES (?1, ?2, ?3, ?3, ?4)",
+                rusqlite::params![
+                    id,
+                    session,
+                    (ts + offset) as i64,
+                    opencode_model(input).to_string()
+                ],
+            )
+            .unwrap();
+        }
+        db.execute(
+            "INSERT INTO message VALUES ('bad', 'parent', ?1, ?1, 'broken JSON')",
+            [(ts + 2000) as i64],
+        )
+        .unwrap();
+        let mut user_message = opencode_model(9999);
+        user_message["role"] = "user".into();
+        db.execute(
+            "INSERT INTO message VALUES ('user', 'parent', ?1, ?1, ?2)",
+            rusqlite::params![(ts + 3000) as i64, user_message.to_string()],
+        )
+        .unwrap();
+        for (i, tool) in [
+            "bash",
+            "read",
+            "grep",
+            "apply_patch",
+            "webfetch",
+            "my_server_inspect",
+            "plugin_fn",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let part = serde_json::json!({
+                "type":"tool", "tool":tool,
+                "state":{"input":{"command":"git status --short private-argument"},
+                         "output":"private-result".repeat(if tool == "bash" { 40 } else { 1 })}
+            });
+            db.execute(
+                "INSERT INTO part VALUES (?1, 'a', 'parent', ?2, ?2, ?3)",
+                rusqlite::params![format!("p{i}"), ts as i64, part.to_string()],
+            )
+            .unwrap();
+        }
+        db.execute(
+            "INSERT INTO part VALUES ('bad', 'a', 'parent', ?1, ?1, '{bad')",
+            [ts as i64],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO part VALUES ('text', 'a', 'parent', ?1, ?1, ?2)",
+            rusqlite::params![ts as i64, r#"{"type":"text","tool":"mcp__fake__call"}"#],
+        )
+        .unwrap();
+        // A duplicate legacy session must be skipped. Legacy-only sessions still contribute.
+        for (name, input) in [("parent", 9000), ("legacy", 50)] {
+            let mut message = opencode_model(input);
+            message["time"] = serde_json::json!({"created": ts});
+            write_lines(
+                &root.join(format!("storage/message/{name}/message.json")),
+                &[message],
+            );
+        }
+        let configured = Configured::from([
+            (
+                "my_server".into(),
+                ("my_server".into(), BTreeSet::from(["OpenCode".into()])),
+            ),
+            (
+                "plugin".into(),
+                ("plugin".into(), BTreeSet::from(["Codex".into()])),
+            ),
+        ]);
+        let sources = Sources {
+            opencode: vec![root.clone()],
+            ..Default::default()
+        };
+        assert!(root.join("opencode.db-wal").is_file());
+        let reader = open_opencode_db(&root.join("opencode.db")).unwrap();
+        assert!(reader.is_readonly("main").unwrap());
+        let timeout: i64 = reader
+            .query_row("PRAGMA busy_timeout", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(timeout, 2000);
+        drop(reader);
+        {
+            // A concurrent uncommitted writer must not hide the committed snapshot.
+            db.execute_batch(
+                "BEGIN IMMEDIATE; UPDATE message SET data = 'uncommitted' WHERE id = 'a'",
+            )
+            .unwrap();
+            let report = analyze(&sources, &opts, &configured);
+            assert!(report.notes.is_empty());
+            assert_eq!((report.totals.sessions, report.totals.subagents), (2, 1));
+            assert_eq!((report.totals.input, report.totals.output), (650, 48));
+            assert_eq!(report.windows.overall.five_hour.total_tokens, 726);
+            assert_eq!(report.stats.malformed_lines, 2);
+            assert_eq!((report.stats.parsed, report.stats.cached), (3, 0));
+            assert_eq!(report.projects[0].sessions, 1);
+            assert_eq!(report.projects[0].turns, 3);
+            assert_eq!(
+                report.projects[0].top_driver.as_deref(),
+                Some("Bash and shell output")
+            );
+            assert_eq!(report.shell[0].category, "git");
+            assert_eq!(report.shell[0].top_commands, ["git status"]);
+            assert_eq!(report.mcp.len(), 1);
+            assert_eq!(report.mcp[0].server, "my_server");
+            assert!(report.mcp[0].resident_share > 0.0);
+            for category in ["read", "search", "edit", "web", "other"] {
+                assert!(report
+                    .resident
+                    .iter()
+                    .any(|row| row.source == category && row.tokens > 0));
+            }
+            let serialized = std::fs::read_to_string(opts.cache_path.as_ref().unwrap()).unwrap();
+            assert!(!serialized.contains("private-argument"));
+            assert!(!serialized.contains("private-result"));
+            let cache = load_cache(opts.cache_path.as_deref());
+            let db_path = root.join("opencode.db");
+            let days = &cache.opencode[db_path.to_str().unwrap()].sessions["parent"].days;
+            let summary = in_window(days, ts);
+            assert_eq!((summary.first_ms, summary.last_ms), (ts, ts + 3000));
+            db.execute_batch("ROLLBACK").unwrap();
+        }
+        let hit = analyze(&sources, &opts, &configured);
+        assert_eq!(
+            (hit.stats.parsed, hit.stats.cached, hit.stats.bytes_read),
+            (0, 3, 0)
+        );
+        assert_eq!(hit.windows.overall.five_hour.turns, 4);
+
+        db.execute(
+            "UPDATE session SET time_updated = ?1 WHERE id = 'parent'",
+            [(ts + 4000) as i64],
+        )
+        .unwrap();
+        db.execute(
+            "UPDATE message SET data = ?1 WHERE id = 'a'",
+            [opencode_model(150).to_string()],
+        )
+        .unwrap();
+        let updated = analyze(&sources, &opts, &configured);
+        assert_eq!((updated.stats.parsed, updated.stats.cached), (1, 2));
+        assert_eq!(updated.totals.input, 700);
+        db.execute(
+            "INSERT INTO message VALUES ('d', 'side', ?1, ?1, ?2)",
+            rusqlite::params![(ts + 2000) as i64, opencode_model(80).to_string()],
+        )
+        .unwrap();
+        let added = analyze(&sources, &opts, &configured);
+        assert_eq!((added.stats.parsed, added.stats.cached), (1, 2));
+        assert_eq!(added.totals.input, 780);
+        assert_eq!(added.windows.overall.five_hour.turns, 5);
+
+        opts.now_ms += 8 * DAY_MS;
+        opts.days = 1;
+        db.execute(
+            "INSERT INTO session VALUES ('latest', 'p', '/ignored', NULL, ?1, ?1)",
+            [opts.now_ms as i64],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO message VALUES ('e', 'latest', ?1, ?1, ?2)",
+            rusqlite::params![opts.now_ms as i64, opencode_model(30).to_string()],
+        )
+        .unwrap();
+        let narrow = analyze(&sources, &opts, &configured);
+        assert_eq!(narrow.stats.parsed, 1);
+        assert_eq!(narrow.totals.input, 30);
+        opts.days = 30;
+        let expanded = analyze(&sources, &opts, &configured);
+        assert_eq!((expanded.stats.parsed, expanded.stats.cached), (0, 4));
+        assert_eq!(expanded.totals.input, 810);
+        drop(db);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn opencode_database_error_keeps_legacy_usage() {
+        let root = scratch("opencode-broken-database");
+        let ts = parse_iso_ms("2026-11-24T12:00:00Z");
+        let file = root.join("opencode.db");
+        std::fs::write(&file, "invalid database").unwrap();
+        let mut message = opencode_model(50);
+        message["time"] = serde_json::json!({"created": ts});
+        write_lines(
+            &root.join("storage/message/legacy/message.json"),
+            &[message],
+        );
+        let sources = Sources {
+            opencode: vec![root.clone()],
+            ..Default::default()
+        };
+        let mut opts = options(BTreeSet::from([Client::Opencode]), None);
+        opts.now_ms = ts;
+        let report = analyze(&sources, &opts, &Configured::new());
+        assert_eq!(report.totals.input, 50);
+        assert_eq!(report.notes.len(), 1);
+        assert!(report.notes[0].contains("Could not read the OpenCode database"));
+        assert_eq!(std::fs::read_to_string(file).unwrap(), "invalid database");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn projects_roll_up_from_claude_codex_and_opencode() {
+        let root = scratch("project-rollups");
+        let repo = root.join("my-repo");
+        let worktree = root.join("linked");
+        let gitdir = repo.join(".git/worktrees/linked");
+        std::fs::create_dir_all(&gitdir).unwrap();
+        std::fs::create_dir_all(worktree.join("src")).unwrap();
+        std::fs::write(
+            worktree.join(".git"),
+            format!("gitdir: {}\n", gitdir.display()),
+        )
+        .unwrap();
+        std::fs::write(gitdir.join("commondir"), "../..\n").unwrap();
+        let claude = root.join("claude");
+        let codex = root.join("codex");
+        let opencode = root.join("opencode");
+        std::fs::create_dir_all(&opencode).unwrap();
+        let ts = "2026-11-24T10:00:00Z";
+        let mut assistant = serde_json::json!({
+            "type":"assistant", "timestamp":ts,
+            "message":{"id":"a","model":"claude-opus-5-5", "usage":{"input_tokens":10,"output_tokens":2}}
+        });
+        assistant["cwd"] = serde_json::json!(worktree.join("src"));
+        write_lines(
+            &claude.join("projects/incorrect-name/a.jsonl"),
+            &[assistant.clone()],
+        );
+        if cfg!(unix) {
+            assistant.as_object_mut().unwrap().remove("cwd");
+            let encoded = repo.to_string_lossy().replace('/', "-");
+            write_lines(
+                &claude.join("projects").join(encoded).join("b.jsonl"),
+                &[assistant],
+            );
+            let missing = root.join("old/repo");
+            let encoded = missing.to_string_lossy().replace('/', "-");
+            let fallback = claude.join("projects").join(encoded).join("c.jsonl");
+            assert_eq!(
+                claude_project_directory(&fallback).as_deref(),
+                Some(missing.as_path())
+            );
+        }
+        assert_eq!(project_path(Path::new("relative/project")), None);
+        let count = serde_json::json!({
+            "type":"event_msg", "timestamp":ts, "payload":{"type":"token_count", "info":{
+                "total_token_usage":{"total_tokens":15},
+                "last_token_usage":{"input_tokens":12,"output_tokens":3,"cached_input_tokens":5}
+            }}
+        });
+        write_lines(
+            &codex.join("sessions/c.jsonl"),
+            &[
+                serde_json::json!({"type":"session_meta","payload":{"cwd":repo}}),
+                serde_json::json!({"type":"compacted","timestamp":ts}),
+                count.clone(),
+            ],
+        );
+        let missing = root.join("missing/../unavailable");
+        write_lines(
+            &codex.join("sessions/d.jsonl"),
+            &[
+                serde_json::json!({"type":"turn_context","payload":{"cwd":missing}}),
+                count,
+            ],
+        );
+        let db = opencode_fixture(&opencode);
+        let now = parse_iso_ms(ts);
+        db.execute("INSERT INTO project VALUES ('p', '/', NULL)", [])
+            .unwrap();
+        db.execute(
+            "INSERT INTO session VALUES ('s', 'p', ?1, NULL, ?2, ?2)",
+            rusqlite::params![worktree.to_str().unwrap(), now as i64],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO message VALUES ('a', 's', ?1, ?1, ?2)",
+            rusqlite::params![now as i64, opencode_model(10).to_string()],
+        )
+        .unwrap();
+        let clients = BTreeSet::from([Client::Claude, Client::Codex, Client::Opencode]);
+        let mut opts = options(clients.clone(), None);
+        opts.now_ms = now;
+        let report = analyze(
+            &Sources {
+                claude: vec![claude],
+                codex: vec![codex],
+                opencode: vec![opencode],
+                audit: None,
+            },
+            &opts,
+            &Configured::new(),
+        );
+        assert_eq!(report.projects.len(), 2);
+        assert_eq!(report.cache.compactions, 1);
+        let project = &report.projects[0];
+        assert_eq!(
+            project.label,
+            format::home_relative(Path::new(&project_path(&repo).unwrap()))
+        );
+        assert_eq!(project.clients, clients);
+        let claude_sessions = if cfg!(unix) { 2 } else { 1 };
+        assert_eq!(project.sessions, claude_sessions + 2);
+        assert_eq!(project.turns, claude_sessions as u64 + 2);
+        assert_eq!(project.tokens, claude_sessions as u64 * 12 + 15 + 29);
+        assert!(
+            (project.cache_read_share - 8.0 / (29 + 10 * claude_sessions) as f64).abs() < 1e-12
+        );
+        assert_eq!(
+            report.projects[1].label,
+            format::home_relative(&root.join("unavailable"))
+        );
+        assert_eq!(report.projects[1].list_price_usd, None);
+        let windows = &report.windows;
+        assert_eq!(
+            windows.by_client[&Client::Claude].five_hour.total_tokens,
+            claude_sessions as u64 * 12
+        );
+        assert_eq!(windows.by_client[&Client::Codex].five_hour.total_tokens, 30);
+        assert_eq!(
+            windows.by_client[&Client::Opencode].five_hour.total_tokens,
+            29
+        );
+        assert_eq!(
+            windows.overall.five_hour.total_tokens,
+            claude_sessions as u64 * 12 + 59
+        );
+        drop(db);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn subscription_windows_are_exact_inside_buckets_and_on_cache_hits() {
+        let root = scratch("rolling-windows");
+        let db = opencode_fixture(&root);
+        let mut opts = options(
+            BTreeSet::from([Client::Opencode]),
+            Some(root.join("cache.json")),
+        );
+        opts.days = 1;
+        opts.now_ms = parse_iso_ms("2026-11-24T12:06:07.125Z");
+        let now = opts.now_ms;
+        db.execute(
+            "INSERT INTO session VALUES ('s', 'missing', '/repo', NULL, ?1, ?2)",
+            [(now - WEEK_MS - 1) as i64, now as i64],
+        )
+        .unwrap();
+        for (i, (ts, input)) in [
+            (now - WEEK_MS - 1, 1000),
+            (now - WEEK_MS, 10),
+            (now - FIVE_HOURS_MS - 1, 100),
+            (now - FIVE_HOURS_MS, 20),
+            (now, 30),
+            (now + 1, 1000),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            db.execute(
+                "INSERT INTO message VALUES (?1, 's', ?2, ?2, ?3)",
+                rusqlite::params![i.to_string(), ts as i64, opencode_model(input).to_string()],
+            )
+            .unwrap();
+        }
+        let sources = Sources {
+            opencode: vec![root.clone()],
+            ..Default::default()
+        };
+        let report = analyze(&sources, &opts, &Configured::new());
+        let current = &report.windows.overall;
+        assert_eq!(
+            (current.five_hour.turns, current.five_hour.total_tokens),
+            (2, 88)
+        );
+        assert_eq!(current.five_hour.uncached_tokens, 74);
+        assert!((current.five_hour.list_price_usd.unwrap() - 0.0005418).abs() < 1e-12);
+        assert_eq!(
+            (current.seven_day.turns, current.seven_day.total_tokens),
+            (4, 236)
+        );
+        let peak = report.windows.peak_five_hour.unwrap();
+        assert_eq!(peak.end_ms, now - FIVE_HOURS_MS);
+        assert_eq!(peak.start_ms, now - 2 * FIVE_HOURS_MS);
+        assert_eq!((peak.usage.turns, peak.usage.total_tokens), (2, 158));
+        assert_eq!(
+            report.windows.by_client[&Client::Opencode].five_hour,
+            current.five_hour
+        );
+        assert_eq!(
+            report.windows.by_client[&Client::Opencode].seven_day,
+            current.seven_day
+        );
+
+        opts.now_ms += 1;
+        let hit = analyze(&sources, &opts, &Configured::new());
+        assert_eq!((hit.stats.parsed, hit.stats.cached), (0, 1));
+        assert_eq!(hit.windows.overall.five_hour.total_tokens, 1068);
+        assert_eq!(hit.windows.overall.seven_day.total_tokens, 1226);
+        assert_eq!(
+            hit.windows.by_client[&Client::Opencode]
+                .seven_day
+                .total_tokens,
+            1226
+        );
+        assert_eq!(hit.windows.peak_five_hour.unwrap().end_ms, now + 1);
+        drop(db);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn claude_streamed_output_stays_on_the_original_turn_in_windows() {
+        let root = scratch("claude-streamed-usage");
+        let file = root.join("projects/example/session.jsonl");
+        let oldest = "2026-11-23T10:00:00Z";
+        let turn = "2026-11-24T07:00:00Z";
+        let correction = "2026-11-24T12:00:00Z";
+        let assistant = |id, timestamp, input, output| {
+            serde_json::json!({
+                "type":"assistant", "timestamp":timestamp,
+                "message":{"id":id, "model":"claude-opus-5-5",
+                    "usage":{"input_tokens":input,"output_tokens":output}}
+            })
+        };
+        write_lines(
+            &file,
+            &[
+                assistant("old", oldest, 10, 2),
+                assistant("repeat", turn, 100, 4),
+                assistant("repeat", correction, 100, 20),
+            ],
+        );
+        let parsed = parse_claude(&file);
+        let merged = in_window(&parsed, parse_iso_ms(oldest));
+        let ts = parse_iso_ms(turn);
+        let samples = &merged.buckets[&((ts / BUCKET_MS) as u32)];
+        assert_eq!(
+            samples[&((ts % BUCKET_MS) as u32)].usage().total_tokens,
+            120
+        );
+        assert_eq!(merged.buckets.len(), 2);
+        let clients = BTreeSet::from([Client::Claude]);
+        let mut opts = options(clients, Some(root.join("cache.json")));
+        opts.now_ms = parse_iso_ms(correction);
+        let sources = Sources {
+            claude: vec![root.clone()],
+            ..Default::default()
+        };
+        let output = analyze(&sources, &opts, &Configured::new());
+        assert_eq!(output.windows.overall.five_hour.turns, 1);
+        assert_eq!(output.windows.overall.five_hour.total_tokens, 120);
+        assert_eq!(output.windows.overall.seven_day.total_tokens, 132);
+        opts.now_ms += 1;
+        let hit = analyze(&sources, &opts, &Configured::new());
+        assert_eq!(hit.stats.cached, 1);
+        assert_eq!(hit.windows.overall.five_hour.turns, 0);
+        assert_eq!(hit.windows.overall.five_hour.total_tokens, 0);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn peak_window_includes_exact_five_hour_separation_and_uses_earliest_tie() {
+        let start = DAY_MS;
+        let history = BTreeMap::from([
+            (
+                start,
+                WindowUsage {
+                    turns: 1,
+                    total_tokens: 20,
+                    ..Default::default()
+                },
+            ),
+            (
+                start + FIVE_HOURS_MS,
+                WindowUsage {
+                    turns: 2,
+                    total_tokens: 40,
+                    ..Default::default()
+                },
+            ),
+            (
+                start + 2 * FIVE_HOURS_MS,
+                WindowUsage {
+                    turns: 1,
+                    total_tokens: 20,
+                    ..Default::default()
+                },
+            ),
+        ]);
+        let peak = peak_window(history, start).unwrap();
+        assert_eq!((peak.start_ms, peak.end_ms), (start, start + FIVE_HOURS_MS));
+        assert_eq!((peak.usage.turns, peak.usage.total_tokens), (3, 60));
+    }
+
+    #[test]
+    fn usage_flags_extend_the_default_tables() {
+        let report = UsageReport {
+            totals: Totals {
+                sessions: 9,
+                ..Default::default()
+            },
+            projects: (1..=9)
+                .map(|i| ProjectRow {
+                    label: format!("/project-{i}"),
+                    clients: BTreeSet::from([Client::Claude]),
+                    cache_read_share: 0.5,
+                    top_driver: Some("Read: files".into()),
+                    ..Default::default()
+                })
+                .collect(),
+            windows: WindowSummary {
+                by_client: BTreeMap::from([(Client::Claude, CurrentWindows::default())]),
+                peak_five_hour: Some(PeakWindow {
+                    start_ms: DAY_MS,
+                    end_ms: DAY_MS + FIVE_HOURS_MS,
+                    usage: WindowUsage::default(),
+                }),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let style = Style::plain();
+        let default = render(&report, &style);
+        assert!(default.contains("/project-8"));
+        assert!(!default.contains("/project-9"));
+        assert!(default.contains("Last 5 hours"));
+        assert!(default.contains("Last 7 days"));
+        assert!(!default.contains("Claude Code · 5 hours"));
+        let details = render_with_details(&report, &style, true, true);
+        assert!(details.contains("/project-9"));
+        assert!(details.contains("Top resident driver"));
+        assert!(details.contains("Read: files"));
+        assert!(details.contains("Claude Code · 7 days"));
+        assert!(details.contains("1970-01-02 05:00:00.000 UTC"));
+        let plain_args = super::super::parse(&["usage".to_string()]).unwrap();
+        let plain = render_for_args(&report, &style, &plain_args);
+        assert!(plain.contains("/project-8") && !plain.contains("/project-9"));
+        assert!(!plain.contains("Top resident driver"));
+        assert!(!plain.contains("Claude Code · 5 hours"));
+        let proj_args =
+            super::super::parse(&["usage".to_string(), "--by-project".to_string()]).unwrap();
+        let proj_only = render_for_args(&report, &style, &proj_args);
+        assert!(proj_only.contains("/project-9") && proj_only.contains("Top resident driver"));
+        assert!(!proj_only.contains("Claude Code · 5 hours"));
+        let win_args =
+            super::super::parse(&["usage".to_string(), "--windows".to_string()]).unwrap();
+        let win_only = render_for_args(&report, &style, &win_args);
+        assert!(!win_only.contains("/project-9"));
+        assert!(win_only.contains("Claude Code · 7 days"));
+        let argv = ["--project", "/path", "usage", "--by-project", "--windows"].map(str::to_string);
+        let args = super::super::parse(&argv).unwrap();
+        assert!(args.has("by-project") && args.has("windows"));
+        assert_eq!(args.value("project"), Some("/path"));
+        assert_eq!(render_for_args(&report, &style, &args), details);
     }
 
     #[test]
@@ -5085,5 +6620,239 @@ mod tests {
         assert_eq!(report.totals.turns, 1);
         assert_eq!(report.totals.cache_read, 5_000);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn opencode_cache_invalidates_on_in_place_message_and_part_updates() {
+        let root = scratch("opencode-in-place-sql");
+        let db = opencode_fixture(&root);
+        let mut opts = options(
+            BTreeSet::from([Client::Opencode]),
+            Some(root.join("cache.json")),
+        );
+        opts.now_ms = parse_iso_ms("2026-11-24T12:00:00Z");
+        let ts = opts.now_ms - 60_000;
+        db.execute("INSERT INTO project VALUES ('p', '/', NULL)", [])
+            .unwrap();
+        db.execute(
+            "INSERT INTO session VALUES ('s1', 'p', '/repo', NULL, ?1, ?1)",
+            [ts as i64],
+        )
+        .unwrap();
+        let zero = serde_json::json!({
+            "role": "assistant", "providerID": "anthropic", "modelID": "claude-sonnet-4-6",
+            "tokens": {"input": 0, "output": 0, "reasoning": 0, "cache": {"read": 0, "write": 0}}
+        });
+        db.execute(
+            "INSERT INTO message VALUES ('m1', 's1', ?1, ?1, ?2)",
+            rusqlite::params![ts as i64, zero.to_string()],
+        )
+        .unwrap();
+        let part_small = serde_json::json!({
+            "type": "tool", "tool": "bash",
+            "state": {"input": {"command": "git status"}, "output": "clean"}
+        });
+        db.execute(
+            "INSERT INTO part VALUES ('p1', 'm1', 's1', ?1, ?1, ?2)",
+            rusqlite::params![ts as i64, part_small.to_string()],
+        )
+        .unwrap();
+        let sources = Sources {
+            opencode: vec![root.clone()],
+            ..Default::default()
+        };
+
+        let first = analyze(&sources, &opts, &Configured::new());
+        assert_eq!((first.stats.parsed, first.stats.cached), (1, 0));
+        assert_eq!((first.totals.turns, first.totals.input), (0, 0));
+        assert_eq!(first.totals.sessions, 0);
+        assert!(first.models.is_empty());
+        assert_eq!(first.windows.overall.five_hour.turns, 0);
+
+        // Update only message.data and message.time_updated; session.time_updated stays untouched.
+        db.execute(
+            "UPDATE message SET data = ?1, time_updated = ?2 WHERE id = 'm1'",
+            rusqlite::params![opencode_model(500).to_string(), (ts + 5_000) as i64],
+        )
+        .unwrap();
+        let after_message = analyze(&sources, &opts, &Configured::new());
+        assert_eq!(
+            (after_message.stats.parsed, after_message.stats.cached),
+            (1, 0)
+        );
+        assert_eq!(
+            (after_message.totals.turns, after_message.totals.input),
+            (1, 500)
+        );
+        let mut no_cache = options(BTreeSet::from([Client::Opencode]), None);
+        no_cache.now_ms = opts.now_ms;
+        no_cache.use_cache = false;
+        let fresh = analyze(&sources, &no_cache, &Configured::new());
+        assert_eq!(after_message.totals.input, fresh.totals.input);
+
+        // Update only part.data and part.time_updated; session and message timestamps stay untouched.
+        let part_big = serde_json::json!({
+            "type": "tool", "tool": "bash",
+            "state": {"input": {"command": "git status"}, "output": "x".repeat(4000)}
+        });
+        db.execute(
+            "UPDATE part SET data = ?1, time_updated = ?2 WHERE id = 'p1'",
+            rusqlite::params![part_big.to_string(), (ts + 10_000) as i64],
+        )
+        .unwrap();
+        let after_part = analyze(&sources, &opts, &Configured::new());
+        assert_eq!((after_part.stats.parsed, after_part.stats.cached), (1, 0));
+        let bash = after_part
+            .shell
+            .iter()
+            .find(|s| s.category == "git")
+            .unwrap();
+        assert!(bash.produced >= 1000, "{bash:?}");
+        drop(db);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn unpriced_large_project_ranks_above_tiny_priced_project() {
+        let root = scratch("project-sort-tokens");
+        let small = root.join("small-priced");
+        let large = root.join("large-unpriced");
+        std::fs::create_dir_all(&small).unwrap();
+        std::fs::create_dir_all(&large).unwrap();
+        let claude = root.join("claude");
+        let ts = "2026-11-24T10:00:00Z";
+        write_lines(
+            &claude.join("projects/small/a.jsonl"),
+            &[serde_json::json!({
+                "type":"assistant", "timestamp":ts, "cwd":small,
+                "message":{"id":"a","model":"claude-opus-5-5","usage":{"input_tokens":20,"output_tokens":5}}
+            })],
+        );
+        write_lines(
+            &claude.join("projects/large/b.jsonl"),
+            &[serde_json::json!({
+                "type":"assistant", "timestamp":ts, "cwd":large,
+                "message":{"id":"b","model":"custom-local-model","usage":{"input_tokens":500_000,"output_tokens":1_000}}
+            })],
+        );
+        let mut opts = options(BTreeSet::from([Client::Claude]), None);
+        opts.now_ms = parse_iso_ms(ts);
+        let report = analyze(
+            &Sources {
+                claude: vec![claude],
+                ..Default::default()
+            },
+            &opts,
+            &Configured::new(),
+        );
+        assert_eq!(report.projects.len(), 2);
+        assert_eq!(
+            report.projects[0].label,
+            format::home_relative(Path::new(&project_path(&large).unwrap()))
+        );
+        assert_eq!(report.projects[0].list_price_usd, None);
+        assert_eq!(
+            report.projects[1].label,
+            format::home_relative(Path::new(&project_path(&small).unwrap()))
+        );
+        assert!(report.projects[1].list_price_usd.is_some());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn legacy_opencode_json_attributes_project_from_first_valid_path() {
+        let root = scratch("opencode-legacy-project");
+        let alpha = root.join("alpha");
+        let beta = root.join("beta");
+        let sess = root.join("storage/message/sess1");
+        let mut m1 = opencode_model(40);
+        m1["time"] = serde_json::json!({"created": 1_795_478_400_000u64});
+        m1["path"] = serde_json::json!({"root": alpha, "cwd": alpha});
+        let mut m2 = opencode_model(60);
+        m2["time"] = serde_json::json!({"created": 1_795_478_410_000u64});
+        m2["path"] = serde_json::json!({"root": beta, "cwd": beta});
+        std::fs::create_dir_all(&sess).unwrap();
+        std::fs::write(sess.join("m1.json"), m1.to_string()).unwrap();
+        std::fs::write(sess.join("m2.json"), m2.to_string()).unwrap();
+        let days = parse_opencode(&sess);
+        let summary = in_window(&days, 0);
+        assert_eq!(summary.project, project_path(&alpha));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn no_cache_option_neither_reads_nor_writes_cache() {
+        let root = scratch("no-cache-never-writes");
+        let file = root.join("claude/projects/-work/s.jsonl");
+        let cache_file = root.join("never-written.json");
+        write_lines(
+            &file,
+            &[serde_json::json!({
+                "type":"assistant", "timestamp":"2026-11-24T10:00:00Z",
+                "message":{"id":"a","model":"claude-opus-5-5","usage":{"input_tokens":15,"output_tokens":3}}
+            })],
+        );
+        let mut opts = options(BTreeSet::from([Client::Claude]), Some(cache_file.clone()));
+        opts.use_cache = false;
+        opts.now_ms = parse_iso_ms("2026-11-24T12:00:00Z");
+        let report = analyze(
+            &Sources {
+                claude: vec![root.join("claude")],
+                ..Default::default()
+            },
+            &opts,
+            &Configured::new(),
+        );
+        assert_eq!(report.totals.input, 15);
+        assert!(
+            !cache_file.exists(),
+            "no-cache must never create cache file"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn claude_plain_user_cwd_sets_project_without_stamping_timestamps() {
+        let root = scratch("claude-user-cwd");
+        let repo = root.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let file = root.join("s.jsonl");
+        let user_ts = "2026-11-24T08:00:00Z";
+        let assistant_ts = "2026-11-24T10:00:00Z";
+        write_lines(
+            &file,
+            &[
+                serde_json::json!({
+                    "type": "user",
+                    "timestamp": user_ts,
+                    "cwd": repo,
+                    "message": {"role": "user", "content": "plain text prompt"}
+                }),
+                serde_json::json!({
+                    "type": "assistant",
+                    "timestamp": assistant_ts,
+                    "message": {
+                        "id": "a1",
+                        "model": "claude-opus-5-5",
+                        "usage": {"input_tokens": 12, "output_tokens": 4}
+                    }
+                }),
+            ],
+        );
+        let mut text = String::from("{\"type\":\"user\",\"cwd\":\"/truncated\",\"timest\n");
+        text.push_str(&std::fs::read_to_string(&file).unwrap());
+        text.push_str("not json without cwd\n");
+        text.push_str("{\"type\":\"assistant\",\"timest\n");
+        std::fs::write(&file, text).unwrap();
+        let summary = in_window(&parse_claude(&file), 0);
+        // Only the truncated assistant event counts; the cwd probe and plain junk do not.
+        assert_eq!(summary.malformed_lines, 1);
+        assert_eq!(summary.project, project_path(&repo));
+        let expected_ts = parse_iso_ms(assistant_ts);
+        assert_eq!(
+            (summary.first_ms, summary.last_ms),
+            (expected_ts, expected_ts)
+        );
+        std::fs::remove_dir_all(root).unwrap();
     }
 }
