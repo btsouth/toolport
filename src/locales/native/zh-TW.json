@@ -520,7 +520,7 @@
   "Pick which version to keep.": "選擇要保留的版本。",
   "Pin for discovery": "固定到工具探索結果",
   "Pinned prerequisite removed.": "已取消固定此前置工具。",
-  "Plain settings the command reads, such as a region or a feature flag. Keys and tokens belong in Credentials.": "命令讀取的普通設定，例如區域或功能開關。金鑰和權杖應填寫在“憑證”中。",
+  "Plain settings the command reads, such as a region or a feature flag.": "命令讀取的普通設定，例如區域或功能開關。",
   "Point an installed AI client at Toolport. Existing client settings and unrelated MCP servers are preserved.": "將已安裝的 AI 使用者端指向Toolport。現有的用戶端設定和不相關的 MCP 伺服器將被保留。",
   "Preparing diagnostics…": "準備診斷...",
   "Preview selected": "預覽所選內容",

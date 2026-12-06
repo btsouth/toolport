@@ -520,7 +520,7 @@
   "Pick which version to keep.": "Elija qué versión conservar.",
   "Pin for discovery": "Fijar para descubrimiento",
   "Pinned prerequisite removed.": "Se eliminó el requisito previo fijado.",
-  "Plain settings the command reads, such as a region or a feature flag. Keys and tokens belong in Credentials.": "Configuraciones simples que lee el comando, como una región o un indicador de característica. Las claves y los tokens pertenecen a Credenciales.",
+  "Plain settings the command reads, such as a region or a feature flag.": "Configuraciones simples que lee el comando, como una región o un indicador de característica.",
   "Point an installed AI client at Toolport. Existing client settings and unrelated MCP servers are preserved.": "Apunte un cliente AI instalado a Toolport. Se conservan la configuración del cliente existente y los servidores MCP no relacionados.",
   "Preparing diagnostics…": "Preparando diagnóstico…",
   "Preview selected": "Vista previa de lo seleccionado",

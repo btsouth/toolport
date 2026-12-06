@@ -520,7 +520,7 @@
   "Pick which version to keep.": "保持するバージョンを選択します。",
   "Pin for discovery": "探索で常に表示",
   "Pinned prerequisite removed.": "固定された前提条件が削除されました。",
-  "Plain settings the command reads, such as a region or a feature flag. Keys and tokens belong in Credentials.": "リージョンや機能フラグなど、コマンドが読み取る通常の設定です。キーやトークンは「認証情報」で管理します。",
+  "Plain settings the command reads, such as a region or a feature flag.": "リージョンや機能フラグなど、コマンドが読み取る通常の設定です。",
   "Point an installed AI client at Toolport. Existing client settings and unrelated MCP servers are preserved.": "インストールされている AI クライアントを Toolport にポイントします。既存のクライアント設定と無関係な MCP サーバーは保持されます。",
   "Preparing diagnostics…": "診断を準備しています…",
   "Preview selected": "選択した項目をプレビュー",
