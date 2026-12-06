@@ -16,10 +16,11 @@
 //! - `MOCK_MCP_REVISION` — one of `2024-11-05`, `2025-03-26`, `2025-06-18`
 //!   (default), `2025-11-25`, `2026-07-28`. Unset or unrecognized values keep
 //!   the historical behaviour, so existing tests are unaffected.
-//! - `MOCK_MCP_CONTENT_FILE` — resources/read and prompts/get answer with this file's text.
-//! - `MOCK_MCP_ERROR_TEXT` — resources/read, prompts/get and completion/complete fail with it.
-//! - `MOCK_MCP_LISTING_TEXT` — an extra resource and prompt with this description.
-//! - `MOCK_MCP_PROGRESS_TEXT` / `MOCK_MCP_ELICIT_TEXT` — progress and legacy elicitation text.
+//! - `MOCK_MCP_CONTENT_FILE`: resources/read and prompts/get answer with this file's text.
+//! - `MOCK_MCP_ERROR_TEXT`: resources/read, prompts/get and completion/complete fail with it.
+//! - `MOCK_MCP_LISTING_TEXT`: an extra resource and prompt with this description.
+//! - `MOCK_MCP_COMPLETION_TEXT`: completion/complete returns this value instead of the default list.
+//! - `MOCK_MCP_PROGRESS_TEXT`: progress notification message text.
 //! - `MOCK_MCP_STRICT=1` — enforce era rules instead of being permissive.
 //!   Legacy revisions then reject any request that arrives before `initialize`;
 //!   the modern revision rejects `initialize`/`ping` and demands per-request
@@ -732,8 +733,7 @@ fn handle(cfg: &Config, state: &mut State, req: &Value, pre: &mut Vec<Value>) ->
                     "method": "elicitation/create",
                     "params": {
                         "mode": "form",
-                        "message": std::env::var("MOCK_MCP_ELICIT_TEXT")
-                            .unwrap_or_else(|_| "Continue the legacy mock operation?".into()),
+                        "message": "Continue the legacy mock operation?",
                         "requestedSchema": {
                             "type": "object",
                             "properties": { "approved": { "type": "boolean" } },
