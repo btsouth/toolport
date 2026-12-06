@@ -4313,6 +4313,11 @@ impl StdioCore {
     ) -> Result<Value, TransportError> {
         let mut deadline = Instant::now() + timeout;
         let mut paused = Duration::ZERO;
+        let owner_hint = self
+            .lock_state()
+            .pending
+            .get(&waiter_key(&waiter.downstream_id))
+            .and_then(|waiter| waiter.context.client().map(str::to_string));
         loop {
             let remaining = deadline
                 .checked_duration_since(Instant::now())
@@ -4325,6 +4330,50 @@ impl StdioCore {
                     return Ok(value.get("result").cloned().unwrap_or(Value::Null));
                 }
                 Ok(Delivery::ServerRequest(mut value)) => {
+                    if Instant::now() >= deadline {
+                        // The deadline already expired (for example after the
+                        // pause cap was spent). Stop accepting new prompts, but
+                        // check whether a terminal delivery is already buffered
+                        // behind this prompt and reroute/refuse every unhandled
+                        // prompt through the same path as abandon().
+                        let mut deferred_requests = vec![value];
+                        let mut terminal = None;
+                        while let Ok(delivery) = rx.try_recv() {
+                            match delivery {
+                                Delivery::ServerRequest(request) => deferred_requests.push(request),
+                                other => {
+                                    terminal = Some(other);
+                                    break;
+                                }
+                            }
+                        }
+                        let owner = self.remove_waiter(&mut waiter).or(owner_hint);
+                        for request in deferred_requests {
+                            self.reroute_server_request(request, owner.as_deref());
+                        }
+                        self.drain_deliveries(&rx, owner.as_deref());
+                        return match terminal {
+                            Some(Delivery::Response(value)) => {
+                                if let Some(err) = value.get("error") {
+                                    Err(TransportError::Rpc(err.clone()))
+                                } else {
+                                    Ok(value.get("result").cloned().unwrap_or(Value::Null))
+                                }
+                            }
+                            Some(Delivery::Cancelled) => Err(TransportError::Cancelled(format!(
+                                "'{method}' cancelled by the client"
+                            ))),
+                            Some(Delivery::Closed(message)) => {
+                                Err(TransportError::Unavailable(message))
+                            }
+                            Some(Delivery::Rejected(message)) => {
+                                Err(TransportError::FrameRejected(message))
+                            }
+                            Some(Delivery::ServerRequest(_)) | None => {
+                                Err(self.timeout_error(method))
+                            }
+                        };
+                    }
                     // Every early exit refuses this request and abandons the
                     // waiter, so the server is never left without an answer.
                     if let Err(message) = screen_url_elicitation_request(&mut value) {
@@ -4404,30 +4453,7 @@ impl StdioCore {
                 }
                 Err(RecvTimeoutError::Timeout) => {
                     self.abandon(&mut waiter, &rx);
-                    // A launcher child that is alive but never answered `initialize`
-                    // even after the long budget is almost certainly still installing
-                    // its package (cold npm/PyPI cache, slow network). Say so: a bare
-                    // timeout reads as a broken server when it isn't. A dead child
-                    // never reaches here (its stdout closing ends the wait above).
-                    let alive = self
-                        .child
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .try_wait()
-                        .map(|s| s.is_none())
-                        .unwrap_or(false);
-                    if self.launcher && alive && method == "initialize" {
-                        return Err(TransportError::Unavailable(
-                            "timed out waiting for 'initialize'; the launcher is likely \
-                             still downloading the server package (first run on a cold \
-                             cache). It usually connects on the next refresh."
-                                .to_string(),
-                        ));
-                    }
-                    return Err(TransportError::Classified(
-                        crate::call_failure::CallFailureKind::Timeout { after_send: true },
-                        format!("timed out waiting for '{method}' response"),
-                    ));
+                    return Err(self.timeout_error(method));
                 }
                 Err(RecvTimeoutError::Disconnected) => {
                     return Err(TransportError::Unavailable(
@@ -4573,17 +4599,47 @@ impl StdioCore {
             .collect()
     }
 
+    fn timeout_error(&self, method: &str) -> TransportError {
+        // A launcher child that is alive but never answered `initialize`
+        // even after the long budget is almost certainly still installing
+        // its package (cold npm/PyPI cache, slow network). Say so: a bare
+        // timeout reads as a broken server when it isn't. A dead child
+        // never reaches here (its stdout closing ends the wait above).
+        let alive = self
+            .child
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .try_wait()
+            .map(|s| s.is_none())
+            .unwrap_or(false);
+        if self.launcher && alive && method == "initialize" {
+            return TransportError::Unavailable(
+                "timed out waiting for 'initialize'; the launcher is likely \
+                 still downloading the server package (first run on a cold \
+                 cache). It usually connects on the next refresh."
+                    .to_string(),
+            );
+        }
+        TransportError::Classified(
+            crate::call_failure::CallFailureKind::Timeout { after_send: true },
+            format!("timed out waiting for '{method}' response"),
+        )
+    }
+
+    fn remove_waiter(&self, waiter: &mut WaiterGuard<'_>) -> Option<String> {
+        waiter.armed = false;
+        self.lock_state()
+            .pending
+            .remove(&waiter_key(&waiter.downstream_id))
+            .and_then(|waiter| waiter.context.client().map(str::to_string))
+    }
+
     /// Stop waiting: drop this waiter, and pass any server request it was handed
     /// but did not handle to another call from the same client. With none
     /// waiting, the request is refused: it belonged to this client, so no other
     /// client may answer it.
     fn abandon(&self, waiter: &mut WaiterGuard<'_>, rx: &Receiver<Delivery>) {
-        waiter.armed = false;
-        let owner = self
-            .lock_state()
-            .pending
-            .remove(&waiter_key(&waiter.downstream_id))
-            .and_then(|waiter| waiter.context.client().map(str::to_string));
+        let owner = self.remove_waiter(waiter);
         self.drain_deliveries(rx, owner.as_deref());
     }
 
@@ -14158,6 +14214,155 @@ mod tests {
             "{error:?}"
         );
         assert!(answered < 10, "the call stayed open for {answered} prompts");
+    }
+
+    /// A server prompt already queued in the waiter channel after the call's
+    /// deadline has expired must be refused with a timeout rather than starting
+    /// another prompt handler past the pause cap.
+    #[test]
+    fn stdio_call_refuses_queued_server_prompt_once_deadline_expires() {
+        let fixture = CoreFixture::new("queued-prompt-past-deadline", "");
+        fixture
+            .core
+            .pause_cap_ms
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+        let (asked_tx, asked) = std::sync::mpsc::channel();
+        let (answer, answer_rx) = std::sync::mpsc::channel::<()>();
+        let unexpected = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let unexpected_flag = Arc::clone(&unexpected);
+        let asked_tx = Mutex::new(asked_tx);
+        let answer_rx = Mutex::new(answer_rx);
+        let handler: ServerRequestHandler = Arc::new(move |request| {
+            if request["id"] == "srv-ask-0" {
+                asked_tx.lock().unwrap().send(()).unwrap();
+                answer_rx.lock().unwrap().recv().unwrap();
+                Some(ServerRequestAction::Respond(json!({
+                    "jsonrpc": "2.0",
+                    "id": request["id"].clone(),
+                    "result": { "action": "accept", "content": { "confirm": true } }
+                })))
+            } else {
+                // Never block on an unexpected prompt so a regression fails the
+                // assertion cleanly instead of hanging in call.join().
+                unexpected_flag.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                None
+            }
+        });
+        *fixture.core.server_handler.lock().unwrap() = Some(handler);
+        let call = timed_call(&fixture, std::time::Duration::from_millis(150));
+        fixture.wait_for_pending(1);
+
+        fixture.server_says(elicitation("srv-ask-0"));
+        asked
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        // Hold the first prompt past the call deadline (with zero pause cap),
+        // then synchronously route a second prompt directly into the waiter
+        // channel before releasing the first handler.
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        fixture
+            .core
+            .route_line(&elicitation("srv-ask-1").to_string());
+        answer.send(()).unwrap();
+
+        let error = call.join().unwrap().unwrap_err();
+        assert!(
+            matches!(
+                error,
+                TransportError::Classified(
+                    crate::call_failure::CallFailureKind::Timeout { after_send: true },
+                    _
+                )
+            ),
+            "{error:?}"
+        );
+        assert_eq!(
+            unexpected.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "expired call must not invoke the prompt handler for a queued prompt"
+        );
+        let frames = fixture.finish();
+        assert!(
+            frames
+                .iter()
+                .any(|frame| frame["id"] == "srv-ask-1" && frame.get("error").is_some()),
+            "queued prompt after expiry must still receive a refusal: {frames:?}"
+        );
+    }
+
+    /// When a call's deadline expires with both a prompt and its own final
+    /// response buffered in the waiter channel, the call still returns that
+    /// response and reroutes the unhandled prompt to a sibling call from the
+    /// same client.
+    #[test]
+    fn stdio_call_delivers_buffered_response_and_reroutes_expired_prompt() {
+        let fixture = CoreFixture::new("expired-prompt-with-buffered-response", "");
+        fixture
+            .core
+            .pause_cap_ms
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+        let (asked0_tx, asked0) = std::sync::mpsc::channel();
+        let (asked1_tx, asked1) = std::sync::mpsc::channel();
+        let (answer0, answer0_rx) = std::sync::mpsc::channel::<()>();
+        let asked0_tx = Mutex::new(asked0_tx);
+        let asked1_tx = Mutex::new(asked1_tx);
+        let answer0_rx = Mutex::new(answer0_rx);
+        let handler: ServerRequestHandler = Arc::new(move |request| {
+            if request["id"] == "srv-ask-0" {
+                asked0_tx.lock().unwrap().send(()).unwrap();
+                answer0_rx.lock().unwrap().recv().unwrap();
+            } else if request["id"] == "srv-ask-1" {
+                let _ = asked1_tx.lock().unwrap().send(());
+            }
+            Some(ServerRequestAction::Respond(json!({
+                "jsonrpc": "2.0",
+                "id": request["id"].clone(),
+                "result": { "action": "accept", "content": { "confirm": true } }
+            })))
+        });
+        *fixture.core.server_handler.lock().unwrap() = Some(handler);
+
+        let first = timed_call(&fixture, std::time::Duration::from_millis(150));
+        fixture.wait_for_pending(1);
+        let sibling = timed_call(&fixture, std::time::Duration::from_secs(5));
+        fixture.wait_for_pending(2);
+
+        fixture.server_says(elicitation("srv-ask-0"));
+        asked0
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        // Buffer both a second prompt and the first call's final response
+        // behind it before releasing the held handler.
+        fixture
+            .core
+            .route_line(&elicitation("srv-ask-1").to_string());
+        fixture
+            .core
+            .route_line(&response(1, json!({ "done": true })).to_string());
+        answer0.send(()).unwrap();
+
+        let first_result = first
+            .join()
+            .unwrap()
+            .expect("buffered response must not be masked by an expired prompt");
+        assert_eq!(first_result["done"], true);
+        // The sibling call should receive and answer the rerouted prompt.
+        asked1
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("unhandled prompt should reroute to the same-client sibling");
+        fixture
+            .core
+            .route_line(&response(2, json!({ "sibling": true })).to_string());
+        let sibling_result = sibling.join().unwrap().expect("sibling finishes");
+        assert_eq!(sibling_result["sibling"], true);
+        let frames = fixture.finish();
+        assert!(
+            frames
+                .iter()
+                .any(|frame| frame["id"] == "srv-ask-1" && frame.get("result").is_some()),
+            "rerouted prompt should be answered by sibling: {frames:?}"
+        );
     }
 
     #[test]
