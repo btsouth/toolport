@@ -52,6 +52,7 @@ const CLIENT_LOGO: Record<string, string> = {
   "claude-code": "claude-code",
   cursor: "cursor",
   vscode: "vscode",
+  "vscode-insiders": "vscode",
   codex: "codex",
   antigravity: "antigravity",
   "gemini-cli": "gemini-cli",

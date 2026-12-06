@@ -1073,6 +1073,7 @@ fn resolve_client_config_path(
         "pi" => home.join(".pi").join("agent").join("mcp.json"),
         "omp" => home.join(".omp").join("agent").join("mcp.json"),
         "vscode" => config.join("Code").join("User").join("mcp.json"),
+        "vscode-insiders" => config.join("Code - Insiders").join("User").join("mcp.json"),
         "amp" => home.join(".config").join("amp").join("settings.json"),
         // Devin Desktop (formerly Windsurf) and the Devin CLI read one shared file.
         // `~/.codeium/windsurf/mcp_config.json` only feeds Cascade's optional
@@ -1784,6 +1785,7 @@ fn resolve_client_config_path_linux_in(
         "pi" => home.join(".pi").join("agent").join("mcp.json"),
         "omp" => home.join(".omp").join("agent").join("mcp.json"),
         "vscode" => config.join("Code").join("User").join("mcp.json"),
+        "vscode-insiders" => config.join("Code - Insiders").join("User").join("mcp.json"),
         // Amp documents this literal home-relative location on Linux.
         "amp" => home.join(".config").join("amp").join("settings.json"),
         "windsurf" | "devin-cli" => config.join("devin").join("mcp_config.json"),
@@ -3296,6 +3298,19 @@ fn defs() -> Vec<ClientDef> {
             format: Format::JsonServers,
             uses_connectors: false,
             path: || client_config_path("vscode"),
+            plugin_scan: None,
+        },
+        // VS Code Insiders: <config>/Code - Insiders/User/mcp.json (same `servers` JSONC shape as VS Code;
+        // https://code.visualstudio.com/docs/agent-customization/mcp-servers).
+        ClientDef {
+            location: None,
+            id: "vscode-insiders",
+            discovery: discovery::capabilities("vscode-insiders"),
+            tool_names: None,
+            name: "VS Code Insiders",
+            format: Format::JsonServers,
+            uses_connectors: false,
+            path: || client_config_path("vscode-insiders"),
             plugin_scan: None,
         },
         ClientDef {
@@ -17652,6 +17667,85 @@ command = "npx"
         let servers = root["mcpServers"].as_object().unwrap();
         assert!(!servers.contains_key(GATEWAY_ENTRY_NAME));
         assert_eq!(servers["remote-api"]["url"], "https://api.example.com/mcp");
+    }
+
+    #[test]
+    fn vscode_insiders_reads_its_documented_examples() {
+        let content = r#"// VS Code Insiders MCP servers
+{
+  "servers": {
+    "local-tools": {
+      "type": "stdio",
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-filesystem", "/workspace"]
+    },
+    "remote-docs": {
+      "type": "http",
+      "url": "https://api.example.com/mcp",
+      "headers": {"Authorization": "Bearer secret"}
+    }
+  }
+}"#;
+        let def = find_def("vscode-insiders").unwrap();
+        let servers = parse_client_content(def.format, content).unwrap();
+        let by_name = |name: &str| servers.iter().find(|s| s.name == name).unwrap();
+        assert_eq!(by_name("local-tools").transport, "stdio");
+        assert_eq!(by_name("local-tools").command.as_deref(), Some("npx"));
+        let remote = by_name("remote-docs");
+        assert_eq!(remote.transport, "http");
+        assert_eq!(remote.url.as_deref(), Some("https://api.example.com/mcp"));
+        assert_eq!(remote.env_keys, ["Authorization"]);
+    }
+
+    #[test]
+    fn vscode_insiders_connect_and_disconnect_preserve_jsonc_and_other_servers() {
+        let _data = crate::registry::DataDirTestEnv::new("vscode-insiders-jsonc");
+        let path = temp_path("vscode-insiders-mcp-jsonc");
+        std::fs::write(
+            &path,
+            r#"// Keep this JSONC comment
+{
+  "servers": {
+    "native": {
+      "type": "stdio",
+      "command": "npx",
+      "args": ["-y", "x"]
+    }
+  }
+}
+"#,
+        )
+        .unwrap();
+        let def = find_def("vscode-insiders").unwrap();
+        let lenient = config_is_whole_app_state("vscode-insiders");
+        let entry = sample_gateway(None, "vscode-insiders");
+
+        mutation::run("vscode-insiders", &path, def.format, || {
+            edit_format(def.format, &path, Some(&entry), lenient)
+        })
+        .unwrap();
+        let connected = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            connected.contains("// Keep this JSONC comment"),
+            "{connected}"
+        );
+        let parsed = parse_client_content(def.format, &connected).unwrap();
+        assert!(parsed.iter().any(|s| s.name == GATEWAY_ENTRY_NAME));
+        assert!(parsed.iter().any(|s| s.name == "native"));
+
+        mutation::run("vscode-insiders", &path, def.format, || {
+            edit_format(def.format, &path, None, lenient)
+        })
+        .unwrap();
+        let disconnected = std::fs::read_to_string(&path).unwrap();
+        std::fs::remove_file(&path).ok();
+        assert!(
+            disconnected.contains("// Keep this JSONC comment"),
+            "{disconnected}"
+        );
+        let parsed = parse_client_content(def.format, &disconnected).unwrap();
+        assert!(!parsed.iter().any(|s| s.name == GATEWAY_ENTRY_NAME));
+        assert!(parsed.iter().any(|s| s.name == "native"));
     }
 
     #[test]

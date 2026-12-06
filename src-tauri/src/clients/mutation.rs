@@ -287,7 +287,7 @@ fn run_inner<T>(
         )
         && !matches!(
             client_id.split('@').next().unwrap_or(client_id),
-            "vscode" | "zed" | "opencode" | "kilo-code" | "openclaw" | "codebuddy-code"
+            "vscode" | "vscode-insiders" | "zed" | "opencode" | "kilo-code" | "openclaw" | "codebuddy-code"
         )
         // A `.jsonc` file (Amp's `settings.jsonc`) is read with comments by its client.
         && path.extension().is_none_or(|ext| ext != "jsonc");
