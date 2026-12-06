@@ -2170,6 +2170,72 @@ mod tests {
     }
 
     #[test]
+    fn editor_probe_ignores_non_bearer_plain_and_sourced_rows() {
+        struct EnvGuard(&'static str, Option<std::ffi::OsString>);
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                match &self.1 {
+                    Some(prev) => std::env::set_var(self.0, prev),
+                    None => std::env::remove_var(self.0),
+                }
+            }
+        }
+        const REF_ENV: &str = "TOOLPORT_REMOTE_PROBE_REF_TEST";
+        let _env_guard = EnvGuard(REF_ENV, std::env::var_os(REF_ENV));
+        std::env::set_var(REF_ENV, "resolved-ref-token");
+
+        for (env_json, header_keys, expected_bearer) in [
+            (
+                serde_json::json!([
+                    {"key":"API_KEY", "secret":true, "value":"decoy-api-key"}
+                ]),
+                None,
+                "Bearer token-1",
+            ),
+            (
+                serde_json::json!([
+                    {"key":"REGION", "secret":false, "value":"us-east"},
+                    {"key":"__http_auth__", "secret":false, "value":"plain-bearer"}
+                ]),
+                None,
+                "Bearer token-1",
+            ),
+            (
+                serde_json::json!([
+                    {"key":"__http_auth__", "secret":true,
+                     "source":{"ref":"env:TOOLPORT_REMOTE_PROBE_REF_TEST"}}
+                ]),
+                None,
+                "Bearer [secret:http_auth]",
+            ),
+            (
+                serde_json::json!([
+                    {"key":"__http_auth__", "secret":true, "value":"decoy-header-value"}
+                ]),
+                Some(serde_json::json!([{"key":"X-Auth","env":"__http_auth__"}])),
+                "Bearer token-1",
+            ),
+        ] {
+            secrets::tests::with_isolated_vault(|| {
+                let endpoint = RotatingEndpoint::new();
+                endpoint.seed();
+                endpoint.release.send(()).unwrap();
+                let mut server = remote_server(&endpoint.url, None);
+                server.id = "rotation".into();
+                server.env = serde_json::from_value(env_json).unwrap();
+                if let Some(headers) = header_keys.clone() {
+                    server.unknown_fields.insert("headerKeys".into(), headers);
+                }
+                let mut connection = connect_remote_for_editor_probe(&server).unwrap();
+                assert_eq!(
+                    connection.call("fixture", serde_json::json!({})).unwrap()["authorization"],
+                    expected_bearer
+                );
+            });
+        }
+    }
+
+    #[test]
     fn remote_probe_and_reference_rejections_do_not_read_oauth_state() {
         use crate::call_failure::{AuthTarget, CallFailureKind};
         secrets::tests::with_isolated_vault(|| {
