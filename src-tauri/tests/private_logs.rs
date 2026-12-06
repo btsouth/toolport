@@ -167,7 +167,7 @@ fn open_append_private_tightens_a_file_that_is_already_world_readable() {
 #[cfg(unix)]
 #[test]
 fn open_append_private_nofollow_rejects_symlinks_and_non_regular_files() {
-    use std::os::unix::fs::symlink;
+    use std::os::unix::fs::{symlink, OpenOptionsExt};
 
     let dir = temp_dir("nofollow");
     let target = dir.join("target.log");
@@ -189,7 +189,7 @@ fn open_append_private_nofollow_rejects_symlinks_and_non_regular_files() {
     // must reject the descriptor after open, based on the file type.
     let reader = std::fs::OpenOptions::new()
         .read(true)
-        .write(true)
+        .custom_flags(libc::O_NONBLOCK)
         .open(&fifo)
         .unwrap();
     let fifo_error = conduit_lib::registry::open_append_private_nofollow(&fifo).unwrap_err();
