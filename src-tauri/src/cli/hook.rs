@@ -607,7 +607,7 @@ fn parse_agent(value: Option<&str>) -> Result<Option<Agent>, CliError> {
 
 fn install_notes(hook: Hook, install: bool, launcher_note: Option<String>) -> Vec<String> {
     let shell_note = (install && matches!(hook, Hook::ShellGuard)).then_some(
-        "Secret-egress blocking applies across permission modes in Claude Code and Codex. Output spilling applies only to allowlisted read, build, and test commands in Claude Code's bypassPermissions mode.",
+        "Secret-egress blocking applies across permission modes in Claude Code and Codex. Output spilling applies only to allowlisted read, lint, and test commands in Claude Code's bypassPermissions mode on Linux and macOS.",
     );
     launcher_note
         .into_iter()
@@ -936,8 +936,8 @@ mod tests {
         assert_eq!(notes.len(), 2);
         assert_eq!(notes[0], "npx notice");
         assert!(notes[1].contains("across permission modes in Claude Code and Codex"));
-        assert!(notes[1].contains("allowlisted read, build, and test commands"));
-        assert!(notes[1].contains("Claude Code's bypassPermissions mode"));
+        assert!(notes[1].contains("allowlisted read, lint, and test commands"));
+        assert!(notes[1].contains("Claude Code's bypassPermissions mode on Linux and macOS"));
         assert!(install_notes(Hook::ShellGuard, false, None).is_empty());
         assert!(install_notes(Hook::SessionStart, true, None).is_empty());
     }
@@ -1052,6 +1052,26 @@ mod tests {
         assert!(is_ours("npx --yes @toolport/cli hook check"));
         assert!(!is_ours("conduit --toolport-hook session-start"));
         assert!(!is_ours("my-tool hook check"));
+        assert!(is_shell_guard_ours("\"/opt/toolport\" hook shell-guard"));
+        assert!(!is_shell_guard_ours("echo toolport"));
+        assert!(!is_shell_guard_ours("other hook shell-guard"));
+
+        let custom = r#"{
+  "hooks": {
+    "PreToolUse": [
+      {"matcher": "Bash", "hooks": [{"type": "command", "command": "echo toolport"}]},
+      {"matcher": "Bash", "hooks": [{"type": "command", "command": "other hook shell-guard"}]},
+      {"matcher": "Bash", "hooks": [{"type": "command", "command": "\"/opt/toolport\" hook shell-guard"}]}
+    ]
+  }
+}"#;
+        let (after, removed) = remove(custom, Hook::ShellGuard).unwrap();
+        assert_eq!(removed, 1);
+        assert!(after.contains("echo toolport"));
+        assert!(after.contains("other hook shell-guard"));
+        assert!(!after.contains("\"/opt/toolport\" hook shell-guard"));
+        assert!(!has_hook(&after, Hook::ShellGuard));
+
         assert_eq!(
             Health::default().line(),
             None,

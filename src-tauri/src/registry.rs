@@ -170,6 +170,34 @@ pub fn open_append_private(path: &Path) -> std::io::Result<std::fs::File> {
     Ok(file)
 }
 
+/// Variant of [`open_append_private`] that refuses symlinks (`O_NOFOLLOW`) and
+/// non-regular files before tightening existing permissions.
+pub fn open_append_private_nofollow(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(std::io::Error::other("path is not a regular file"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = meta.permissions().mode();
+        if mode & 0o177 != 0 {
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
+    }
+    Ok(file)
+}
+
 /// Keep the last `keep` non-empty lines of `content`, newline-terminated.
 pub(crate) fn trimmed_tail(content: &str, keep: usize) -> String {
     let lines: Vec<&str> = content.lines().filter(|l| !l.trim().is_empty()).collect();
