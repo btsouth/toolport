@@ -139,7 +139,11 @@ export function ClientDetail({ client, registry, onChanged, onRegistryChange }: 
   const present = client.appPresent;
   const profiles = useMemo(() => registry?.profiles ?? [], [registry?.profiles]);
   // The access Toolport last connected this client with (empty uses the default). Keep the picker in sync with it as the selected client changes.
-  const currentScope = registry?.clientScopes?.[client.id] ?? "";
+  let scopeOwner = client.id;
+  if (client.shared?.joined) {
+    scopeOwner = client.shared.carrierId;
+  }
+  const currentScope = registry?.clientScopes?.[scopeOwner] ?? "";
   useEffect(() => {
     if (!currentScope) {
       // eslint-disable-next-line react-hooks/set-state-in-effect -- Reset the editable access picker when the selected client or saved scope changes.

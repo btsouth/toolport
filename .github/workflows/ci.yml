@@ -364,6 +364,11 @@ jobs:
           # Cargo target folder above its own test binary.
           cargo build --manifest-path src-tauri/Cargo.toml --no-default-features \
             --features gtk-desktop,test-support --bin mock-mcp-server
+          xvfb-run -a dbus-run-session -- cargo test \
+            --manifest-path src-tauri/Cargo.toml --no-default-features \
+            --features gtk-desktop,test-support --lib \
+            linux_native::details::tests::shared_client_details_track_carrier_access_and_translate_disconnect \
+            -- --exact
           for case in \
             catalog::tests::escape_closes_the_suggestions_and_then_clears_the_search \
             teams::tests::member_review_native_shows_diff_labels_and_both_decisions \

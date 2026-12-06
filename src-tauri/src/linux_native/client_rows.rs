@@ -221,12 +221,16 @@ pub(super) fn status_badge(client: &state::ClientView) -> gtk::Label {
     } else {
         "off"
     };
+    style_badge(&badge, class);
+    badge
+}
+
+pub(super) fn style_badge(badge: &gtk::Label, class: &str) {
     badge.add_css_class("toolport-badge");
     badge.add_css_class("caption");
     badge.add_css_class(class);
     badge.set_valign(gtk::Align::Center);
     badge.set_halign(gtk::Align::Start);
-    badge
 }
 
 /// The width a row's logo and text keep before its controls wrap below them.

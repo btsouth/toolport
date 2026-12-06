@@ -2295,11 +2295,16 @@ pub fn connect_client_stdio_with(
     write_registry: impl FnOnce(Option<ManagedEntry>) -> Result<(Registry, bool), String>,
 ) -> Result<ClientMutationResult, String> {
     let _path = clients::shared::lock_client(client_id)?;
-    match plan_shared_connect(client_id, &read_registry_exact_or_default()?)? {
+    let current = read_registry_exact_or_default()?;
+    match plan_shared_connect(client_id, &current)? {
         SharedConnect::Join(group, carrier) => {
             return join_shared(client_id, &group, &carrier, update)
         }
         SharedConnect::Rewrite(group) => {
+            refuse_customized_client(
+                Some(group.carrier_state(&current.client_managed_entries)),
+                force,
+            )?;
             let _lock = acquire_auth_lock(&format!("client-config:{client_id}"))?;
             let outcome = group.rewrite(client_id, profile)?;
             return finish_client_stdio_mutation(client_id, outcome, write_registry);
@@ -2923,7 +2928,9 @@ pub fn preview_client_setup(client_id: &str) -> Result<ClientSetupReview, String
         return Err("Could not read this client config. Fix it before connecting.".into());
     }
     let registry = read_registry_exact_or_default()?;
-    let shared_notice = match plan_shared_connect(client_id, &registry)? {
+    let plan = plan_shared_connect(client_id, &registry)?;
+    let keeps_servers = !matches!(plan, SharedConnect::Main);
+    let shared_notice = match plan {
         SharedConnect::Join(_, carrier) => Some(join_notice(client_id, &carrier, &registry)),
         _ => None,
     };
@@ -2969,10 +2976,11 @@ pub fn preview_client_setup(client_id: &str) -> Result<ClientSetupReview, String
                 ),
                 Err(error) => (Vec::new(), Some(error)),
             };
-            // Joining moves nothing: every server stays in the shared file.
-            let unsupported = match shared_notice {
-                Some(_) => Some(crate::i18n::tr("Stays in the file")),
-                None => unsupported,
+            // Joining or rewriting a shared entry leaves other servers in place.
+            let unsupported = if keeps_servers {
+                Some(crate::i18n::tr("Stays in the file"))
+            } else {
+                unsupported
             };
             Ok(SetupItem {
                 source_name: None,
@@ -3320,6 +3328,11 @@ fn migrate_client_reviewed_inputs_with(
 ) -> Result<MigrateOutcome, String> {
     let _path = clients::shared::lock_client(client_id)?;
     let current = read_registry_exact_or_default()?;
+    if clients::setup_revision(client_id)? != revision {
+        return Err(
+            "Client config changed. Review it again before connecting. Config unchanged.".into(),
+        );
+    }
     let shared = match plan_shared_connect(client_id, &current)? {
         SharedConnect::Join(group, carrier) => Some(join_shared(
             client_id,
@@ -3328,6 +3341,10 @@ fn migrate_client_reviewed_inputs_with(
             &update_registry_on_disk,
         )?),
         SharedConnect::Rewrite(group) => {
+            refuse_customized_client(
+                Some(group.carrier_state(&current.client_managed_entries)),
+                force,
+            )?;
             let _lock = acquire_auth_lock(&format!("client-config:{client_id}"))?;
             let outcome = group.rewrite(client_id, profile)?;
             Some(finish_client_stdio_mutation(
@@ -3610,7 +3627,7 @@ pub fn connect_client_stdio(
     profile: Option<&str>,
     force: bool,
 ) -> Result<ClientMutationResult, String> {
-    let current = read_registry_exact()?;
+    let current = read_registry_exact_or_default()?;
     let managed = current.client_managed_entries.clone();
     let update = update_registry_on_disk;
     connect_client_stdio_with(
@@ -3989,7 +4006,7 @@ pub(crate) fn disconnect_shared(
         return Ok(None);
     };
     let others: Vec<String> = group
-        .connected
+        .registered
         .iter()
         .filter(|member| *member != client_id)
         .cloned()
@@ -4018,12 +4035,12 @@ pub(crate) fn disconnect_shared(
         release = Some(owner);
         result
     } else {
-        group.check_owner(client_id)?;
         let leave = |registry: &mut Registry| {
             leave(registry);
             registry.set_client_discovery(client_id, None);
         };
         if group.carrier.as_deref() == Some(client_id) {
+            group.check_owner(client_id)?;
             handover(client_id, &group, &others, &current, update, &leave)?
         } else {
             let _locks = lock_clients(&[client_id])?;

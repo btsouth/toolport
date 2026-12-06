@@ -4748,7 +4748,11 @@ fn confirm_client_disconnect(client: &state::ClientView, button: gtk::Button, pa
         .and_then(|d| d.shared.clone())
         .filter(|s| !s.joined)
     {
-        Some(shared) => dialog.set_body(&crate::i18n::trf("{member} uses the same config file, so Toolport stays in it for {member}, with the same access settings. This disconnects only {client}.", &[("member", &shared.with), ("client", &client.name.to_string())])),
+        Some(shared) => l10n::bind_formatted_dialog_body(
+            &dialog,
+            crate::i18n::msg("{member} uses the same config file, so Toolport stays in it for {member}, with the same access settings. This disconnects only {client}."),
+            &[("member", &shared.with), ("client", &client.name)],
+        ),
         None => l10n::bind_dialog_body(&dialog, body),
     }
     dialog.add_response("cancel", &crate::i18n::tr("Cancel"));

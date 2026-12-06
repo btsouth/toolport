@@ -140,6 +140,7 @@ fn shared_entry_transitions_in_both_orders_restore_everything() {
                     shared(b),
                     Some(clients::SharedEntry {
                         joined: true,
+                        carrier_id: Some(a.into()),
                         with: clients::shared::name(a)
                     })
                 );
@@ -147,6 +148,7 @@ fn shared_entry_transitions_in_both_orders_restore_everything() {
                     shared(a),
                     Some(clients::SharedEntry {
                         joined: false,
+                        carrier_id: None,
                         with: clients::shared::name(b)
                     })
                 );
@@ -227,6 +229,112 @@ fn joined(a: &str, b: &str) -> String {
             .path,
     )
     .unwrap()
+}
+
+fn edit_config(path: &Path, edit: impl FnOnce(&mut serde_json::Value)) -> String {
+    let mut root = serde_json::from_str(&read(path)).unwrap();
+    edit(&mut root);
+    let text = root.to_string();
+    std::fs::write(path, &text).unwrap();
+    text
+}
+
+#[test]
+fn shared_rewrite_requires_confirmation_for_a_customized_entry_after_handover() {
+    crate::secrets::tests::with_isolated_vault(|| {
+        let fx = fixture();
+        joined("windsurf", "devin-cli");
+        disconnect_client("windsurf").unwrap();
+        assert_eq!(carrier(&fx.path).as_deref(), Some("devin-cli"));
+        let edited = edit_config(&fx.path, |root| {
+            root["mcpServers"]["toolport"]["env"]["USER_ADDED"] = "keep me".into();
+        });
+        assert_eq!(state("devin-cli"), GatewayEntryState::Customized);
+        let error = connect_client_stdio("devin-cli", None, false).unwrap_err();
+        assert!(error.contains("Confirm the reset"), "{error}");
+        assert_eq!(read(&fx.path), edited);
+        let error = connect("devin-cli").unwrap_err();
+        assert!(error.contains("Confirm the reset"), "{error}");
+        assert_eq!(read(&fx.path), edited);
+        connect_client_stdio("devin-cli", None, true).unwrap();
+        assert!(!read(&fx.path).contains("USER_ADDED"));
+    });
+}
+
+#[test]
+fn leaving_a_customized_shared_entry_keeps_the_registered_owners_recovery() {
+    crate::secrets::tests::with_isolated_vault(|| {
+        let fx = fixture();
+        joined("windsurf", "devin-cli");
+        let original = receipt("windsurf", &fx.path, "original");
+        let moved = file("windsurf", "moved-servers.json");
+        let saved_recovery = (read(&original), read(&moved));
+        let edited = edit_config(&fx.path, |root| {
+            root["mcpServers"]["toolport"]["env"]["USER_ADDED"] = "keep me".into();
+        });
+        assert_eq!(state("windsurf"), GatewayEntryState::Customized);
+        disconnect_client("devin-cli").unwrap();
+        assert_eq!(records(), ["windsurf"]);
+        assert_eq!(read(&fx.path), edited);
+        assert_eq!((read(&original), read(&moved)), saved_recovery);
+        assert!(!receipt("windsurf", &fx.path, "released").exists());
+        assert!(crate::secrets::file_vault_backups() > 0);
+    });
+}
+
+#[test]
+fn changing_the_config_after_review_blocks_both_join_and_rewrite() {
+    crate::secrets::tests::with_isolated_vault(|| {
+        let fx = fixture();
+        connect("windsurf").unwrap();
+        for handover in [false, true] {
+            if handover {
+                connect("devin-cli").unwrap();
+                disconnect_client("windsurf").unwrap();
+            }
+            let review = preview_client_setup("devin-cli").unwrap();
+            let edited = edit_config(&fx.path, |root| {
+                root["mcpServers"]["native"] =
+                    serde_json::json!({"command": if handover { "new" } else { "earlier" }});
+            });
+            let error = migrate_client_reviewed_with(
+                "devin-cli",
+                Some("@all-enabled"),
+                true,
+                &[],
+                &review.revision,
+                |_, _, _, _| panic!("stale review reached verification"),
+            )
+            .unwrap_err();
+            assert!(error.contains("Client config changed"), "{error}");
+            assert_eq!(read(&fx.path), edited);
+            assert_eq!(records(), [if handover { "devin-cli" } else { "windsurf" }]);
+        }
+    });
+}
+
+#[test]
+fn a_shared_rewrite_review_keeps_existing_servers_in_the_file() {
+    crate::secrets::tests::with_isolated_vault(|| {
+        let fx = fixture();
+        joined("windsurf", "devin-cli");
+        disconnect_client("windsurf").unwrap();
+        edit_config(&fx.path, |root| {
+            root["mcpServers"]["native"] = serde_json::json!({"command": "native"});
+        });
+        let review = preview_client_setup("devin-cli").unwrap();
+        assert_eq!(review.items.len(), 1);
+        assert_eq!(review.items[0].name, "native");
+        assert_eq!(
+            review.items[0].unsupported.as_deref(),
+            Some(crate::i18n::tr("Stays in the file").as_str()),
+        );
+        let outcome = connect("devin-cli").unwrap();
+        assert_eq!(outcome.imported, 0);
+        assert!(outcome.moved.is_empty());
+        let root: serde_json::Value = serde_json::from_str(&read(&fx.path)).unwrap();
+        assert_eq!(root["mcpServers"]["native"]["command"], "native");
+    });
 }
 
 /// The last member out restores the original and every backup credential goes.
@@ -493,6 +601,22 @@ fn unsupported_pairs_refuse_a_new_connect_and_keep_existing_ones_on_main() {
 }
 
 #[test]
+fn a_registry_only_unsupported_client_rules_out_the_shared_group() {
+    crate::secrets::tests::with_isolated_vault(|| {
+        let fx = fixture();
+        let _cline = clients::EnvRestore::set("CLINE_MCP_SETTINGS_PATH", &fx.path);
+        connect_client_stdio("windsurf", None, false).unwrap();
+        update_registry_on_disk(&|registry| {
+            let record = registry.client_managed_entries["windsurf"].clone();
+            registry.set_client_managed_entry("cline", record);
+        })
+        .unwrap();
+        assert!(!receipt("cline", &fx.path, "original").exists());
+        assert_main_path(&["windsurf"]);
+    });
+}
+
+#[test]
 fn a_discarded_recovery_still_removes_the_entry_without_touching_others() {
     let (a, b) = ("windsurf", "devin-cli");
     let discarded = |warnings: &[String]| {
@@ -664,6 +788,7 @@ fn a_relocated_client_joins_the_entry_another_client_carries() {
             shared("windsurf"),
             Some(clients::SharedEntry {
                 joined: true,
+                carrier_id: Some("devin-cli".into()),
                 with: clients::shared::name("devin-cli")
             })
         );
