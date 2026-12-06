@@ -1065,6 +1065,39 @@ impl ServerSlot {
         })
     }
 
+    /// Which of this server's own lists still hold a registered secret value,
+    /// as `change` bits. Only servers the refresh passes re-query count: a
+    /// server that is not `Ready` cannot be cleaned by a refresh, and its next
+    /// connection fetches and screens its lists again. Raw names are checked,
+    /// not exposed ones, because the router rewrites hyphens in exposed names.
+    fn unscreened_kinds(&self) -> u8 {
+        if !self.takes_refresh() {
+            return 0;
+        }
+        let server = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let unscreened = |mut item: Value| crate::secret_redact::redact_definition(&mut item);
+        let mut kinds = 0;
+        if server.tools.materialize_all().into_iter().any(unscreened) {
+            kinds |= crate::downstream::change::TOOLS;
+        }
+        if server
+            .resources
+            .iter()
+            .chain(&server.resource_templates)
+            .cloned()
+            .any(unscreened)
+        {
+            kinds |= crate::downstream::change::RESOURCES;
+        }
+        if server.prompts.iter().cloned().any(unscreened) {
+            kinds |= crate::downstream::change::PROMPTS;
+        }
+        kinds
+    }
+
     fn retire(&self) {
         let _lifecycle = self
             .supervisor
@@ -1508,6 +1541,11 @@ fn locked_server(server: &mut dyn ServerDispatch) -> Result<&mut DownstreamServe
 pub struct SharedServerSlot(Arc<ServerSlot>);
 
 impl SharedServerSlot {
+    /// See [`Router::unscreened_kinds`].
+    pub fn unscreened_kinds(&self) -> u8 {
+        self.0.unscreened_kinds()
+    }
+
     pub fn maintain(&self) {
         self.0.maintain(Instant::now());
     }
@@ -3730,6 +3768,15 @@ impl Router {
             }
         }
         kinds
+    }
+
+    /// The lists (as `change` bits) a forced refresh could clean of a secret
+    /// value registered after they were screened: the raw lists of servers the
+    /// refresh passes re-query.
+    pub fn unscreened_kinds(&self) -> u8 {
+        self.servers
+            .iter()
+            .fold(0, |kinds, slot| kinds | slot.unscreened_kinds())
     }
 
     /// Re-query every live server's tool list (a downstream announced a

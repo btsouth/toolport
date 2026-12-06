@@ -434,6 +434,16 @@ impl CacheHint {
         }
     }
 
+    /// Move this thread's frozen cache clock forward. Needs
+    /// [`Self::freeze_clock_for_test`] first.
+    #[cfg(feature = "test-support")]
+    pub fn advance_clock_for_test(by: Duration) {
+        CACHE_HINT_TEST_TIME.with(|clock| {
+            let now = clock.get().expect("the cache clock is frozen");
+            clock.set(Some(now + by));
+        });
+    }
+
     pub fn from_result(result: &Value) -> Self {
         let ttl_ms = result.get("ttlMs").and_then(Value::as_u64).unwrap_or(0);
         let now = cache_hint_now();
@@ -497,7 +507,7 @@ impl CacheHint {
 
     fn mark_stale_and_defer(&mut self) {
         self.expires_at = None;
-        self.refresh_after = Some(Instant::now() + Duration::from_secs(30));
+        self.refresh_after = Some(cache_hint_now() + Duration::from_secs(30));
     }
 }
 

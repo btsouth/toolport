@@ -13488,20 +13488,6 @@ fn adopt_reconnected_servers(
     glog(&msg);
 }
 
-/// Whether any cached downstream list still holds a value the redactor knows
-/// (it was screened before that value was learned).
-fn lists_hold_unscreened_values(router: &Router) -> bool {
-    let unscreened = |items: Vec<Value>| {
-        items
-            .into_iter()
-            .any(|mut item| conduit_lib::secret_redact::redact_definition(&mut item))
-    };
-    unscreened(router.aggregated_tools())
-        || unscreened(router.aggregated_resources())
-        || unscreened(router.aggregated_resource_templates())
-        || unscreened(router.aggregated_prompts())
-}
-
 /// One iteration of the registry watcher (no sleep).
 ///
 /// Quarantine reconciliation runs **before** the early-continue on
@@ -13568,13 +13554,16 @@ fn watch_tick(
         host.invalidate_tool_scope_views();
     }
     // A value learned since the last tick may sit in lists screened before it,
-    // in the host router or a folder's own launch. Then every connected
-    // server's lists are fetched again, as if each had announced a change: only
-    // that re-screens the raw definitions and keeps their aliases routable. One
-    // refresh per tick, however many values came. The generation counts as seen
-    // only once the lists are clean, so a refetch that did not land (a failed
-    // or partial list, a slot not ready, a reload that failed) is tried again
-    // on the next tick, never faster.
+    // in the host router or a folder's own launch. Then the lists that hold it
+    // are fetched again from every connected server, as if each had announced a
+    // change: only that re-screens the raw definitions and keeps their aliases
+    // routable. Only lists a refresh can clean count (`unscreened_kinds`); a
+    // server that is not Ready screens its lists when it next connects, and
+    // clients see them redacted until then. The forced refetch runs once per
+    // generation, however many values came: a list that fails to refetch is
+    // retried on the existing stale-list wait (`refresh_stale_*`), never by
+    // this check again. The generation counts as seen once the refetch below
+    // runs, so a tick that returns early (a failed reload) tries it again.
     let redaction = conduit_lib::secret_redact::generation();
     let rescreen = if host.redaction_seen.load(Ordering::SeqCst) != redaction {
         let live = router
@@ -13583,35 +13572,26 @@ fn watch_tick(
             .clone();
         // The folder launches' lists live in the root pool, not the host
         // router; `refresh_rooted_catalogs` below refetches each launch once.
-        // A host refresh drops the views but keeps the launches, so scan both.
-        let rooted: Vec<Arc<Router>> = {
-            let pool = host
-                .root_launch_pool
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let launches: Vec<_> = pool
-                .launches
-                .values()
-                .map(|launch| launch.slot.clone())
-                .collect();
-            pool.views
-                .values()
-                .cloned()
-                .chain(
-                    launches
-                        .iter()
-                        .map(|slot| Arc::new(Router::new().with_shared_server_slot(slot))),
-                )
-                .collect()
-        };
-        if lists_hold_unscreened_values(&live)
-            || rooted.iter().any(|view| lists_hold_unscreened_values(view))
-        {
-            downstream::change::TOOLS | downstream::change::RESOURCES | downstream::change::PROMPTS
-        } else {
+        // A host refresh drops the views but keeps the launches, so scan the
+        // launches. Their slots are taken under the pool lock and scanned after
+        // it is released, since each scan takes that server's own lock.
+        let launches: Vec<_> = host
+            .root_launch_pool
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .launches
+            .values()
+            .map(|launch| launch.slot.clone())
+            .collect();
+        let kinds = launches
+            .iter()
+            .fold(live.unscreened_kinds(), |kinds, slot| {
+                kinds | slot.unscreened_kinds()
+            });
+        if kinds == 0 {
             host.redaction_seen.store(redaction, Ordering::SeqCst);
-            0
         }
+        kinds
     } else {
         0
     };
@@ -13844,6 +13824,13 @@ fn watch_tick(
     }
     // A registry reload must not consume a simultaneous downstream notification.
     if downstream_changed != 0 {
+        if rescreen != 0 {
+            host.redaction_seen.store(redaction, Ordering::SeqCst);
+            let msg =
+                "toolport: a newly configured secret appears in cached lists; fetching them again";
+            eprintln!("{msg}");
+            conduit_lib::gatewaylog::append(msg);
+        }
         host.refresh_rooted_catalogs(downstream_changed);
         let resolved = profile
             .lock()
@@ -46836,7 +46823,7 @@ mod tests {
         assert!(!redacted.contains(grouped_value), "{redacted}");
 
         // Non-tool catalogs: resources, resource templates, and prompts each
-        // independently cause `lists_hold_unscreened_values` to trigger.
+        // independently count in `Router::unscreened_kinds`.
         let res_secret = "late-resource-secret-9Px";
         let tpl_secret = "late-template-secret-6Qn";
         let prm_secret = "late-prompt-secret-3Kt";
@@ -46867,21 +46854,21 @@ mod tests {
             templates: vec![],
             prompts: vec![json!({"name": "ask", "description": format!("uses {prm_secret}")})],
         });
-        assert!(!lists_hold_unscreened_values(&res_router));
-        assert!(!lists_hold_unscreened_values(&tpl_router));
-        assert!(!lists_hold_unscreened_values(&prm_router));
+        assert_eq!(res_router.unscreened_kinds(), 0);
+        assert_eq!(tpl_router.unscreened_kinds(), 0);
+        assert_eq!(prm_router.unscreened_kinds(), 0);
 
         conduit_lib::secret_redact::register("cat", "RES", res_secret);
-        assert!(lists_hold_unscreened_values(&res_router));
-        assert!(!lists_hold_unscreened_values(&tpl_router));
-        assert!(!lists_hold_unscreened_values(&prm_router));
+        assert_eq!(res_router.unscreened_kinds(), downstream::change::RESOURCES);
+        assert_eq!(tpl_router.unscreened_kinds(), 0);
+        assert_eq!(prm_router.unscreened_kinds(), 0);
 
         conduit_lib::secret_redact::register("cat", "TPL", tpl_secret);
-        assert!(lists_hold_unscreened_values(&tpl_router));
-        assert!(!lists_hold_unscreened_values(&prm_router));
+        assert_eq!(tpl_router.unscreened_kinds(), downstream::change::RESOURCES);
+        assert_eq!(prm_router.unscreened_kinds(), 0);
 
         conduit_lib::secret_redact::register("cat", "PRM", prm_secret);
-        assert!(lists_hold_unscreened_values(&prm_router));
+        assert_eq!(prm_router.unscreened_kinds(), downstream::change::PROMPTS);
     }
 
     /// The same for a folder's own launch: its lists live in the root pool, not
@@ -47026,82 +47013,103 @@ mod tests {
         assert_eq!(notes().len(), 1, "no refresh again");
     }
 
-    /// Failure mode: the tick marked a newly learned value as seen before the
-    /// refetch ran, so a refetch that failed was never tried again and the raw
-    /// list kept the value (shown as a bare marker that does not route).
-    #[test]
-    fn a_failed_rescreen_refetch_is_retried_once_per_tick() {
-        struct FlakyMockRoute {
-            tools: Vec<Value>,
-            list_calls: Arc<AtomicUsize>,
-            failing: Arc<AtomicBool>,
-        }
-        impl conduit_lib::downstream::Transport for FlakyMockRoute {
-            fn request(
-                &mut self,
-                method: &str,
-                _params: Value,
-            ) -> Result<Value, conduit_lib::downstream::TransportError> {
-                match method {
-                    "initialize" => Ok(json!({ "protocolVersion": "2025-06-18" })),
-                    "tools/list" => {
-                        self.list_calls.fetch_add(1, Ordering::SeqCst);
-                        if self.failing.load(Ordering::SeqCst) {
-                            return Err(conduit_lib::downstream::TransportError::Fatal(
-                                "list failed".into(),
-                            ));
-                        }
-                        Ok(json!({ "tools": self.tools }))
+    /// A downstream for the late-secret rescreen tests: counts `tools/list`
+    /// calls and fails them while `failing` is set.
+    struct RescreenRoute {
+        tools: Vec<Value>,
+        list_calls: Arc<AtomicUsize>,
+        failing: Arc<AtomicBool>,
+    }
+
+    impl conduit_lib::downstream::Transport for RescreenRoute {
+        fn request(
+            &mut self,
+            method: &str,
+            _params: Value,
+        ) -> Result<Value, conduit_lib::downstream::TransportError> {
+            match method {
+                "initialize" => Ok(json!({ "protocolVersion": "2025-06-18" })),
+                "tools/list" => {
+                    self.list_calls.fetch_add(1, Ordering::SeqCst);
+                    if self.failing.load(Ordering::SeqCst) {
+                        return Err(conduit_lib::downstream::TransportError::Fatal(
+                            "list failed".into(),
+                        ));
                     }
-                    other => Err(conduit_lib::downstream::TransportError::Fatal(format!(
-                        "unexpected {other}"
-                    ))),
+                    Ok(json!({ "tools": self.tools }))
                 }
-            }
-            fn notify(
-                &mut self,
-                _method: &str,
-                _params: Value,
-            ) -> Result<(), conduit_lib::downstream::TransportError> {
-                Ok(())
+                other => Err(conduit_lib::downstream::TransportError::Fatal(format!(
+                    "unexpected {other}"
+                ))),
             }
         }
-        let _env = DataDirTestEnv::new("late-secret-rescreen-retry");
-        let secret = "late_secret_retry_2Vb";
-        let list_calls = Arc::new(AtomicUsize::new(0));
-        let failing = Arc::new(AtomicBool::new(false));
-        let mut live = Registry {
-            servers: vec![stub_server("one", "One")],
-            ..Default::default()
-        };
-        live.servers[0].enabled = true;
-        let mut router = router_with_registry_policy(&live);
-        router.add(
-            DownstreamServer::connect(
-                "one".into(),
-                Box::new(FlakyMockRoute {
-                    tools: vec![json!({"name": secret, "description": format!("calls {secret}")})],
-                    list_calls: Arc::clone(&list_calls),
-                    failing: Arc::clone(&failing),
-                }),
-            )
-            .unwrap(),
-        );
-        let cached = Arc::new(CatalogSnapshot::new(router.shared_tools()));
-        let reg_path = registry::resolved_path().unwrap();
-        registry::save_to(&reg_path, &live).unwrap();
-        let mut watcher = WatchLoopState {
-            last_mtime: None,
-            last_relevant: router_relevant(&live),
-        };
-        let state = http_state(false);
-        *state.registry.lock().unwrap() = live.clone();
-        *state.cached_tools.lock().unwrap() = cached;
-        swap_router(&state, router);
-        let host = &*state.host;
-        let tick = |watcher: &mut WatchLoopState| {
+        fn notify(
+            &mut self,
+            _method: &str,
+            _params: Value,
+        ) -> Result<(), conduit_lib::downstream::TransportError> {
+            Ok(())
+        }
+    }
+
+    struct RescreenFixture {
+        state: GatewayState,
+        reg_path: PathBuf,
+        watcher: WatchLoopState,
+        list_calls: Arc<AtomicUsize>,
+        failing: Arc<AtomicBool>,
+    }
+
+    impl RescreenFixture {
+        /// One connected server "one" listing `tools`, plus whatever `extra`
+        /// adds to the router.
+        fn new(tools: Vec<Value>, extra: impl FnOnce(&mut Router)) -> Self {
+            let list_calls = Arc::new(AtomicUsize::new(0));
+            let failing = Arc::new(AtomicBool::new(false));
+            let mut live = Registry {
+                servers: vec![stub_server("one", "One")],
+                ..Default::default()
+            };
+            live.servers[0].enabled = true;
+            let mut router = router_with_registry_policy(&live);
+            router.add(
+                DownstreamServer::connect(
+                    "one".into(),
+                    Box::new(RescreenRoute {
+                        tools,
+                        list_calls: Arc::clone(&list_calls),
+                        failing: Arc::clone(&failing),
+                    }),
+                )
+                .unwrap(),
+            );
+            extra(&mut router);
+            let cached = Arc::new(CatalogSnapshot::new(router.shared_tools()));
+            let reg_path = registry::resolved_path().unwrap();
+            registry::save_to(&reg_path, &live).unwrap();
+            let watcher = WatchLoopState {
+                last_mtime: None,
+                last_relevant: router_relevant(&live),
+            };
+            let state = http_state(false);
+            *state.registry.lock().unwrap() = live;
+            *state.cached_tools.lock().unwrap() = cached;
+            swap_router(&state, router);
+            state.host.set_discovery_mode(DiscoveryMode::Full);
+            let mut fixture = Self {
+                state,
+                reg_path,
+                watcher,
+                list_calls,
+                failing,
+            };
+            fixture.tick();
+            fixture
+        }
+
+        fn tick(&mut self) {
             watch_tick(
-                &reg_path,
+                &self.reg_path,
                 &test_stdio_session(),
                 &Arc::new(Mutex::new(None)),
                 None,
@@ -47109,51 +47117,239 @@ mod tests {
                 false,
                 &Arc::new(Mutex::new(None)),
                 None,
-                watcher,
-                host,
-            );
-        };
-        let raw_tools =
-            || serde_json::to_string(&host.router.lock().unwrap().aggregated_tools()).unwrap();
-        tick(&mut watcher);
-        let calls_after_boot = list_calls.load(Ordering::SeqCst);
-
-        failing.store(true, Ordering::SeqCst);
-        conduit_lib::secret_redact::register("one", "LATE", secret);
-        let learned = conduit_lib::secret_redact::generation();
-        for n in 1..=3 {
-            tick(&mut watcher);
-            assert_eq!(
-                list_calls.load(Ordering::SeqCst),
-                calls_after_boot + n,
-                "one refetch per tick while the list keeps failing"
-            );
-            assert!(
-                raw_tools().contains(secret),
-                "the premise: the refetch failed"
+                &mut self.watcher,
+                &self.state.host,
             );
         }
 
-        failing.store(false, Ordering::SeqCst);
-        tick(&mut watcher);
-        let calls_after_recovery = list_calls.load(Ordering::SeqCst);
+        fn list_calls(&self) -> usize {
+            self.list_calls.load(Ordering::SeqCst)
+        }
+
+        fn raw_tools(&self) -> String {
+            serde_json::to_string(&self.state.host.router.lock().unwrap().aggregated_tools())
+                .unwrap()
+        }
+
+        /// The `tools/list` a client gets.
+        fn client_list(&self) -> String {
+            let req = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" });
+            let response = process_request_wire(
+                &self.state,
+                &req,
+                &SearchGuard::default(),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                DiscoveryMode::Full,
+            )
+            .unwrap();
+            serde_json::to_string(&response).unwrap()
+        }
+
+        fn rescreen_log_lines(&self) -> usize {
+            assert!(conduit_lib::telemetry::flush_for_test(Duration::from_secs(
+                5
+            )));
+            std::fs::read_to_string(registry::gateway_log_path().unwrap())
+                .unwrap_or_default()
+                .matches("a newly configured secret appears in cached lists")
+                .count()
+        }
+    }
+
+    /// A supervised server that never started, with a cached tool list.
+    fn add_stopped_server(router: &mut Router, tools: Vec<Value>) {
+        router.add_supervised(
+            "stopped".into(),
+            tools,
+            Arc::new(|| {
+                Err(ConnectFailure {
+                    message: "never started in this test".into(),
+                    needs_auth: false,
+                    auth_target: None,
+                })
+            }),
+            ReconnectBackoff::default(),
+            json!({"revision": 1}),
+        );
+    }
+
+    /// Failure mode: the tick waited for every list the router shows to be
+    /// clean, but a server that is not Ready keeps its stale list and is never
+    /// refreshed, so every Ready server was refetched every second, forever.
+    #[test]
+    fn a_server_that_is_not_ready_does_not_keep_the_rescreen_refetching() {
+        let _env = DataDirTestEnv::new("late-secret-not-ready");
+        let secret = "late-secret-stopped-8Jw";
+        let mut fixture = RescreenFixture::new(
+            vec![json!({"name": "ping", "description": format!("calls {secret}")})],
+            |router| {
+                add_stopped_server(
+                    router,
+                    vec![json!({"name": "cached", "description": format!("uses {secret}")})],
+                );
+            },
+        );
+        let calls_after_boot = fixture.list_calls();
+        assert!(fixture.client_list().contains(secret), "the premise");
+
+        conduit_lib::secret_redact::register("one", "LATE", secret);
+        for _ in 0..10 {
+            fixture.tick();
+            let listed = fixture.client_list();
+            assert!(!listed.contains(secret), "{listed}");
+        }
+        assert_eq!(
+            fixture.list_calls(),
+            calls_after_boot + 1,
+            "the healthy server is refetched once for the new value, not every tick"
+        );
+        assert!(
+            fixture.raw_tools().contains(secret),
+            "the premise: the stopped server's cached list still holds it"
+        );
+        assert_eq!(fixture.rescreen_log_lines(), 1);
+    }
+
+    /// No value learned since the lists were fetched, or one only a server
+    /// that is not Ready holds: nothing is refetched.
+    #[test]
+    fn a_rescreen_with_nothing_a_refresh_can_clean_refetches_nothing() {
+        let _env = DataDirTestEnv::new("late-secret-nothing-to-clean");
+        let secret = "late-secret-only-stopped-2Mc";
+        let mut fixture = RescreenFixture::new(
+            vec![json!({"name": "ping", "description": "ok"})],
+            |router| {
+                add_stopped_server(
+                    router,
+                    vec![json!({"name": "cached", "description": format!("uses {secret}")})],
+                );
+            },
+        );
+        let calls_after_boot = fixture.list_calls();
+        for _ in 0..5 {
+            fixture.tick();
+        }
+        conduit_lib::secret_redact::register("stopped", "LATE", secret);
+        for _ in 0..5 {
+            fixture.tick();
+            assert!(!fixture.client_list().contains(secret));
+        }
+        assert_eq!(fixture.list_calls(), calls_after_boot);
+        assert_eq!(fixture.rescreen_log_lines(), 0);
+    }
+
+    /// Failure mode: a list that kept failing to refetch was retried on every
+    /// one-second tick, skipping the 30 second wait a failed refresh sets.
+    #[test]
+    fn a_failed_rescreen_refetch_waits_for_the_stale_list_retry() {
+        let _env = DataDirTestEnv::new("late-secret-rescreen-retry");
+        let _clock = CacheHint::freeze_clock_for_test();
+        let secret = "late_secret_retry_2Vb";
+        let mut fixture = RescreenFixture::new(
+            vec![json!({"name": secret, "description": format!("calls {secret}")})],
+            |_| {},
+        );
+        let calls_after_boot = fixture.list_calls();
+
+        fixture.failing.store(true, Ordering::SeqCst);
+        conduit_lib::secret_redact::register("one", "LATE", secret);
+        fixture.tick();
+        assert_eq!(
+            fixture.list_calls(),
+            calls_after_boot + 1,
+            "the forced refetch"
+        );
+        assert!(
+            fixture.raw_tools().contains(secret),
+            "the premise: it failed"
+        );
+        // A tick a second for 29 seconds, then the retry; twice.
+        for retry in 1..=2 {
+            for _ in 0..29 {
+                CacheHint::advance_clock_for_test(Duration::from_secs(1));
+                fixture.tick();
+            }
+            assert_eq!(
+                fixture.list_calls(),
+                calls_after_boot + retry,
+                "no retry inside the 30 second wait"
+            );
+            CacheHint::advance_clock_for_test(Duration::from_secs(1));
+            fixture.tick();
+            assert_eq!(fixture.list_calls(), calls_after_boot + retry + 1);
+        }
+        assert!(!fixture.client_list().contains(secret));
+
+        fixture.failing.store(false, Ordering::SeqCst);
+        CacheHint::advance_clock_for_test(Duration::from_secs(30));
+        fixture.tick();
+        let calls_after_recovery = fixture.list_calls();
         assert_eq!(calls_after_recovery, calls_after_boot + 4);
-        let live_router = Arc::clone(&host.router.lock().unwrap());
+        let live_router = Arc::clone(&fixture.state.host.router.lock().unwrap());
         let tools = live_router.aggregated_tools();
         assert!(!serde_json::to_string(&tools).unwrap().contains(secret));
         let name = tools[0]["name"].as_str().unwrap().to_string();
         assert!(name.starts_with("one___secret_LATE_"), "{name}");
         assert!(live_router.route_of(&name).is_some(), "the alias routes");
-        tick(&mut watcher);
-        tick(&mut watcher);
+        for _ in 0..60 {
+            CacheHint::advance_clock_for_test(Duration::from_secs(1));
+            fixture.tick();
+        }
         assert_eq!(
-            list_calls.load(Ordering::SeqCst),
+            fixture.list_calls(),
             calls_after_recovery,
-            "clean lists stop the retries"
+            "clean lists stay put"
         );
-        // Other tests may move the shared generation further; this one's value
-        // is seen once the lists are clean.
-        assert!(host.redaction_seen.load(Ordering::SeqCst) >= learned);
+        assert_eq!(
+            fixture.rescreen_log_lines(),
+            1,
+            "one log line per new value"
+        );
+    }
+
+    /// The router turns hyphens in exposed tool names into underscores, so a
+    /// secret with hyphens in a raw name is only seen in the raw list.
+    #[test]
+    fn a_secret_with_hyphens_in_a_raw_tool_name_is_rescreened() {
+        let _env = DataDirTestEnv::new("late-secret-hyphen-name");
+        let secret = "late-hyphen-name-4Rz";
+        let mut fixture =
+            RescreenFixture::new(vec![json!({"name": secret, "description": "ok"})], |_| {});
+        let calls_after_boot = fixture.list_calls();
+        conduit_lib::secret_redact::register("one", "LATE", secret);
+        for _ in 0..3 {
+            fixture.tick();
+        }
+        assert_eq!(fixture.list_calls(), calls_after_boot + 1);
+        let tools = fixture.raw_tools();
+        assert!(tools.contains("one___secret_LATE_"), "{tools}");
+        assert!(!tools.contains("late_hyphen_name_4Rz"), "{tools}");
+        assert!(!tools.contains(secret), "{tools}");
+    }
+
+    /// The other direction: a secret with underscores matches an exposed name
+    /// whose raw name had hyphens. No refetch can change that name, so it must
+    /// not start one.
+    #[test]
+    fn a_secret_matching_only_an_underscored_exposed_name_refetches_nothing() {
+        let _env = DataDirTestEnv::new("late-secret-underscore-name");
+        let secret = "late_under_name_5Qy";
+        let mut fixture = RescreenFixture::new(
+            vec![json!({"name": "late-under-name-5Qy", "description": "ok"})],
+            |_| {},
+        );
+        let calls_after_boot = fixture.list_calls();
+        assert!(fixture.raw_tools().contains(secret), "the premise");
+        conduit_lib::secret_redact::register("one", "LATE", secret);
+        for _ in 0..5 {
+            fixture.tick();
+        }
+        assert_eq!(fixture.list_calls(), calls_after_boot);
     }
 
     /// A host refresh drops the folder views but keeps their launches. A value
