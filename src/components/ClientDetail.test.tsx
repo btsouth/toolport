@@ -1491,3 +1491,99 @@ it("drops discovery feedback that arrives after the details page closed", async 
   await act(async () => finish(emptyRegistry()));
   expect(store.result.current).toEqual({ detail: reminder, list: reminder });
 });
+
+describe("ClientDetail shared config entries", () => {
+  const registryWithProfiles = (): Registry => ({
+    version: 1,
+    servers: [],
+    profiles: [{ id: "work", name: "Work", enabledServerIds: [] }],
+    activeProfileId: null,
+    clientScopes: { windsurf: "work" },
+  });
+
+  it("shows the shared badge, locks access, and hides Apply access for a joined client", () => {
+    render(
+      <ClientDetail
+        client={client({
+          id: "devin-cli",
+          name: "Devin CLI",
+          gatewayInstalled: true,
+          entryState: "managed",
+          shared: { joined: true, with: "Devin Desktop" },
+        })}
+        registry={registryWithProfiles()}
+        onChanged={vi.fn()}
+        onRegistryChange={vi.fn()}
+      />,
+    );
+    expect(screen.getByText("Shared with Devin Desktop")).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        "Uses Devin Desktop's access settings (they share one config file).",
+      ),
+    ).toBeInTheDocument();
+    expect(screen.getByRole("combobox", { name: "Access" })).toBeDisabled();
+    expect(
+      screen.queryByRole("button", { name: "Apply access" }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("keeps Access enabled on the carrier and warns on Disconnect that the partner stays connected", async () => {
+    render(
+      <ClientDetail
+        client={client({
+          id: "windsurf",
+          name: "Devin Desktop",
+          gatewayInstalled: true,
+          entryState: "managed",
+          shared: { joined: false, with: "Devin CLI" },
+        })}
+        registry={registryWithProfiles()}
+        onChanged={vi.fn()}
+        onRegistryChange={vi.fn()}
+      />,
+    );
+    expect(screen.queryByText(/^Shared with /)).not.toBeInTheDocument();
+    expect(screen.queryByText(/they share one config file/)).not.toBeInTheDocument();
+    const access = screen.getByRole("combobox", { name: "Access" });
+    expect(access).toBeEnabled();
+    expect(
+      screen.queryByRole("button", { name: "Apply access" }),
+    ).not.toBeInTheDocument();
+    await userEvent.click(access);
+    await userEvent.click(
+      await screen.findByRole("option", { name: "All enabled servers" }),
+    );
+    expect(screen.getByRole("button", { name: "Apply access" })).toBeEnabled();
+
+    await userEvent.click(screen.getByRole("button", { name: "Disconnect" }));
+    expect(
+      await screen.findByText(
+        "Devin CLI uses the same config file, so Toolport stays in it for Devin CLI, with the same access settings. This disconnects only Devin Desktop.",
+      ),
+    ).toBeInTheDocument();
+  });
+
+  it("never shows Apply access when disconnected even after changing the pre-connect scope", async () => {
+    render(
+      <ClientDetail
+        client={client({
+          id: "windsurf",
+          name: "Devin Desktop",
+          gatewayInstalled: false,
+          entryState: "absent",
+        })}
+        registry={registryWithProfiles()}
+        onChanged={vi.fn()}
+        onRegistryChange={vi.fn()}
+      />,
+    );
+    await userEvent.click(screen.getByRole("combobox", { name: "Access" }));
+    await userEvent.click(
+      await screen.findByRole("option", { name: "All enabled servers" }),
+    );
+    expect(
+      screen.queryByRole("button", { name: "Apply access" }),
+    ).not.toBeInTheDocument();
+  });
+});
