@@ -2498,6 +2498,14 @@ fn owned(text: Cow<'_, str>) -> Option<String> {
 type Scope = Option<PathBuf>;
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
+static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How many distinct values this process has learned. It moves when a value is
+/// registered that the redactor did not know, so text screened before it moved
+/// (a downstream's cached lists, a built `tools/list`) may need screening again.
+pub fn generation() -> u64 {
+    GENERATION.load(Ordering::Acquire)
+}
 type Registries = std::collections::HashMap<Scope, Registry>;
 static REGISTRY: RwLock<Option<Registries>> = RwLock::new(None);
 
@@ -2847,6 +2855,9 @@ fn add(scope: &Scope, id: &str, name: &str, value: &str) -> bool {
     match index {
         Ok(index) => {
             cover(scope, index);
+            // After the cover, so a reader that sees the new generation also
+            // redacts the new value.
+            GENERATION.fetch_add(1, Ordering::AcqRel);
             wake_builder();
             true
         }
@@ -4810,6 +4821,10 @@ pub static RETIRED_PENDING: std::sync::atomic::AtomicUsize = std::sync::atomic::
 /// cleanup succeeded, in this process.
 pub static RETIRED_DROPPED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+/// What the Windows stderr relay covers. Windows has no `dup2` for handles, so
+/// two writers cannot be moved onto the relay once they hold the original.
+pub const WINDOWS_RELAY_COVERAGE: &str = "stderr is redacted for this process's standard error handle, its C runtime and the servers it starts. Two cases are not covered: a native library with its own C runtime writes through its own stderr, and code that saved the standard error handle before redaction started keeps writing to the original. Windows cannot redirect either one afterwards.";
+
 /// Lines for `toolport_status` about redaction. A secret under
 /// [`SHORT_SECRET_CHARS`] characters is only matched as a whole token, so a
 /// copy of it inside a longer word would still be written; it is named (never
@@ -4823,6 +4838,9 @@ pub fn status_notes() -> Vec<String> {
         crate::daemon_log::StderrRedaction::Unprotected { reason } => notes.push(format!(
             "stderr is not redacted: {reason}. Restart Toolport; until then a secret a server prints to stderr may reach the terminal or the client's log."
         )),
+        crate::daemon_log::StderrRedaction::Relayed if cfg!(windows) => {
+            notes.push(WINDOWS_RELAY_COVERAGE.to_string())
+        }
         _ => {}
     }
     if current().is_some_and(|layers| layers.0.iter().any(|m| m.is_broken())) {
@@ -6018,16 +6036,64 @@ mod tests {
         );
     }
 
+    struct StderrStateReset;
+    impl Drop for StderrStateReset {
+        fn drop(&mut self) {
+            crate::daemon_log::set_stderr_redaction_state_for_test(
+                crate::daemon_log::StderrRedaction::NotInstalled,
+            );
+        }
+    }
+
+    /// Windows: the relay cannot reach a library with its own C runtime or a
+    /// handle saved before the swap, so status says what it covers rather than
+    /// calling stderr protected. Elsewhere a relayed stderr needs no note.
+    #[test]
+    fn status_says_what_the_relay_covers_on_windows() {
+        let _lock = crate::registry::data_dir_test_lock();
+        let dir = std::env::temp_dir().join(format!("tp-status-win-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let _data = crate::registry::DataDirOverride::set(&dir);
+        let _reset = StderrStateReset;
+        crate::daemon_log::set_stderr_redaction_state_for_test(
+            crate::daemon_log::StderrRedaction::Relayed,
+        );
+        let notes = status_notes();
+        let _ = std::fs::remove_dir_all(&dir);
+        let coverage = notes
+            .iter()
+            .find(|n| n.starts_with("stderr is redacted for this process"));
+        assert_eq!(coverage.is_some(), cfg!(windows), "{notes:?}");
+        if let Some(coverage) = coverage {
+            assert!(coverage.contains("own C runtime"), "{coverage}");
+            assert!(
+                coverage.contains("saved the standard error handle"),
+                "{coverage}"
+            );
+        }
+        assert!(
+            !notes.iter().any(|n| {
+                n.starts_with("stderr is discarded") || n.starts_with("stderr is not redacted")
+            }),
+            "{notes:?}"
+        );
+    }
+
     #[test]
     fn status_reports_stderr_that_is_not_relayed() {
+        let _lock = crate::registry::data_dir_test_lock();
+        let dir = std::env::temp_dir().join(format!("tp-status-silenced-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let _data = crate::registry::DataDirOverride::set(&dir);
+        let _reset = StderrStateReset;
         let silenced = crate::daemon_log::StderrRedaction::Silenced {
             reason: "relay pipe unavailable".to_string(),
         };
         crate::daemon_log::set_stderr_redaction_state_for_test(silenced);
         let notes = status_notes().join("\n");
-        crate::daemon_log::set_stderr_redaction_state_for_test(
-            crate::daemon_log::StderrRedaction::NotInstalled,
-        );
+        let _ = std::fs::remove_dir_all(&dir);
         assert!(
             notes.contains("stderr is discarded") && notes.contains("relay pipe unavailable"),
             "{notes}"
