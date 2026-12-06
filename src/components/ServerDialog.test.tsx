@@ -196,11 +196,18 @@ describe("ServerDialog", () => {
       env: [
         { key: "X-Custom", secret: true, value: null },
         { key: "HEADER_TOKEN", secret: true, value: null },
+        { key: "UNDECLARED_TOKEN", secret: true, value: null },
       ],
     };
     const onSaved = vi.fn();
     api.addServerWithRows.mockResolvedValueOnce(rowsResult(registry));
     render(<ServerDialog autoOpen initial={initial} onSaved={onSaved} />);
+    const add = screen.getByRole("button", { name: "Add" });
+    expect(add).toBeDisabled();
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      /Toolport would send UNDECLARED_TOKEN/,
+    );
+    await user.click(screen.getAllByRole("button", { name: "Remove variable" })[2]);
     const values = screen.getAllByPlaceholderText("•••• (saved)");
     const keys = screen.getAllByPlaceholderText("ENV_NAME");
     expect(keys[0]).toBeEnabled();
