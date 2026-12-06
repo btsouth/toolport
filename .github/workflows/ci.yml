@@ -444,7 +444,7 @@ jobs:
           # with disjoint display numbers so xvfb-run never races on :99.
           test_bin="$(cargo test --manifest-path src-tauri/Cargo.toml --no-default-features \
             --features gtk-desktop --lib --no-run --message-format=json \
-            | python3 -c 'import json,sys; print(next(m["executable"] for l in sys.stdin if (m:=json.loads(l)).get("reason")=="compiler-artifact" and "lib" in m.get("target",{}).get("kind",[]) and m.get("profile",{}).get("test")))')"
+            | python3 -c 'import json,sys; print(next(m["executable"] for l in sys.stdin if (m:=json.loads(l)).get("reason")=="compiler-artifact" and m.get("executable") and m.get("target",{}).get("name")=="conduit_lib" and ({"lib","rlib"} & set(m.get("target",{}).get("kind",[]))) and m.get("profile",{}).get("test")))')"
           cases=(
             catalog::tests::escape_closes_the_suggestions_and_then_clears_the_search
             teams::tests::member_review_native_shows_diff_labels_and_both_decisions
