@@ -204,7 +204,8 @@ starts:
   Activity names the agent from its process, such as `codex` or `claude`.
 - When T3 Code imports servers from an agent's config, it keeps only the names of
   environment variables and headers and leaves their values empty. Toolport's stdio
-  entry still works that way.
+  entry still works with the default data folder. If the entry needs
+  `TOOLPORT_DATA_DIR` to find your servers, restore its value after importing.
 - To use Toolport's [HTTP gateway](headless.md) instead, add it as an HTTP server
   with the header `Authorization: Bearer <token>`. An imported HTTP entry loses
   that token, so type it in again. Without it, Codex reports the server missing and
