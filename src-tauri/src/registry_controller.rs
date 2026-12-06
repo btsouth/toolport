@@ -1510,18 +1510,18 @@ fn prepare_edited_credentials(
     let command_changed = entry.command != before.command;
     let args_changed = entry.args != before.args;
     let url_changed = entry.url != before.url;
-    if !command_changed && !args_changed && !url_changed {
-        return Ok(None);
-    }
-    // Unbound, the placeholder would be imported as a new argument secret and
-    // replace the saved value with its own text.
-    if args_changed
-        && entry.launch.is_none()
+    // Unbound, the placeholder would be saved or imported as the argument itself
+    // and the saved value dropped. That holds whatever else the edit changed.
+    if entry.launch.is_none()
+        && (args_changed || before.launch.is_some())
         && entry.args.iter().any(|arg| arg == "<launch-input>")
     {
         return Err(crate::i18n::lookup(
             "Replace <launch-input> with a literal argument before saving",
         ));
+    }
+    if !command_changed && !args_changed && !url_changed {
+        return Ok(None);
     }
     let mut probe = entry.clone();
     probe.env.clear();
@@ -9446,6 +9446,53 @@ API_KEY = "synthetic-first-origin"
         assert!(shared_owner_declares(&registry, &id, "TOKEN"));
     }
 
+    /// A value another server of the same owner still declares is kept; one that only a
+    /// different owner declares, or nobody declares, is not.
+    #[test]
+    fn a_removed_row_keeps_its_value_while_the_same_owner_still_declares_it() {
+        let token = registry::EnvVar {
+            key: "TOKEN".into(),
+            value: None,
+            secret: true,
+            unknown_fields: Default::default(),
+        };
+        let mut personal = entry_from_fields(fields("personal", "stdio")).unwrap();
+        let mut copy = entry_from_fields(fields("copy", "stdio")).unwrap();
+        personal.id = "personal".into();
+        copy.id = "copy".into();
+        personal.env.push(token.clone());
+        copy.env.push(token);
+        let (personal_id, copy_id) = (personal.id.clone(), copy.id.clone());
+        let mut registry = Registry {
+            servers: vec![personal, copy],
+            ..Default::default()
+        };
+        let owned_by = |registry: &mut Registry, copy_owner: &str| {
+            registry.unknown_fields.insert(
+                "personalSyncCredentialDestinations".into(),
+                serde_json::json!({ &personal_id: "destination", &copy_id: "destination" }),
+            );
+            registry.unknown_fields.insert(
+                "personalSyncCredentialOwners".into(),
+                serde_json::json!({ &personal_id: "owner", &copy_id: copy_owner }),
+            );
+        };
+        owned_by(&mut registry, "owner");
+        assert_eq!(
+            crate::local_auth::owner_in(&registry, &copy_id).unwrap(),
+            "owner"
+        );
+        assert!(shared_owner_declares(&registry, &personal_id, "TOKEN"));
+        assert!(!shared_owner_declares(&registry, &personal_id, "OTHER"));
+
+        owned_by(&mut registry, "someone-else");
+        assert!(!shared_owner_declares(&registry, &personal_id, "TOKEN"));
+
+        owned_by(&mut registry, "owner");
+        registry.servers[1].env.clear();
+        assert!(!shared_owner_declares(&registry, &personal_id, "TOKEN"));
+    }
+
     #[test]
     fn editor_rejects_duplicate_rows_and_credential_slot_collisions() {
         crate::secrets::tests::with_isolated_vault(|| {
@@ -10198,30 +10245,39 @@ API_KEY = "synthetic-first-origin"
                 secrets_generation: Some(saved.secrets_generation),
                 stored_rows: vec![],
             };
-            let error = commit_server_edit(
-                &local.id,
-                &snapshot,
-                |before| {
-                    // What React sends once the argument binding is cleared.
-                    let mut entry = before.clone();
-                    entry.args.push("--verbose".into());
-                    entry.launch = None;
-                    Ok(entry)
-                },
-                |_| panic!("an unbound placeholder reached the registry write"),
-            )
-            .unwrap_err();
-            assert_eq!(
-                error,
-                "Replace <launch-input> with a literal argument before saving"
-            );
-            assert_eq!(registry::load().unwrap().servers, saved.servers);
-            assert_eq!(
-                get_vault_secret_result(&local.id, &input)
-                    .unwrap()
-                    .as_deref(),
-                Some("synthetic-arg-token")
-            );
+            // The binding is cleared along with an argument edit (what React sends),
+            // with only the command changed, and with nothing else changed at all.
+            type Edit = fn(&mut ServerEntry);
+            let edits: [Edit; 3] = [
+                |entry| entry.args.push("--verbose".into()),
+                |entry| entry.command = Some("other-command".into()),
+                |_| {},
+            ];
+            for edit in edits {
+                let error = commit_server_edit(
+                    &local.id,
+                    &snapshot,
+                    |before| {
+                        let mut entry = before.clone();
+                        edit(&mut entry);
+                        entry.launch = None;
+                        Ok(entry)
+                    },
+                    |_| panic!("an unbound placeholder reached the registry write"),
+                )
+                .unwrap_err();
+                assert_eq!(
+                    error,
+                    "Replace <launch-input> with a literal argument before saving"
+                );
+                assert_eq!(registry::load().unwrap().servers, saved.servers);
+                assert_eq!(
+                    get_vault_secret_result(&local.id, &input)
+                        .unwrap()
+                        .as_deref(),
+                    Some("synthetic-arg-token")
+                );
+            }
         });
     }
 
