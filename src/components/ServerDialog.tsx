@@ -494,6 +494,7 @@ export function ServerDialog({
     visibleErrors.push(message);
   }
   const ownName = editing ? initial?.name?.trim().toLowerCase() : undefined;
+  let remoteEnvError = "";
   if (!isStdio) {
     const refused = envRows.find((row) => {
       const key = row.key.trim();
@@ -513,12 +514,11 @@ export function ServerDialog({
         : true;
     });
     if (refused) {
-      const message = t(
+      remoteEnvError = t(
         "Remote servers don't read environment variables, so Toolport would send {value0} to this server as its bearer token. Remove it, or name it Authorization if it is this server's token.",
         { value0: refused.key.trim() },
       );
-      errors.push(message);
-      visibleErrors.push(message);
+      errors.push(remoteEnvError);
     }
   }
   const duplicateName =
@@ -1284,7 +1284,7 @@ export function ServerDialog({
           )}
         </div>
         <DialogFooter className="sm:justify-between">
-          {footerError && (
+          {(footerError || remoteEnvError) && (
             // GTK's editor feedback (`.toolport-feedback.error`): the same danger
             // callout, 3px bar, tint and radius.
             <Callout
@@ -1292,7 +1292,7 @@ export function ServerDialog({
               role="alert"
               className="w-full [overflow-wrap:anywhere]"
             >
-              {footerError}
+              {remoteEnvError || footerError}
             </Callout>
           )}
           <Button

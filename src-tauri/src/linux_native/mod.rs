@@ -15878,6 +15878,49 @@ fn open_server_editor_prefilled(
     );
     if let Some(pasted) = &pasted_env {
         form.append(&pasted.section);
+        let remote_heading = section_heading(
+            crate::i18n::msg("Bearer token"),
+            crate::i18n::msg("Remote servers have no environment. When this server has no other token, Toolport sends the first stored value to it as its bearer token."),
+        );
+        pasted.section.prepend(&remote_heading);
+        let local_heading = pasted.heading.clone();
+        let add_bearer = l10n::button("Bearer token");
+        add_bearer.set_halign(gtk::Align::Start);
+        add_bearer.add_css_class("toolport-secondary-action");
+        form.append(&add_bearer);
+        let section = pasted.downgrade();
+        let id = add_bearer.connect_clicked(move |_| {
+            if let Some(section) = section.upgrade() {
+                if section
+                    .rows
+                    .borrow()
+                    .iter()
+                    .all(|row| !row.key.text().trim().eq_ignore_ascii_case("authorization"))
+                {
+                    section.add_row("Authorization", None, true);
+                    section.section.set_visible(true);
+                    run_late(&section.edited);
+                }
+                if let Some(row) = section
+                    .rows
+                    .borrow()
+                    .iter()
+                    .find(|row| row.key.text().trim().eq_ignore_ascii_case("authorization"))
+                {
+                    row.value.grab_focus();
+                }
+            }
+        });
+        editor_handlers.keep(&add_bearer, id);
+        let update_heading = move |transport: &gtk::DropDown| {
+            let remote = transport.selected() != 0;
+            remote_heading.set_visible(remote);
+            local_heading.set_visible(!remote);
+            add_bearer.set_visible(remote);
+        };
+        update_heading(&transport);
+        let id = transport.connect_selected_notify(update_heading);
+        editor_handlers.keep(&transport, id);
     }
     form.append(&credentials);
 
@@ -16060,6 +16103,15 @@ fn open_server_editor_prefilled(
     feedback.set_margin_start(10);
     feedback.set_margin_end(10);
     footer.append(&feedback);
+    let remote_error = gtk::Label::builder()
+        .wrap(true)
+        .xalign(0.0)
+        .visible(false)
+        .margin_start(10)
+        .margin_end(10)
+        .css_classes(["toolport-feedback", "error"])
+        .build();
+    footer.append(&remote_error);
     let buttons = dialog_footer(&[&test, &cancel, &save]);
     buttons.remove_css_class("toolport-dialog-footer");
     footer.append(&buttons);
@@ -16101,13 +16153,6 @@ fn open_server_editor_prefilled(
     // Set while a Test or Save runs: edits must not re-enable either button
     // or hide the result that is on its way.
     let busy = std::rc::Rc::new(std::cell::Cell::new(false));
-    let remote_error = gtk::Label::builder()
-        .wrap(true)
-        .xalign(0.0)
-        .visible(false)
-        .css_classes(["error"])
-        .build();
-    form.append(&remote_error);
     let validate: std::rc::Rc<dyn Fn()> = {
         let busy = busy.clone();
         let (name, command, url, transport, timeout, save, test) = (
@@ -17226,6 +17271,7 @@ fn section_heading(title: &'static str, subtitle: &'static str) -> gtk::Box {
 #[derive(Clone)]
 struct PastedEnvSection {
     section: gtk::Box,
+    heading: gtk::Box,
     list: gtk::Box,
     notice: gtk::Label,
     rows: std::rc::Rc<std::cell::RefCell<Vec<PastedEnvRow>>>,
@@ -17241,6 +17287,7 @@ struct PastedEnvSection {
 /// dialog would leave the widgets and the pasted values alive.
 struct WeakPastedEnvSection {
     section: gtk::glib::WeakRef<gtk::Box>,
+    heading: gtk::glib::WeakRef<gtk::Box>,
     list: gtk::glib::WeakRef<gtk::Box>,
     notice: gtk::glib::WeakRef<gtk::Label>,
     rows: std::rc::Weak<std::cell::RefCell<Vec<PastedEnvRow>>>,
@@ -17253,6 +17300,7 @@ impl WeakPastedEnvSection {
     fn upgrade(&self) -> Option<PastedEnvSection> {
         Some(PastedEnvSection {
             section: self.section.upgrade()?,
+            heading: self.heading.upgrade()?,
             list: self.list.upgrade()?,
             notice: self.notice.upgrade()?,
             rows: self.rows.upgrade()?,
@@ -17376,6 +17424,7 @@ fn pasted_env_section(edited: LateAction) -> PastedEnvSection {
     section.append(&list);
     PastedEnvSection {
         section,
+        heading,
         list,
         notice,
         rows: std::rc::Rc::new(std::cell::RefCell::new(Vec::new())),
@@ -17388,6 +17437,7 @@ impl PastedEnvSection {
     fn downgrade(&self) -> WeakPastedEnvSection {
         WeakPastedEnvSection {
             section: self.section.downgrade(),
+            heading: self.heading.downgrade(),
             list: self.list.downgrade(),
             notice: self.notice.downgrade(),
             rows: std::rc::Rc::downgrade(&self.rows),
