@@ -278,26 +278,35 @@ pub(crate) fn is_agent_inception_host(host: &str) -> bool {
             })
 }
 
-fn known_capability_url_path(url: &url::Url) -> bool {
+/// Non-empty secret path segments on hosted capability URLs (such as `<code>`
+/// in `https://agent-inception.com/mcp/<code>`). Only `http`/`https` URLs match;
+/// `url::Url` normalizes dot segments before `path_segments()` is read.
+pub(crate) fn capability_url_path_segments(url: &url::Url) -> Vec<String> {
+    if !matches!(url.scheme(), "http" | "https") {
+        return Vec::new();
+    }
     let Some(host) = url.host_str() else {
-        return false;
+        return Vec::new();
     };
     if !is_agent_inception_host(host) {
-        return false;
+        return Vec::new();
     }
     let mut segments = url
         .path_segments()
         .into_iter()
         .flatten()
         .filter(|segment| !segment.is_empty());
-    segments
+    if !segments
         .next()
         .is_some_and(|first| first.eq_ignore_ascii_case("mcp"))
-        && segments.next().is_some()
+    {
+        return Vec::new();
+    }
+    segments.map(str::to_string).collect()
 }
 
 pub(crate) fn secret_url_path(url: &url::Url) -> bool {
-    if known_capability_url_path(url) {
+    if !capability_url_path_segments(url).is_empty() {
         return true;
     }
     let mut after_secret_name = false;
@@ -1152,7 +1161,8 @@ mod tests {
     fn agent_inception_capability_urls_are_vaulted_even_with_low_entropy() {
         for secret_url in [
             "https://agent-inception.com/mcp/aaaaaaaaaaaaaaaabbbb",
-            "https://agent-inception.com/mcp/world-code-1234",
+            "http://agent-inception.com/mcp/world-code-1234",
+            "https://agent-inception.com/./mcp/aaaaaaaaaaaaaaaabbbb",
             "https://WWW.AGENT-INCEPTION.COM./MCP/abc",
         ] {
             assert!(
@@ -1165,6 +1175,7 @@ mod tests {
             "https://agent-inception.com/mcp/",
             "http://localhost:5173/mcp",
             "file:///mcp/world-code-1234",
+            "file://agent-inception.com/mcp/abc",
             "https://agent-inception.com.evil.dev/mcp/world-code-1234",
             "https://evilagent-inception.com/mcp/world-code-1234",
         ] {

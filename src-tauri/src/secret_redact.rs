@@ -2967,6 +2967,12 @@ fn register_forms(scope: &Scope, id: &str, key: &str, value: &str) -> bool {
                     added |= add(scope, &id, key, &v);
                 }
             }
+            for segment in crate::import_credentials::capability_url_path_segments(&url) {
+                added |= add(scope, &id, key, &segment);
+                if let Ok(decoded) = urlencoding::decode(&segment) {
+                    added |= add(scope, &id, key, &decoded);
+                }
+            }
         }
     }
     added
@@ -7196,6 +7202,22 @@ mod tests {
         );
         // Inside a word it is still not one.
         assert_eq!(m.redact_text("xab12y"), "xab12y");
+    }
+
+    #[test]
+    fn registering_agent_inception_url_scrubs_low_entropy_capability_code() {
+        let _lock = crate::registry::data_dir_test_lock();
+        let dir = std::env::temp_dir().join(format!("tp-inception-url-{}", std::process::id()));
+        let _data = crate::registry::DataDirOverride::set(&dir);
+        register(
+            "inception-srv",
+            crate::secrets::IMPORTED_URL_KEY,
+            "https://agent-inception.com/mcp/aaaaaaaaaaaaaaaabbbb",
+        );
+        let out = redact_text("world code aaaaaaaaaaaaaaaabbbb failed");
+        assert!(!out.contains("aaaaaaaaaaaaaaaabbbb"), "{out}");
+        assert!(out.contains("[secret:"), "{out}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The benchmark's rebuild wait: false while the build is still due, true
