@@ -4481,6 +4481,7 @@ fn append_client_discovery_actions(
             .and_then(crate::clients::chosen_discovery_mode)
             == mode;
         let button = toolport_menu_choice_button(label, selected);
+        button.set_sensitive(!client.shared().is_some_and(|shared| shared.joined));
         let tooltip = match mode {
             Some("full") => crate::i18n::tr("Full tool list. Client per-tool permission rules need Full mode."),
             Some("grouped") => crate::i18n::tr("Browse a server, then call tools. Client per-tool permission rules need Full mode."),
@@ -4652,7 +4653,7 @@ fn client_scope_menu(client: state::ClientView, page: ClientPage) -> gtk::MenuBu
 }
 
 fn client_needs_reset_action(client: &state::ClientView) -> bool {
-    !client.legacy_bearer_argv
+    !client.legacy_bearer_argv && !client.shared().is_some_and(|shared| shared.joined)
 }
 
 fn client_reset_scope(client: &state::ClientView) -> Option<String> {
@@ -4741,7 +4742,19 @@ fn confirm_client_disconnect(client: &state::ClientView, button: gtk::Button, pa
         Some(&crate::i18n::lookup(body)),
     );
     l10n::bind_formatted_dialog_heading(&dialog, heading, &values);
-    l10n::bind_dialog_body(&dialog, body);
+    // The other clients on a shared entry keep it (section 6.4).
+    match client.shared() {
+        Some(shared) => l10n::bind_formatted_dialog_body(
+            &dialog,
+            if shared.joined {
+                crate::i18n::msg("This removes {client} from the shared Toolport connection. The config file and {member}'s setup stay as they are.")
+            } else {
+                crate::i18n::msg("{member} uses the same config file, so Toolport stays in it for {member}, with the same access settings. This disconnects only {client}.")
+            },
+            &[("member", &shared.with), ("client", &client.name)],
+        ),
+        None => l10n::bind_dialog_body(&dialog, body),
+    }
     dialog.add_response("cancel", &crate::i18n::tr("Cancel"));
     l10n::bind_dialog_response(&dialog, "cancel", "Cancel");
     dialog.add_response("disconnect", &crate::i18n::tr("Disconnect"));

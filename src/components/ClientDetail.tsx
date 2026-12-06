@@ -130,6 +130,8 @@ export function ClientDetail({ client, registry, onChanged, onRegistryChange }: 
   }, [resetRequest, client.id]);
   const installed = client.gatewayInstalled;
   const customized = client.entryState === "customized";
+  const joined = client.shared?.joined ? client.shared.with : null;
+  const keeps = client.shared && !client.shared.joined ? client.shared.with : null;
   const legacyBearer = client.servers.some(hasLegacyBearerArgv);
   // Whether the client app is actually on this machine. We allow Disconnect even
   // when absent (to clean up a stale entry), but block a fresh Connect, writing a
@@ -137,7 +139,17 @@ export function ClientDetail({ client, registry, onChanged, onRegistryChange }: 
   const present = client.appPresent;
   const profiles = useMemo(() => registry?.profiles ?? [], [registry?.profiles]);
   // The access Toolport last connected this client with (empty uses the default). Keep the picker in sync with it as the selected client changes.
-  const currentScope = registry?.clientScopes?.[client.id] ?? "";
+  const scopeOwner = client.shared?.joined ? client.shared.carrierId : client.id;
+  const accessContext = registry?.defaultAccessContextId ?? "";
+  let currentScope = registry?.clientScopes?.[scopeOwner] ?? "";
+  if (currentScope === `@all-enabled:${accessContext}`) {
+    currentScope = "@all-enabled";
+  } else if (
+    !registry?.defaultAccessProfileId &&
+    currentScope === `@default-access:${accessContext}`
+  ) {
+    currentScope = "";
+  }
   useEffect(() => {
     if (!currentScope) {
       // eslint-disable-next-line react-hooks/set-state-in-effect -- Reset the editable access picker when the selected client or saved scope changes.
@@ -529,6 +541,11 @@ export function ClientDetail({ client, registry, onChanged, onRegistryChange }: 
               {t("Not installed")}
             </Badge>
           )}
+          {joined && (
+            <Badge variant="info" className="mb-1 ml-1">
+              {t("Shared with {client}", { client: joined })}
+            </Badge>
+          )}
           <p className="truncate font-mono text-meta text-muted-foreground">
             {client.configExists
               ? client.configPath
@@ -645,7 +662,7 @@ export function ClientDetail({ client, registry, onChanged, onRegistryChange }: 
             >
               <SelectTrigger
                 aria-label={translate("Access")}
-                disabled={busy || !!client.error}
+                disabled={busy || !!client.error || !!joined}
                 size="sm"
                 className="w-auto max-w-full min-w-[min(13rem,100%)]"
               >
@@ -664,13 +681,20 @@ export function ClientDetail({ client, registry, onChanged, onRegistryChange }: 
               </SelectContent>
             </Select>
           )}
-          {installed && !customized && profile !== currentScope && (
+          {joined && (
+            <span className="text-meta text-muted-foreground">
+              {t("Uses {client}'s access settings (they share one config file).", {
+                client: joined,
+              })}
+            </span>
+          )}
+          {installed && !customized && !joined && profile !== currentScope && (
             <Button size="sm" onClick={applyScope} disabled={busy || !!client.error}>
               <Check className="size-4" />
               {translate("Apply access")}
             </Button>
           )}
-          {(customized || legacyBearer) && (
+          {!joined && (customized || legacyBearer) && (
             <ConfirmDialog
               open={resetOpen}
               onOpenChange={changeResetOpen}
@@ -731,13 +755,23 @@ export function ClientDetail({ client, registry, onChanged, onRegistryChange }: 
               }
               title={t("Disconnect Toolport from {value1}?", { value1: client.name })}
               description={
-                customized
+                joined
                   ? t(
-                      "This removes the custom toolport entry from the client's MCP config. You can reconnect anytime.",
+                      "This removes {client} from the shared Toolport connection. The config file and {member}'s setup stay as they are.",
+                      { client: client.name, member: joined },
                     )
-                  : t(
-                      "This rewrites the client's MCP config to remove the gateway and puts back any servers Toolport moved out of it. You can reconnect anytime.",
-                    )
+                  : keeps
+                    ? t(
+                        "{member} uses the same config file, so Toolport stays in it for {member}, with the same access settings. This disconnects only {client}.",
+                        { member: keeps, client: client.name },
+                      )
+                    : customized
+                      ? t(
+                          "This removes the custom toolport entry from the client's MCP config. You can reconnect anytime.",
+                        )
+                      : t(
+                          "This rewrites the client's MCP config to remove the gateway and puts back any servers Toolport moved out of it. You can reconnect anytime.",
+                        )
               }
               confirmLabel={t("Disconnect")}
               destructive
@@ -813,6 +847,7 @@ export function ClientDetail({ client, registry, onChanged, onRegistryChange }: 
             </p>
           </div>
           <Select
+            disabled={busy || !!client.error || !!joined}
             value={clientMode || "__auto__"}
             onValueChange={(v) => applyDiscovery(v === "__auto__" ? "" : v)}
           >
@@ -820,7 +855,6 @@ export function ClientDetail({ client, registry, onChanged, onRegistryChange }: 
               size="sm"
               aria-label={translate("Discovery mode")}
               className="w-auto max-w-full"
-              disabled={busy || !!client.error}
             >
               <SelectValue />
             </SelectTrigger>
@@ -1065,7 +1099,7 @@ export function ClientDetail({ client, registry, onChanged, onRegistryChange }: 
         <ConnectReviewDialog
           clientId={client.id}
           clientName={client.name}
-          profile={profile || undefined}
+          profile={profile || (currentScope ? "" : undefined)}
           force={customized}
           onClose={() => setMigrateOpen(false)}
           onConnected={(next) => {

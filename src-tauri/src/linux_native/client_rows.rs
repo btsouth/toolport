@@ -55,7 +55,7 @@ impl ProfileProduct {
 
 /// The short discovery summary for a connected client, and the full sentence for its tooltip.
 pub(super) fn discovery_summary(client: &state::ClientView) -> (String, String) {
-    let capabilities = crate::clients::discovery_capabilities(&client.id);
+    let capabilities = crate::clients::discovery_capabilities(client.entry_owner_id());
     // An unrecognized override is Auto, so it inherits like the gateway and React do.
     let chosen = client
         .discovery_mode
@@ -221,12 +221,16 @@ pub(super) fn status_badge(client: &state::ClientView) -> gtk::Label {
     } else {
         "off"
     };
+    style_badge(&badge, class);
+    badge
+}
+
+pub(super) fn style_badge(badge: &gtk::Label, class: &str) {
     badge.add_css_class("toolport-badge");
     badge.add_css_class("caption");
     badge.add_css_class(class);
     badge.set_valign(gtk::Align::Center);
     badge.set_halign(gtk::Align::Start);
-    badge
 }
 
 /// The width a row's logo and text keep before its controls wrap below them.
@@ -417,7 +421,7 @@ pub(super) fn client_row(
     if client.gateway_state != state::ClientGatewayState::Disconnected {
         controls.append(&status_badge(client));
     }
-    if client.legacy_bearer_argv {
+    if client.legacy_bearer_argv && !client.shared().is_some_and(|shared| shared.joined) {
         let migrate = l10n::button("Review migration to stdio");
         let reviewed_client = client.clone();
         let reviewed_page = page.clone();
@@ -454,6 +458,8 @@ pub(super) fn client_row(
             // The access menu and ⋮ stay side by side on one line.
             let menus = gtk::Box::new(gtk::Orientation::Horizontal, 8);
             let scope = client_scope_menu(client.clone(), page.clone());
+            // A joined client uses the carrier's access settings.
+            scope.set_sensitive(!client.shared().is_some_and(|shared| shared.joined));
             menus.append(&scope);
             menus.append(&connected_client_actions_menu(client.clone(), page.clone()));
             controls.append(&menus);

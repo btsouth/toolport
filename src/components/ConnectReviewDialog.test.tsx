@@ -522,3 +522,36 @@ it("sizes both connect dialogs 512px with 17/600 titles, chevron folds and mono 
   );
   expect(screen.getByText(/^Backup saved /)).not.toHaveClass("font-mono");
 });
+
+it("shows the shared-entry notice only when the review includes one", async () => {
+  const sharedText =
+    "Uses the Toolport entry Devin Desktop added. Both apps use the same access settings.";
+  api.previewClientSetup.mockResolvedValueOnce({
+    configPath: "/fixture/config",
+    backupDir: "/fixture/backups",
+    revision: "reviewed",
+    items: [],
+    sharedNotice: sharedText,
+  });
+  const { unmount } = render(
+    <ConnectReviewDialog
+      clientId="devin-cli"
+      clientName="Devin CLI"
+      onClose={vi.fn()}
+      onConnected={vi.fn()}
+    />,
+  );
+  expect(await screen.findByText(sharedText)).toBeInTheDocument();
+  unmount();
+
+  render(
+    <ConnectReviewDialog
+      clientId="devin-cli"
+      clientName="Devin CLI"
+      onClose={vi.fn()}
+      onConnected={vi.fn()}
+    />,
+  );
+  await screen.findByRole("button", { name: /one/ });
+  expect(screen.queryByText(sharedText)).not.toBeInTheDocument();
+});

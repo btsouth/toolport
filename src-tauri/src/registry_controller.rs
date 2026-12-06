@@ -2291,8 +2291,26 @@ pub fn connect_client_stdio_with(
     profile: Option<&str>,
     force: bool,
     managed: &HashMap<String, ManagedEntry>,
+    update: RegistryUpdate,
     write_registry: impl FnOnce(Option<ManagedEntry>) -> Result<(Registry, bool), String>,
 ) -> Result<ClientMutationResult, String> {
+    let _path = clients::shared::lock_client(client_id)?;
+    let current = read_registry_exact_or_default()?;
+    match plan_shared_connect(client_id, &current)? {
+        SharedConnect::Join(group, carrier) => {
+            return join_shared(client_id, &group, &carrier, update)
+        }
+        SharedConnect::Rewrite(group) => {
+            refuse_customized_client(
+                Some(group.carrier_state(&current.client_managed_entries)),
+                force,
+            )?;
+            let _lock = acquire_auth_lock(&format!("client-config:{client_id}"))?;
+            let outcome = group.rewrite(client_id, profile)?;
+            return finish_client_stdio_mutation(client_id, outcome, write_registry);
+        }
+        SharedConnect::Main => {}
+    }
     refuse_customized_client(client_gateway_state(managed, client_id), force)?;
     let _lock = acquire_auth_lock(&format!("client-config:{client_id}"))?;
     // Only an explicit reset (force) writes every Codex default again; an access
@@ -2898,15 +2916,37 @@ pub struct ClientSetupReview {
     /// was dismissed. A Connect all step then connects quietly, as later steps do.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub keyring_asked: bool,
+    /// Set when this Connect joins another client's entry in a shared file.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shared_notice: Option<String>,
 }
 
 pub fn preview_client_setup(client_id: &str) -> Result<ClientSetupReview, String> {
+    preview_client_setup_for_profile(client_id, None)
+}
+
+pub(crate) fn preview_client_setup_for_profile(
+    client_id: &str,
+    profile: Option<&str>,
+) -> Result<ClientSetupReview, String> {
     let revision = clients::setup_revision(client_id)?;
     let client = clients::detect_client(client_id).ok_or("Unknown client")?;
     if client.error.is_some() {
         return Err("Could not read this client config. Fix it before connecting.".into());
     }
     let registry = read_registry_exact_or_default()?;
+    let plan = plan_shared_connect(client_id, &registry)?;
+    let keeps_servers = !matches!(plan, SharedConnect::Main);
+    let shared_notice = match plan {
+        SharedConnect::Join(group, carrier) => Some(join_notice(
+            client_id,
+            profile,
+            &carrier,
+            &group.profile,
+            &registry,
+        )),
+        _ => None,
+    };
     let items = client
         .servers
         .iter()
@@ -2949,6 +2989,12 @@ pub fn preview_client_setup(client_id: &str) -> Result<ClientSetupReview, String
                 ),
                 Err(error) => (Vec::new(), Some(error)),
             };
+            // Joining or rewriting a shared entry leaves other servers in place.
+            let unsupported = if keeps_servers {
+                Some(crate::i18n::tr("Stays in the file"))
+            } else {
+                unsupported
+            };
             Ok(SetupItem {
                 source_name: None,
                 updates,
@@ -2983,6 +3029,7 @@ pub fn preview_client_setup(client_id: &str) -> Result<ClientSetupReview, String
         items,
         gateway_settings: clients::codex_gateway_settings_for_connect(client_id),
         keyring_asked: false,
+        shared_notice,
         backup_dir: clients::backup_dir(client_id)
             .ok_or("Could not resolve backup directory")?
             .display()
@@ -3209,8 +3256,14 @@ pub fn connect_step<T>(quiet: bool, f: impl FnOnce() -> Result<T, String>) -> Re
 /// reported in `keyring_asked`: that ask was the run's one, so the step's Connect is quiet
 /// and a Retry the user chooses may ask again. A dismissed ask does not come back in the
 /// same step.
-pub fn preview_step(client_id: &str, quiet: bool) -> Result<ClientSetupReview, String> {
-    review_step(quiet, || preview_client_setup(client_id))
+pub fn preview_step(
+    client_id: &str,
+    profile: Option<&str>,
+    quiet: bool,
+) -> Result<ClientSetupReview, String> {
+    review_step(quiet, || {
+        preview_client_setup_for_profile(client_id, profile)
+    })
 }
 
 fn review_step(
@@ -3292,7 +3345,48 @@ fn migrate_client_reviewed_inputs_with(
         Option<&str>,
     ) -> Result<SetupVerification, String>,
 ) -> Result<MigrateOutcome, String> {
+    let _path = clients::shared::lock_client(client_id)?;
     let current = read_registry_exact_or_default()?;
+    if clients::setup_revision(client_id)? != revision {
+        return Err(
+            "Client config changed. Review it again before connecting. Config unchanged.".into(),
+        );
+    }
+    let shared = match plan_shared_connect(client_id, &current)? {
+        SharedConnect::Join(group, carrier) => Some(join_shared(
+            client_id,
+            &group,
+            &carrier,
+            &update_registry_on_disk,
+        )?),
+        SharedConnect::Rewrite(group) => {
+            refuse_customized_client(
+                Some(group.carrier_state(&current.client_managed_entries)),
+                force,
+            )?;
+            let _lock = acquire_auth_lock(&format!("client-config:{client_id}"))?;
+            let outcome = group.rewrite(client_id, profile)?;
+            Some(finish_client_stdio_mutation(
+                client_id,
+                outcome,
+                |managed| {
+                    registry::update(|r| {
+                        Ok(apply_client_stdio_update(r, client_id, profile, managed))
+                    })
+                },
+            )?)
+        }
+        SharedConnect::Main => None,
+    };
+    if let Some(result) = shared {
+        return Ok(MigrateOutcome {
+            result,
+            imported: 0,
+            moved: Vec::new(),
+            tools: Vec::new(),
+            servers: Vec::new(),
+        });
+    }
     refuse_customized_client(
         client_gateway_state(&current.client_managed_entries, client_id),
         force,
@@ -3552,18 +3646,26 @@ pub fn connect_client_stdio(
     profile: Option<&str>,
     force: bool,
 ) -> Result<ClientMutationResult, String> {
-    let current = read_registry_exact()?;
+    let current = read_registry_exact_or_default()?;
     let managed = current.client_managed_entries.clone();
-    connect_client_stdio_with(client_id, profile, force, &managed, |managed_entry| {
-        registry::update(|registry| {
-            Ok(apply_client_stdio_update(
-                registry,
-                client_id,
-                profile,
-                managed_entry,
-            ))
-        })
-    })
+    let update = update_registry_on_disk;
+    connect_client_stdio_with(
+        client_id,
+        profile,
+        force,
+        &managed,
+        &update,
+        |managed_entry| {
+            registry::update(|registry| {
+                Ok(apply_client_stdio_update(
+                    registry,
+                    client_id,
+                    profile,
+                    managed_entry,
+                ))
+            })
+        },
+    )
 }
 
 pub(crate) const CLIENT_HTTP_VAULT_SERVER: &str = "__toolport_http_clients__";
@@ -3642,26 +3744,26 @@ pub fn disconnect_client_asking_to_unlock(client_id: &str) -> Result<ClientMutat
 /// it refuses and leaves everything as it was.
 pub(crate) fn disconnect_client_with_unlock(
     client_id: &str,
-    update_registry: impl FnOnce(&dyn Fn(&mut Registry)) -> Result<Registry, String>,
+    update_registry: impl Fn(&dyn Fn(&mut Registry)) -> Result<Registry, String>,
     revoke: impl FnOnce() -> Result<(), String>,
 ) -> Result<ClientMutationResult, String> {
-    let mut update_registry = Some(update_registry);
+    let wrote_registry = std::cell::Cell::new(false);
     let mut revoke = Some(revoke);
     let (first, attempt) = clients::attempt::recorded(|| {
         clients::backup_vault::noninteractive(|| {
-            disconnect_try(client_id, &mut update_registry, &mut revoke)
+            disconnect_try(client_id, &update_registry, &wrote_registry, &mut revoke)
         })
     });
     match first {
         Err(error)
             if clients::backup_vault::is_locked_error(&error)
-                && update_registry.is_some()
+                && !wrote_registry.get()
                 && revoke.is_some() =>
         {
             attempt.undo()?;
             match clients::backup_vault::request_unlock() {
                 clients::backup_vault::Unlock::Open => {
-                    disconnect_try(client_id, &mut update_registry, &mut revoke)
+                    disconnect_try(client_id, &update_registry, &wrote_registry, &mut revoke)
                 }
                 clients::backup_vault::Unlock::StillLocked => Err(unlock_to_disconnect(client_id)),
             }
@@ -3677,18 +3779,19 @@ pub(crate) fn disconnect_client_with_unlock(
 /// refused before the registry write can run again with them.
 fn disconnect_try<U, R>(
     client_id: &str,
-    update_registry: &mut Option<U>,
+    update_registry: &U,
+    wrote_registry: &std::cell::Cell<bool>,
     revoke: &mut Option<R>,
 ) -> Result<ClientMutationResult, String>
 where
-    U: FnOnce(&dyn Fn(&mut Registry)) -> Result<Registry, String>,
+    U: Fn(&dyn Fn(&mut Registry)) -> Result<Registry, String>,
     R: FnOnce() -> Result<(), String>,
 {
     disconnect_client_with(
         client_id,
-        |apply: &dyn Fn(&mut Registry)| match update_registry.take() {
-            Some(update) => update(apply),
-            None => Err("Disconnect already wrote the registry".into()),
+        |apply: &dyn Fn(&mut Registry)| {
+            wrote_registry.set(true);
+            update_registry(apply)
         },
         // The user asked for this delete; it may prompt like any other.
         || match revoke.take() {
@@ -3713,14 +3816,6 @@ fn disconnect_client_with_revocation(
     disconnect_client_with(client_id, update_registry_on_disk, revoke)
 }
 
-fn update_registry_on_disk(apply: &dyn Fn(&mut Registry)) -> Result<Registry, String> {
-    let (registry, ()) = registry::update(|registry| {
-        apply(registry);
-        Ok(())
-    })?;
-    Ok(registry)
-}
-
 /// The one Disconnect path for both shells. `update_registry` persists the
 /// registry change it is handed (GTK writes the file; the Tauri shell also
 /// refreshes its in-memory registry), and a failure there rolls the client
@@ -3729,9 +3824,15 @@ fn update_registry_on_disk(apply: &dyn Fn(&mut Registry)) -> Result<Registry, St
 /// bearer no longer authenticates.
 pub(crate) fn disconnect_client_with(
     client_id: &str,
-    update_registry: impl FnOnce(&dyn Fn(&mut Registry)) -> Result<Registry, String>,
+    update_registry: impl Fn(&dyn Fn(&mut Registry)) -> Result<Registry, String>,
     revoke: impl FnOnce() -> Result<(), String>,
 ) -> Result<ClientMutationResult, String> {
+    let _path = clients::shared::lock_client(client_id)?;
+    if let Some(done) =
+        clients::with_disconnect_read_limit(|| disconnect_shared(client_id, &update_registry))?
+    {
+        return clients::with_disconnect_read_limit(|| finish_shared(done, revoke));
+    }
     let current = read_registry_exact_or_default()?;
     let http_id = format!("client:{client_id}");
     let has_shared_http_token = current
@@ -3765,6 +3866,12 @@ pub(crate) fn disconnect_client_with(
 }
 
 pub fn disconnect_client_stdio(client_id: &str) -> Result<ClientMutationResult, String> {
+    let _path = clients::shared::lock_client(client_id)?;
+    if let Some(done) = disconnect_shared(client_id, &update_registry_on_disk)? {
+        return finish_shared(done, || {
+            crate::secrets::delete_secret(CLIENT_HTTP_VAULT_SERVER, client_id)
+        });
+    }
     let current = read_registry_exact()?;
     let http_id = format!("client:{client_id}");
     let has_shared_http_token = current
@@ -3778,6 +3885,281 @@ pub fn disconnect_client_stdio(client_id: &str) -> Result<ClientMutationResult, 
             Ok(())
         })?;
         Ok(registry)
+    })
+}
+
+/// Applies one change to the registry the calling shell keeps (disk or app state).
+pub(crate) type RegistryUpdate<'a> = &'a dyn Fn(&dyn Fn(&mut Registry)) -> Result<Registry, String>;
+
+pub(crate) fn update_registry_on_disk(change: &dyn Fn(&mut Registry)) -> Result<Registry, String> {
+    registry::update(|registry| {
+        change(registry);
+        Ok(())
+    })
+    .map(|(registry, ())| registry)
+}
+
+fn lock_clients(ids: &[&str]) -> Result<Vec<AuthMutationLock>, String> {
+    let mut ids = ids.to_vec();
+    ids.sort_unstable();
+    ids.dedup();
+    ids.into_iter()
+        .map(|id| acquire_auth_lock(&format!("client-config:{id}")))
+        .collect()
+}
+
+pub(crate) enum SharedConnect {
+    Main,
+    /// Section 6.2: no file write, the client uses the carrier's entry.
+    Join(clients::shared::Group, String),
+    /// The carrier is not the owner: write against the owner's receipt.
+    Rewrite(clients::shared::Group),
+}
+
+pub(crate) fn plan_shared_connect(
+    client_id: &str,
+    current: &Registry,
+) -> Result<SharedConnect, String> {
+    let managed = &current.client_managed_entries;
+    clients::shared::refuse_new_share(client_id, managed)?;
+    let Some(group) = clients::shared::derive(client_id, managed)? else {
+        return Ok(SharedConnect::Main);
+    };
+    let other_owner = group.owner.clone().filter(|owner| owner != client_id);
+    let changed = |member: &str| {
+        let name = clients::shared::name(member);
+        crate::i18n::trf("{owner}'s Toolport entry in {file} was changed or removed. Disconnect or reconnect {owner} first.", &[("owner", &name), ("file", &group.file())])
+    };
+    match group.carrier.clone() {
+        Some(carrier) if carrier != client_id => {
+            if !group.connected.contains(&carrier) {
+                return Err(changed(&carrier));
+            }
+            if group.shared_http {
+                let carrier = clients::shared::name(&carrier);
+                return Err(crate::i18n::trf("{carrier} is connected to this file through Shared HTTP. Toolport can't share that entry yet. Disconnect {carrier} first or connect it with the standard entry.", &[("carrier", &carrier)]));
+            }
+            group.check_owner(client_id)?;
+            Ok(SharedConnect::Join(group, carrier))
+        }
+        Some(carrier) if carrier == client_id && other_owner.is_some() => {
+            group.check_owner(client_id)?;
+            Ok(SharedConnect::Rewrite(group))
+        }
+        _ => match other_owner {
+            Some(owner) if group.connected.is_empty() => Err(changed(&owner)),
+            _ => Ok(SharedConnect::Main),
+        },
+    }
+}
+
+/// The review text for a join (sections 6.2 and 11d).
+fn join_notice(
+    client_id: &str,
+    profile: Option<&str>,
+    carrier: &str,
+    carrier_env_profile: &Option<String>,
+    current: &Registry,
+) -> String {
+    let carrier_name = clients::shared::name(carrier);
+    let mut text = crate::i18n::trf(
+        "Uses the Toolport entry {carrier} added. Both apps use the same access settings.",
+        &[("carrier", &carrier_name)],
+    );
+    let scope = profile.or_else(|| {
+        current
+            .client_scopes
+            .get(client_id)
+            .filter(|scope| !scope.is_empty())
+            .map(String::as_str)
+    });
+    let carrier_scope =
+        clients::resolve_launch_profile(current, Some(carrier), carrier_env_profile);
+    let scope_differs =
+        scope.is_some_and(|scope| Some(current.resolve_profile_id(scope.trim())) != carrier_scope);
+    let mode = |id: &str| current.client_discovery_mode(id).map(str::to_string);
+    let differs = |own: Option<String>, theirs: Option<String>| own.is_some() && own != theirs;
+    if scope_differs || differs(mode(client_id), mode(carrier)) {
+        let scope_id = current.resolve_profile_id(scope.unwrap_or_default().trim());
+        let access = if scope_id == current.default_access_id() {
+            crate::i18n::tr("Default access")
+        } else if scope_id == current.all_access_id() {
+            crate::i18n::tr("All enabled servers")
+        } else {
+            current
+                .profiles
+                .iter()
+                .find(|profile| profile.id == scope_id)
+                .map_or(scope_id, |profile| profile.name.clone())
+        };
+        let discovery = mode(client_id).unwrap_or_else(|| crate::i18n::tr("Auto"));
+        text.push(' ');
+        text.push_str(&crate::i18n::trf("{client}'s own settings (access: {scope}, discovery: {mode}) will be replaced by {carrier}'s, because they share one config file.", &[("client", &clients::shared::name(client_id)), ("scope", &access), ("mode", &discovery), ("carrier", &carrier_name)]));
+    }
+    text
+}
+
+fn join_shared(
+    client_id: &str,
+    group: &clients::shared::Group,
+    carrier: &str,
+    update: RegistryUpdate,
+) -> Result<ClientMutationResult, String> {
+    let _lock = lock_clients(&[client_id])?;
+    let current = read_registry_exact_or_default()?;
+    let carrier_record = current
+        .client_managed_entries
+        .get(carrier)
+        .ok_or("The shared Toolport entry changed. Review the client again.")?;
+    let record = clients::shared::join_record(group, carrier_record);
+    let registry = update(&|registry| {
+        registry.set_client_managed_entry(client_id, record.clone());
+        clients::shared::copy_access(registry, carrier, client_id);
+    })?;
+    let mut outcome = WriteOutcome::unchanged(&group.path);
+    outcome.managed = Some(record);
+    Ok(ClientMutationResult { registry, outcome })
+}
+
+/// What `disconnect_shared` did; `finish_shared` completes it.
+pub(crate) struct SharedDisconnect {
+    result: ClientMutationResult,
+    /// A Shared HTTP row was dropped, so its keychain copy goes too.
+    had_row: bool,
+    /// The receipt owner whose recovery is released after the registry write.
+    release: Option<String>,
+}
+
+/// Sections 6.3 to 6.5: Disconnect while another client shares this client's
+/// file. `None` means main's path applies.
+pub(crate) fn disconnect_shared(
+    client_id: &str,
+    update: RegistryUpdate,
+) -> Result<Option<SharedDisconnect>, String> {
+    let current = read_registry_exact_or_default()?;
+    let Some(group) = clients::shared::derive(client_id, &current.client_managed_entries)? else {
+        return Ok(None);
+    };
+    let others: Vec<String> = group
+        .registered
+        .iter()
+        .filter(|member| *member != client_id)
+        .cloned()
+        .collect();
+    let http_id = format!("client:{client_id}");
+    let had_row = current.http_clients.iter().any(|row| row.id == http_id);
+    let leave = |registry: &mut Registry| {
+        registry.set_client_scope(client_id, None);
+        registry.clear_client_managed_entry(client_id);
+        registry.http_clients.retain(|row| row.id != http_id);
+    };
+    let mut release = None;
+    let result = if others.is_empty() {
+        // Last out, not the owner: restore with the owner's receipt, and
+        // release it only after the registry write (F1 rolls the file back).
+        let Some(owner) = group.owner.clone().filter(|owner| owner != client_id) else {
+            return Ok(None);
+        };
+        let _locks = lock_clients(&[client_id, &owner])?;
+        let managed = current.client_managed_entries.get(&owner);
+        let outcome = group.restore_owner(
+            &owner,
+            managed.or_else(|| current.client_managed_entries.get(client_id)),
+        )?;
+        let result = finish_client_config_mutation(outcome, |_| update(&leave))?;
+        release = Some(owner);
+        result
+    } else {
+        let leave = |registry: &mut Registry| {
+            leave(registry);
+            registry.set_client_discovery(client_id, None);
+        };
+        if group.carrier.as_deref() == Some(client_id) {
+            group.check_owner(client_id)?;
+            handover(client_id, &group, &others, &current, update, &leave)?
+        } else {
+            let _locks = lock_clients(&[client_id])?;
+            ClientMutationResult {
+                registry: update(&leave)?,
+                outcome: WriteOutcome::unchanged(&group.path),
+            }
+        }
+    };
+    Ok(Some(SharedDisconnect {
+        result,
+        had_row,
+        release,
+    }))
+}
+
+/// Release the owner's recovery and the keychain copy of a dropped bearer.
+/// Both run even when one fails, and both results are reported.
+pub(crate) fn finish_shared(
+    done: SharedDisconnect,
+    revoke: impl FnOnce() -> Result<(), String>,
+) -> Result<ClientMutationResult, String> {
+    let mut result = done.result;
+    let finished = done.release.map_or(Ok(Vec::new()), |owner| {
+        clients::finish_uninstall_with_warnings(&owner, &result.outcome)
+    });
+    let revoked = if done.had_row { revoke() } else { Ok(()) }.map_err(|error| {
+        format!("config restored; could not remove the revoked keychain token: {error}")
+    });
+    match (finished, revoked) {
+        (Ok(more), Ok(())) => result.outcome.warnings.extend(more),
+        (Ok(more), Err(keychain)) => {
+            result.outcome.warnings.extend(more);
+            result.outcome.warnings.push(keychain);
+        }
+        (Err(error), Ok(())) => return Err(error),
+        (Err(error), Err(keychain)) => return Err(format!("{error}\n\n{keychain}")),
+    }
+    Ok(result)
+}
+
+/// Section 6.4: copy access to the successor, point the entry at it, then drop
+/// the carrier. A failed last write puts the entry back to the carrier.
+fn handover(
+    client_id: &str,
+    group: &clients::shared::Group,
+    others: &[String],
+    current: &Registry,
+    update: RegistryUpdate,
+    leave: &dyn Fn(&mut Registry),
+) -> Result<ClientMutationResult, String> {
+    let age = |id: &String| {
+        let updated = current
+            .client_managed_entries
+            .get(id)
+            .map_or(0, |r| r.updated_at);
+        (updated, id.clone())
+    };
+    let successor = others
+        .iter()
+        .min_by_key(|id| age(id))
+        .cloned()
+        .ok_or("No client is left on the shared entry")?;
+    let _locks = lock_clients(&[client_id, &successor])?;
+    update(&|registry| clients::shared::copy_access(registry, client_id, &successor))?;
+    let managed = &current.client_managed_entries;
+    let outcome = if group.carrier_state(managed) == GatewayEntryState::Customized {
+        let expected_profile = managed.get(client_id).and_then(|record| {
+            record
+                .env
+                .get(crate::brand::PROFILE)
+                .or_else(|| record.env.get(crate::brand::PROFILE_LEGACY))
+        });
+        group.handover_customized(client_id, &successor, expected_profile.map(String::as_str))?
+    } else {
+        group.rewrite(&successor, group.profile.as_deref())?
+    };
+    finish_client_config_mutation(outcome, |managed| {
+        update(&|registry| {
+            leave(registry);
+            if let Some(managed) = managed.clone() {
+                registry.set_client_managed_entry(&successor, managed);
+            }
+        })
     })
 }
 
@@ -4910,6 +5292,7 @@ mod tests {
                     error: None,
                     claude_profile: None,
                     t3_code: Vec::new(),
+                    shared: None,
                 },
             }
         }
@@ -10839,3 +11222,7 @@ DOCS_TOKEN = "tok"
         assert!(!super::saved_under_name("slack ()", "slack"));
     }
 }
+
+#[cfg(test)]
+#[path = "shared_config_tests.rs"]
+mod shared_config_tests;

@@ -639,11 +639,19 @@ async fn install_gateway(
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .client_managed_entries
             .clone();
+        let update = |change: &dyn Fn(&mut Registry)| {
+            write_registry(state.inner(), |registry| {
+                change(registry);
+                Ok(())
+            })
+            .map(|(registry, ())| registry)
+        };
         crate::registry_controller::connect_client_stdio_with(
             &client_id,
             profile.as_deref(),
             force.unwrap_or(false),
             &managed,
+            &update,
             |managed_entry| {
                 write_registry(state.inner(), |registry| {
                     Ok(crate::registry_controller::apply_client_stdio_update(
@@ -870,10 +878,15 @@ struct MigrateResult {
 async fn preview_client_setup(
     client_id: String,
     quiet: Option<bool>,
+    profile: Option<String>,
 ) -> Result<crate::registry_controller::ClientSetupReview, String> {
     tauri::async_runtime::spawn_blocking(move || {
         // `quiet`: a Connect all step after the keyring stayed locked (see `connect_step`).
-        crate::registry_controller::preview_step(&client_id, quiet.unwrap_or(false))
+        crate::registry_controller::preview_step(
+            &client_id,
+            profile.as_deref(),
+            quiet.unwrap_or(false),
+        )
     })
     .await
     .map_err(|_| "Client review stopped".to_string())?
@@ -5939,6 +5952,7 @@ mod tests {
             error: None,
             claude_profile: None,
             t3_code: Vec::new(),
+            shared: None,
         }
     }
 
