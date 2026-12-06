@@ -8599,6 +8599,33 @@ API_KEY = "synthetic-first-origin"
     }
 
     #[test]
+    fn editor_probe_keeps_an_unmodified_legacy_remote_credential() {
+        crate::secrets::tests::with_isolated_vault(|| {
+            let endpoint = HeaderEndpoint::new();
+            let entry: ServerEntry = serde_json::from_value(serde_json::json!({
+                "id": "legacy-remote-probe", "name": "Legacy remote probe", "transport": "http",
+                "url": endpoint.url, "env": [{"key": "LEGACY_TOKEN", "secret": true}]
+            }))
+            .unwrap();
+            registry::save(&Registry {
+                servers: vec![entry.clone()],
+                ..Default::default()
+            })
+            .unwrap();
+            crate::secrets::set_secret(&entry.id, "LEGACY_TOKEN", "synthetic-legacy-bearer")
+                .unwrap();
+
+            let result =
+                crate::server_runtime::probe_one_with_mode(&entry, Some(&Default::default()));
+            assert!(result.ok, "{result:?}");
+            assert_eq!(
+                endpoint.values("Authorization").first().map(String::as_str),
+                Some("Bearer synthetic-legacy-bearer")
+            );
+        });
+    }
+
+    #[test]
     fn editor_launch_reference_change_updates_the_matching_sync_record() {
         crate::secrets::tests::with_isolated_vault(|| {
             for personal in [false, true] {
