@@ -48,10 +48,6 @@ pub struct SyncState {
     pub error: Option<String>,
     pub sign_in_required: bool,
     pub initialized: bool,
-    /// The last publication the server accepted but stored in a different form
-    /// (for example a URL it normalized). Without it that edit never matches what
-    /// comes back and is sent again on every sync.
-    pub normalized_publication: Option<String>,
 }
 pub fn is_personal(reg: &Registry) -> bool {
     reg.team.as_ref().is_some_and(|t| {
@@ -1747,6 +1743,23 @@ pub fn apply(
     config: &Value,
     version: i64,
 ) -> Result<crate::teams::MergeOutcome, String> {
+    apply_accepted(reg, config, version, None)
+}
+/// Edits carried by one push, by cloud id.
+type Sent = BTreeMap<String, Mutation>;
+/// `accepted` is the version this machine's own push created and the edits it
+/// carried. When `config` is that version, nobody wrote in between, so its
+/// definition of each of those ids is the server's stored form of the edit.
+fn apply_accepted(
+    reg: &mut Registry,
+    config: &Value,
+    version: i64,
+    accepted: Option<&(i64, Sent)>,
+) -> Result<crate::teams::MergeOutcome, String> {
+    let none = Sent::new();
+    let echo = accepted
+        .filter(|(v, _)| *v == version)
+        .map_or(&none, |(_, sent)| sent);
     let remote = index(config)?;
     let mut st = state(reg)?;
     let team_id = reg
@@ -1761,7 +1774,7 @@ pub fn apply(
         .publishing
         .iter()
         .filter(|(id, sent)| {
-            same(remote.get(*id), sent.after.as_ref())
+            echoed(remote.get(*id), id, sent, echo)
                 && st.pending.get(*id) == Some(*sent)
                 && reg.servers.iter().any(|s| {
                     s.id == sent.local_id
@@ -1772,7 +1785,7 @@ pub fn apply(
         })
         .map(|(id, _)| id.clone())
         .collect();
-    acknowledge(reg, &mut st, &remote);
+    acknowledge(reg, &mut st, &remote, echo);
     if !st.initialized {
         crate::local_auth::adopt_personal_sync_routes(reg)?;
         // Bind by explicit identity first, then by a unique display name. Recreating
@@ -1987,6 +2000,13 @@ pub fn apply(
             .iter()
             .find(|s| eligible(s) && original(s) == id)
             .cloned();
+        // The cloud still holds the server's stored form of this machine's own
+        // definition, so there is nothing new to take from it.
+        let own = old.as_ref().is_some_and(|old| {
+            old.unknown_fields.get(STORED_ECHO).is_some_and(|echo| {
+                echo["stored"] == definition(value) && echo["sent"] == definition(&export(old))
+            })
+        });
         if let Some(old) = &old {
             entry.id = old.id.clone();
             let classified = entry.unknown_fields.clone();
@@ -2004,11 +2024,17 @@ pub fn apply(
             ] {
                 entry.unknown_fields.remove(key);
             }
-            if old.url != entry.url {
+            if !own {
+                entry.unknown_fields.remove(STORED_ECHO);
+            }
+            if old.url != entry.url && !own {
                 entry.unknown_fields.remove("importedUrlKey");
             }
             entry.unknown_fields.extend(classified);
             restore_local(&mut entry, old);
+            if own {
+                keep_definition(&mut entry, old)?;
+            }
         } else {
             // A secret argument never syncs. The server still appears here, off,
             // and asks for that value on this machine before it can be enabled.
@@ -2393,7 +2419,10 @@ pub(crate) fn sync(
             applied: None,
         });
     }
-    let mut published_as = None;
+    // The version our own push created. If the fetch after it returns that same
+    // version, nobody else wrote in between and the stored form of each edit we
+    // sent is the server's form of it (it may normalize URLs or drop secrets).
+    let mut accepted = None;
     for attempt in 0..2 {
         // Snapshot the journal and mark the exact publication under the same
         // mutation lock. An undo after this point is recorded as a newer edit.
@@ -2403,15 +2432,15 @@ pub(crate) fn sync(
                     return Ok(None);
                 }
                 let mut st = state(r)?;
-                let merged = prepare_publication(&mut st, &latest.1)?;
+                let prepared = prepare_push(&mut st, &latest.1)?;
                 save(r, &st)?;
-                Ok(Some((merged, st.normalized_publication)))
+                Ok(Some(prepared))
             })
         })?;
-        let Some((merged, normalized)) = prepared else {
+        let Some((merged, sent)) = prepared else {
             break;
         };
-        if merged == latest.1 || normalized.as_deref() == Some(&publication_fingerprint(&merged)) {
+        if merged == latest.1 {
             break;
         }
         match crate::teams::push_personal_config(
@@ -2421,12 +2450,10 @@ pub(crate) fn sync(
             &merged,
             latest.0,
         ) {
-            Ok(crate::teams::PushOutcome::Published(_)) => {
+            Ok(crate::teams::PushOutcome::Published(version)) => {
                 latest =
                     crate::teams::fetch_personal_config(&conn.server_url, &conn.team_id, token)?;
-                if latest.1 != merged {
-                    published_as = Some(publication_fingerprint(&merged));
-                }
+                accepted = Some((version, sent));
                 break;
             }
             Ok(_) => return Err("Finish the sync approval in Your account.".into()),
@@ -2445,11 +2472,8 @@ pub(crate) fn sync(
             if !current(r, conn) {
                 return Ok(None);
             }
-            let out = apply(r, &latest.1, latest.0)?;
+            let out = apply_accepted(r, &latest.1, latest.0, accepted.as_ref())?;
             let mut st = state(r)?;
-            if published_as.is_some() {
-                st.normalized_publication = published_as.clone();
-            }
             mark_synced(r.team.as_ref().ok_or("Sign in to sync first")?, now())?;
             st.error = None;
             st.sign_in_required = false;
@@ -2463,16 +2487,12 @@ pub(crate) fn sync(
         applied: outcome,
     })
 }
-/// Identifies a published config. The merge copies the whole remote config, so
-/// a remote change or a new local edit gives a different fingerprint.
-fn publication_fingerprint(sent: &Value) -> String {
-    use sha2::{Digest, Sha256};
-    Sha256::digest(sent.to_string())
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
-}
+#[cfg(test)]
 fn prepare_publication(st: &mut SyncState, remote: &Value) -> Result<Value, String> {
+    prepare_push(st, remote).map(|(merged, _)| merged)
+}
+/// Returns the config to publish and the edits it carries.
+fn prepare_push(st: &mut SyncState, remote: &Value) -> Result<(Value, Sent), String> {
     let mut errors = BTreeMap::new();
     let ready: BTreeMap<_, _> = st
         .pending
@@ -2493,39 +2513,98 @@ fn prepare_publication(st: &mut SyncState, remote: &Value) -> Result<Value, Stri
     st.conflicts = conflicts.clone();
     // Retain unacknowledged publications from a lost reply until apply repairs
     // them. New ready mutations supersede only their own in-flight entry.
+    let mut sent = Sent::new();
     for (id, m) in ready {
         if !conflicts.contains_key(&id) {
-            st.publishing.insert(id, m);
+            st.publishing.insert(id.clone(), m.clone());
+            sent.insert(id, m);
         }
     }
-    Ok(merged)
+    Ok((merged, sent))
+}
+/// Marks a local row whose cloud copy is the server's stored form of it, so a
+/// later pull keeps the row as written (with any value the server dropped).
+const STORED_ECHO: &str = "personalSyncStoredEcho";
+/// Definition fields a row keeps from this machine while the cloud holds its echo.
+const ECHO_FIELDS: [&str; 13] = [
+    "name",
+    "transport",
+    "command",
+    "args",
+    "launch",
+    "env",
+    "url",
+    "cwd",
+    "disabledTools",
+    "clientCredentials",
+    "requestTimeoutMs",
+    "initializeTimeoutMs",
+    "headerKeys",
+];
+fn keep_definition(entry: &mut ServerEntry, old: &ServerEntry) -> Result<(), String> {
+    let mut row = json!(entry);
+    let local = json!(old);
+    let map = row.as_object_mut().ok_or("Server row is unreadable")?;
+    for key in ECHO_FIELDS {
+        match local.get(key) {
+            Some(v) => map.insert(key.into(), v.clone()),
+            None => map.remove(key),
+        };
+    }
+    *entry = serde_json::from_value(row).map_err(|e| e.to_string())?;
+    Ok(())
+}
+/// Whether `stored` is the cloud's copy of `sent`: equal to it, or the server's
+/// stored form of it when the config is the version our own push of it created.
+fn echoed(stored: Option<&Value>, id: &str, sent: &Mutation, echo: &Sent) -> bool {
+    same(stored, sent.after.as_ref())
+        || (echo.get(id) == Some(sent) && stored.is_some() == sent.after.is_some())
 }
 /// A successful older publication becomes the ancestor of newer edits. This
 /// also repairs a lost PUT response on the next pull without self-conflicting.
-fn acknowledge(reg: &mut Registry, st: &mut SyncState, remote: &BTreeMap<String, Value>) {
+/// An edit in `echo` may have been stored by the server in another form (a URL
+/// normalized, a secret-named field dropped); that form is still acceptance, or
+/// the edit would never match and would be sent again on every sync.
+fn acknowledge(
+    reg: &mut Registry,
+    st: &mut SyncState,
+    remote: &BTreeMap<String, Value>,
+    echo: &Sent,
+) {
     for (id, sent) in st.publishing.clone() {
-        if !same(remote.get(&id), sent.after.as_ref()) {
+        let stored = remote.get(&id);
+        if !echoed(stored, &id, &sent, echo) {
             continue;
         }
         if st.pending.get(&id) == Some(&sent) {
             st.pending.remove(&id);
             st.conflicts.remove(&id);
-            if let Some(after) = &sent.after {
+            if let (Some(after), Some(stored)) = (&sent.after, stored) {
                 if let Some(s) = reg
                     .servers
                     .iter_mut()
                     .find(|s| s.id == sent.local_id && !keep_local(s))
                 {
                     let fields = execution_review_fields(s);
+                    // Consent covers what the cloud now holds and later pulls compare.
                     s.unknown_fields
-                        .insert("syncCommandConsent".into(), command_identity(after));
+                        .insert("syncCommandConsent".into(), command_identity(stored));
                     s.unknown_fields
                         .insert("syncExecutionReview".into(), json!(fields));
+                    if same(Some(stored), Some(after)) {
+                        s.unknown_fields.remove(STORED_ECHO);
+                    } else {
+                        s.unknown_fields.insert(
+                            STORED_ECHO.into(),
+                            json!({"sent": definition(after), "stored": definition(stored)}),
+                        );
+                    }
                 }
             }
         } else if let Some(newer) = st.pending.get_mut(&id) {
             // Do not approve the newer definition or discard its journal entry.
-            newer.before = sent.after.clone();
+            // Its ancestor is what the cloud holds, so it merges without a conflict.
+            newer.before = stored.cloned();
             newer.initial_conflict = false;
             st.conflicts.remove(&id);
         }
@@ -5018,109 +5097,349 @@ mod tests {
         assert!(c.is_empty());
         assert_eq!(merged["servers"][0]["dashboardMetadata"]["keep"], true);
     }
-    #[test]
-    fn an_edit_the_server_stores_normalized_is_not_sent_again_on_every_sync() {
-        use std::sync::{
-            atomic::{AtomicBool, AtomicUsize, Ordering},
-            Arc, Mutex,
-        };
-        let _data = crate::registry::DataDirTestEnv::new("solo-normalized-push");
-        let fixture = tiny_http::Server::http("127.0.0.1:0").unwrap();
-        let url = format!("http://{}", fixture.server_addr());
-        let cloud = Arc::new(Mutex::new((0i64, config(vec![]))));
-        let shared = cloud.clone();
-        let puts = Arc::new(AtomicUsize::new(0));
-        let counted = puts.clone();
-        let stop = Arc::new(AtomicBool::new(false));
-        let done = stop.clone();
-        let handle = std::thread::spawn(move || {
-            while !done.load(Ordering::Acquire) {
-                let Some(mut req) = fixture
-                    .recv_timeout(std::time::Duration::from_millis(100))
-                    .unwrap()
-                else {
-                    continue;
+    /// Stores a pushed config the way the Teams server does: every URL
+    /// re-serialized, credentials in it and secret-named fields dropped.
+    fn store_like_server(value: &mut Value) {
+        match value {
+            Value::Object(map) => {
+                let name = |k: &str| {
+                    k.chars()
+                        .filter(char::is_ascii_alphanumeric)
+                        .collect::<String>()
+                        .to_ascii_lowercase()
                 };
-                let mut state = shared.lock().unwrap();
-                let (code, body) = if req.method() == &tiny_http::Method::Get {
-                    (200, json!({"version":state.0,"config":state.1}))
-                } else {
-                    counted.fetch_add(1, Ordering::AcqRel);
-                    let mut body: Value = serde_json::from_reader(req.as_reader()).unwrap();
-                    if body["base_version"] != state.0 {
-                        (409, json!({"error":"stale"}))
-                    } else {
-                        // Like the Teams server, store every URL re-serialized.
-                        for server in body["config"]["servers"].as_array_mut().unwrap() {
-                            if let Some(raw) = server["url"].as_str() {
-                                server["url"] = json!(url::Url::parse(raw).unwrap().to_string());
-                            }
+                map.retain(|k, _| {
+                    !["apikey", "token", "password", "clientsecret", "privatekey"]
+                        .contains(&name(k).as_str())
+                });
+                for (k, v) in map.iter_mut() {
+                    if let (true, Some(raw)) = (k == "url", v.as_str()) {
+                        let mut u = url::Url::parse(raw).unwrap();
+                        let _ = u.set_username("");
+                        let _ = u.set_password(None);
+                        let kept: Vec<(String, String)> = u
+                            .query_pairs()
+                            .filter(|(k, _)| {
+                                !["key", "token", "code", "sig", "credential", "auth"]
+                                    .iter()
+                                    .any(|n| name(k).contains(n))
+                            })
+                            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                            .collect();
+                        if kept.is_empty() {
+                            u.set_query(None);
+                        } else {
+                            u.query_pairs_mut().clear().extend_pairs(&kept);
                         }
-                        state.0 += 1;
-                        state.1 = body["config"].clone();
-                        (200, json!({"version":state.0}))
+                        *v = json!(u.to_string());
                     }
-                };
-                req.respond(
-                    tiny_http::Response::from_string(body.to_string())
-                        .with_status_code(code)
-                        .with_header(
-                            tiny_http::Header::from_bytes("content-type", "application/json")
-                                .unwrap(),
-                        ),
-                )
-                .unwrap();
+                    store_like_server(v);
+                }
             }
-        });
-        let sync_once = |r: &mut Registry| {
+            Value::Array(rows) => rows.iter_mut().for_each(store_like_server),
+            _ => {}
+        }
+    }
+    /// A personal sync server over HTTP that stores configs like the real one.
+    struct NormalizingCloud {
+        url: String,
+        cloud: std::sync::Arc<std::sync::Mutex<(i64, Value)>>,
+        puts: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        /// A server row another device writes right after the next accepted push.
+        intrude: std::sync::Arc<std::sync::Mutex<Option<Value>>>,
+        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+    impl NormalizingCloud {
+        fn start(version: i64, initial: Value) -> Self {
+            use std::sync::{
+                atomic::{AtomicBool, AtomicUsize, Ordering},
+                Arc, Mutex,
+            };
+            let fixture = tiny_http::Server::http("127.0.0.1:0").unwrap();
+            let url = format!("http://{}", fixture.server_addr());
+            let cloud = Arc::new(Mutex::new((version, initial)));
+            let puts = Arc::new(AtomicUsize::new(0));
+            let intrude: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
+            let stop = Arc::new(AtomicBool::new(false));
+            let (shared, counted, other, done) =
+                (cloud.clone(), puts.clone(), intrude.clone(), stop.clone());
+            let handle = std::thread::spawn(move || {
+                while !done.load(Ordering::Acquire) {
+                    let Some(mut req) = fixture
+                        .recv_timeout(std::time::Duration::from_millis(100))
+                        .unwrap()
+                    else {
+                        continue;
+                    };
+                    let mut state = shared.lock().unwrap();
+                    let (code, body) = if req.method() == &tiny_http::Method::Get {
+                        (200, json!({"version":state.0,"config":state.1}))
+                    } else {
+                        counted.fetch_add(1, Ordering::AcqRel);
+                        let mut body: Value = serde_json::from_reader(req.as_reader()).unwrap();
+                        if body["base_version"] != state.0 {
+                            (409, json!({"error":"stale"}))
+                        } else {
+                            store_like_server(&mut body["config"]);
+                            state.0 += 1;
+                            state.1 = body["config"].clone();
+                            let version = state.0;
+                            if let Some(row) = other.lock().unwrap().take() {
+                                let rows = state.1["servers"].as_array_mut().unwrap();
+                                rows.retain(|r| r["id"] != row["id"]);
+                                rows.push(row);
+                                state.0 += 1;
+                            }
+                            (200, json!({"version":version}))
+                        }
+                    };
+                    req.respond(
+                        tiny_http::Response::from_string(body.to_string())
+                            .with_status_code(code)
+                            .with_header(
+                                tiny_http::Header::from_bytes("content-type", "application/json")
+                                    .unwrap(),
+                            ),
+                    )
+                    .unwrap();
+                }
+            });
+            Self {
+                url,
+                cloud,
+                puts,
+                intrude,
+                stop,
+                handle: Some(handle),
+            }
+        }
+        fn puts(&self) -> usize {
+            self.puts.load(std::sync::atomic::Ordering::Acquire)
+        }
+        fn server(&self, id: &str) -> Value {
+            let cloud = self.cloud.lock().unwrap();
+            cloud.1["servers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|s| s["id"] == id)
+                .cloned()
+                .unwrap_or(Value::Null)
+        }
+        fn version(&self) -> i64 {
+            self.cloud.lock().unwrap().0
+        }
+        /// A signed-in machine that has pulled the current cloud config.
+        fn machine(&self) -> Registry {
+            let mut r = machine();
+            r.team.as_mut().unwrap().server_url = self.url.clone();
+            self.sync(&mut r);
+            r
+        }
+        fn sync(&self, r: &mut Registry) {
             crate::registry::save(r).unwrap();
             let conn = r.team.clone().unwrap();
             sync(&conn, "fixture").unwrap();
             *r = crate::registry::load().unwrap();
-        };
-        let mut a = machine();
-        a.team.as_mut().unwrap().server_url = url.clone();
-        sync_once(&mut a);
-        let before = a.clone();
-        let mut docs = http("docs");
-        docs["url"] = json!("https://docs.example.com");
-        a.servers.push(local(docs));
-        record(&before, &mut a).unwrap();
-        let mut st = state(&a).unwrap();
-        st.pending.get_mut("docs").unwrap().at = 0;
-        save(&mut a, &st).unwrap();
-        sync_once(&mut a);
-        assert_eq!(puts.load(Ordering::Acquire), 1);
-        assert_eq!(
-            cloud.lock().unwrap().1["servers"][0]["url"],
-            "https://docs.example.com/"
-        );
-        // The stored form differs from the edit, so the next sync calls it a
-        // conflict. Keeping this machine's version publishes it once more.
-        sync_once(&mut a);
+        }
+    }
+    impl Drop for NormalizingCloud {
+        fn drop(&mut self) {
+            self.stop.store(true, std::sync::atomic::Ordering::Release);
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+    /// Records a local edit and makes it ready to publish now.
+    fn edit_now(r: &mut Registry, change: impl FnOnce(&mut Registry)) {
+        let before = r.clone();
+        change(r);
+        record(&before, r).unwrap();
+        let mut st = state(r).unwrap();
+        for m in st.pending.values_mut() {
+            m.at = 0;
+        }
+        save(r, &st).unwrap();
+    }
+    fn row<'a>(r: &'a Registry, id: &str) -> &'a ServerEntry {
+        r.servers.iter().find(|s| s.id == id).unwrap()
+    }
+    fn set_url(r: &mut Registry, id: &str, url: &str) {
+        r.servers.iter_mut().find(|s| s.id == id).unwrap().url = Some(url.into());
+    }
+    #[test]
+    fn keeping_mine_after_the_server_normalizes_an_edit_does_not_push_again() {
+        let _data = crate::registry::DataDirTestEnv::new("solo-normalized-keep-mine");
+        let cloud = NormalizingCloud::start(0, config(vec![]));
+        let mut a = cloud.machine();
+        // Another device writes right after the push, so it is not seen as
+        // accepted and the stored form comes back as a conflict.
+        *cloud.intrude.lock().unwrap() = Some(http("other"));
+        edit_now(&mut a, |r| {
+            let mut docs = http("docs");
+            docs["url"] = json!("https://docs.example.com");
+            r.servers.push(local(docs));
+        });
+        cloud.sync(&mut a);
+        assert_eq!(cloud.puts(), 1);
+        assert_eq!(cloud.server("docs")["url"], "https://docs.example.com/");
+        cloud.sync(&mut a);
         let expected = state(&a).unwrap().conflicts["docs"].clone();
         resolve_conflict("docs", &conflict_version(&expected), true).unwrap();
         a = crate::registry::load().unwrap();
-        sync_once(&mut a);
-        let published = puts.load(Ordering::Acquire);
-        let version = cloud.lock().unwrap().0;
+        cloud.sync(&mut a);
+        assert_eq!(cloud.puts(), 2);
+        let version = cloud.version();
         for _ in 0..3 {
-            sync_once(&mut a);
+            cloud.sync(&mut a);
         }
-        assert_eq!(puts.load(Ordering::Acquire), published);
-        assert_eq!(cloud.lock().unwrap().0, version);
-        // A real edit after that is still published.
-        let before = a.clone();
-        a.servers.iter_mut().find(|s| s.id == "docs").unwrap().name = "Docs".into();
-        record(&before, &mut a).unwrap();
-        let mut st = state(&a).unwrap();
-        st.pending.get_mut("docs").unwrap().at = 0;
+        assert_eq!(cloud.puts(), 2);
+        assert_eq!(cloud.version(), version);
+        let st = state(&a).unwrap();
+        assert!(st.pending.is_empty() && st.publishing.is_empty());
+        assert!(st.conflicts.is_empty());
+        assert_eq!(st.baseline["docs"]["url"], "https://docs.example.com/");
+    }
+    #[test]
+    fn an_edit_back_to_an_earlier_normalized_definition_is_still_published() {
+        let _data = crate::registry::DataDirTestEnv::new("solo-normalized-edit-back");
+        let cloud = NormalizingCloud::start(0, config(vec![]));
+        let mut a = cloud.machine();
+        edit_now(&mut a, |r| {
+            let mut docs = http("docs");
+            docs["url"] = json!("https://docs.example.com");
+            r.servers.push(local(docs));
+        });
+        cloud.sync(&mut a);
+        assert_eq!(cloud.puts(), 1);
+        assert!(state(&a).unwrap().pending.is_empty());
+        edit_now(&mut a, |r| set_url(r, "docs", "https://two.example.com/"));
+        cloud.sync(&mut a);
+        assert_eq!(cloud.puts(), 2);
+        assert_eq!(cloud.server("docs")["url"], "https://two.example.com/");
+        edit_now(&mut a, |r| set_url(r, "docs", "https://docs.example.com"));
+        cloud.sync(&mut a);
+        assert_eq!(cloud.puts(), 3);
+        assert_eq!(cloud.server("docs")["url"], "https://docs.example.com/");
+        cloud.sync(&mut a);
+        assert_eq!(cloud.puts(), 3);
+        let st = state(&a).unwrap();
+        assert!(st.pending.is_empty() && st.conflicts.is_empty());
+    }
+    #[test]
+    fn an_install_stuck_resending_a_normalized_edit_heals_after_one_push() {
+        let _data = crate::registry::DataDirTestEnv::new("solo-normalized-stuck");
+        let mut stored = http("docs");
+        stored["url"] = json!("https://docs.example.com/");
+        let cloud = NormalizingCloud::start(7, config(vec![stored.clone()]));
+        // The state "keep mine" leaves behind: the edit's base is the stored
+        // form, so before this fix every sync merged and pushed it again.
+        let mut a = machine();
+        a.team.as_mut().unwrap().server_url = cloud.url.clone();
+        a.team.as_mut().unwrap().last_version = 7;
+        let mut docs = http("docs");
+        docs["url"] = json!("https://docs.example.com");
+        a.servers.push(local(docs));
+        let sent = Mutation {
+            local_id: "docs".into(),
+            before: Some(stored.clone()),
+            after: Some(export(row(&a, "docs"))),
+            at: 0,
+            initial_conflict: false,
+        };
+        let st = SyncState {
+            initialized: true,
+            baseline: BTreeMap::from([("docs".into(), stored)]),
+            pending: BTreeMap::from([("docs".into(), sent.clone())]),
+            publishing: BTreeMap::from([("docs".into(), sent)]),
+            ..Default::default()
+        };
         save(&mut a, &st).unwrap();
-        sync_once(&mut a);
-        assert_eq!(puts.load(Ordering::Acquire), published + 1);
-        assert_eq!(cloud.lock().unwrap().1["servers"][0]["name"], "Docs");
-        stop.store(true, Ordering::Release);
-        handle.join().unwrap();
+        cloud.sync(&mut a);
+        assert_eq!(cloud.puts(), 1);
+        for _ in 0..3 {
+            cloud.sync(&mut a);
+        }
+        assert_eq!(cloud.puts(), 1);
+        let st = state(&a).unwrap();
+        assert!(st.pending.is_empty() && st.publishing.is_empty());
+        assert!(st.conflicts.is_empty());
+    }
+    #[test]
+    fn a_write_between_the_push_and_the_fetch_is_not_taken_as_acceptance() {
+        let _data = crate::registry::DataDirTestEnv::new("solo-normalized-concurrent");
+        let cloud = NormalizingCloud::start(0, config(vec![]));
+        let mut a = cloud.machine();
+        let mut theirs = http("docs");
+        theirs["url"] = json!("https://theirs.example.com/");
+        *cloud.intrude.lock().unwrap() = Some(theirs);
+        edit_now(&mut a, |r| {
+            let mut docs = http("docs");
+            docs["url"] = json!("https://docs.example.com");
+            r.servers.push(local(docs));
+        });
+        cloud.sync(&mut a);
+        assert_eq!(cloud.puts(), 1);
+        assert_eq!(cloud.server("docs")["url"], "https://theirs.example.com/");
+        let st = state(&a).unwrap();
+        assert!(st.pending.contains_key("docs"));
+        assert_eq!(
+            row(&a, "docs").url.as_deref(),
+            Some("https://docs.example.com")
+        );
+        cloud.sync(&mut a);
+        assert_eq!(cloud.puts(), 1);
+        assert_eq!(
+            state(&a).unwrap().conflicts["docs"]["url"],
+            "https://theirs.example.com/"
+        );
+    }
+    #[test]
+    fn values_the_server_drops_stay_local_and_do_not_push_again() {
+        let _data = crate::registry::DataDirTestEnv::new("solo-normalized-secrets");
+        let cloud = NormalizingCloud::start(0, config(vec![]));
+        let mut a = cloud.machine();
+        let url = "https://vault.example.com/mcp?sig=abc&region=us";
+        edit_now(&mut a, |r| {
+            let mut vault = http("vault");
+            vault["url"] = json!(url);
+            vault["clientCredentials"] = json!({"clientId":"cid","apiKey":"local-only"});
+            r.servers.push(local(vault));
+        });
+        let kept = |r: &Registry| {
+            let row = json!(row(r, "vault"));
+            assert_eq!(row["url"], url);
+            assert_eq!(row["clientCredentials"]["apiKey"], "local-only");
+        };
+        cloud.sync(&mut a);
+        assert_eq!(cloud.puts(), 1);
+        let stored = cloud.server("vault");
+        assert_eq!(stored["url"], "https://vault.example.com/mcp?region=us");
+        assert!(stored["clientCredentials"].get("apiKey").is_none());
+        assert_eq!(stored["clientCredentials"]["clientId"], "cid");
+        kept(&a);
+        for _ in 0..3 {
+            cloud.sync(&mut a);
+        }
+        assert_eq!(cloud.puts(), 1);
+        kept(&a);
+        assert!(state(&a).unwrap().pending.is_empty());
+        // Each edit that sends the dropped values again is one push, not a loop.
+        for name in ["Vault", "Vault 2"] {
+            edit_now(&mut a, |r| {
+                r.servers.iter_mut().find(|s| s.id == "vault").unwrap().name = name.into();
+            });
+            let before = cloud.puts();
+            for _ in 0..3 {
+                cloud.sync(&mut a);
+            }
+            assert_eq!(cloud.puts(), before + 1);
+            assert_eq!(cloud.server("vault")["name"], name);
+            kept(&a);
+            assert!(state(&a).unwrap().pending.is_empty());
+        }
     }
     #[test]
     fn two_machine_http_fixture_covers_delivery_retry_conflict_and_secret_boundary() {
