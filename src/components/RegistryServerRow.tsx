@@ -561,6 +561,7 @@ export function RegistryServerRow({
           onClose={closeDialog}
           onSaved={onRegistryChange}
           editId={dialog === "edit" ? server.id : undefined}
+          secretsGeneration={registry?.secretsGeneration ?? 0}
           initial={dialog === "edit" ? server : { ...server, name: duplicateName }}
           existingNames={registry?.servers.map((s) => s.name) ?? []}
         />
@@ -822,6 +823,7 @@ export function RegistryServerRow({
                     <ServerDialog
                       onSaved={onRegistryChange}
                       editId={server.id}
+                      secretsGeneration={registry?.secretsGeneration ?? 0}
                       initial={server}
                       existingNames={registry?.servers.map((s) => s.name) ?? []}
                       trigger={

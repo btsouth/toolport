@@ -163,6 +163,10 @@
   "{value1}saved": "{value1}guardado",
   "{value1}Team": "{value1}Equipo",
   "{value1}vaulted": "{value1}guardado en la bóveda",
+  "Enter a value, or leave it in the keychain.": "Introduce un valor o déjalo en el llavero.",
+  "Give this variable a name, or remove it.": "Ponle un nombre a esta variable o elimínala.",
+  "This name is already used by a secret argument. Choose another name.": "Este nombre ya lo usa un argumento secreto. Elige otro nombre.",
+  "Credentials changed while this editor was open. Nothing was saved. Reopen the editor and review your changes.": "Las credenciales cambiaron mientras el editor estaba abierto. No se guardó nada. Vuelve a abrir el editor y revisa tus cambios.",
   "•••• (saved)": "•••• (guardado)",
   "•••••••• (saved)": "•••••••• (guardado)",
   "•••••••• (set)": "•••••••• (configurado)",
@@ -826,7 +830,6 @@
   "Saved {input}": "Guardado {input}",
   "Saved {name}": "Guardado {name}",
   "Saved {value1}": "Guardado {value1}",
-  "Saved {value2}, but couldn't save: {value3}": "Guardado {value2}, pero no se pudo guardar: {value3}",
   "Saved auth token": "Token de autenticación guardado",
   "Saved client credentials": "Credenciales de cliente guardadas",
   "Saving…": "Guardando…",
@@ -1138,6 +1141,5 @@
   "{value0} tool-change records": "{value0} registros de cambio de herramientas",
   "Safety is Off.": "La seguridad está desactivada.",
   "Toolport records tool changes but does not block them.": "Toolport registra los cambios de herramientas, pero no los bloquea.",
-  "Toolport is capturing this tool's new definition. It stays blocked until then.": "Toolport está capturando la nueva definición de esta herramienta. Seguirá bloqueada hasta entonces.",
-  "A saved credential can't be renamed. Remove it and add a new one with the name you want.": "Una credencial guardada no se puede renombrar. Quítela y agregue una nueva con el nombre que quiera."
+  "Toolport is capturing this tool's new definition. It stays blocked until then.": "Toolport está capturando la nueva definición de esta herramienta. Seguirá bloqueada hasta entonces."
 }

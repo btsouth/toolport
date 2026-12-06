@@ -163,6 +163,10 @@
   "{value1}saved": "{value1}저장됨",
   "{value1}Team": "{value1}팀",
   "{value1}vaulted": "{value1}보관됨",
+  "Enter a value, or leave it in the keychain.": "값을 입력하거나 키체인에 그대로 두세요.",
+  "Give this variable a name, or remove it.": "이 변수에 이름을 지정하거나 삭제하세요.",
+  "This name is already used by a secret argument. Choose another name.": "이 이름은 이미 비밀 인수에서 사용 중입니다. 다른 이름을 선택하세요.",
+  "Credentials changed while this editor was open. Nothing was saved. Reopen the editor and review your changes.": "편집기가 열려 있는 동안 자격 증명이 변경되었습니다. 아무것도 저장되지 않았습니다. 편집기를 다시 열고 변경 사항을 확인하세요.",
   "•••• (saved)": "•••• (저장됨)",
   "•••••••• (saved)": "••••••••(저장됨)",
   "•••••••• (set)": "••••••••(설정됨)",
@@ -826,7 +830,6 @@
   "Saved {input}": "저장됨 {input}",
   "Saved {name}": "저장됨 {name}",
   "Saved {value1}": "저장됨 {value1}",
-  "Saved {value2}, but couldn't save: {value3}": "{value2}을 저장했지만 저장할 수 없음: {value3}",
   "Saved auth token": "저장된 인증 토큰",
   "Saved client credentials": "저장된 클라이언트 자격 증명",
   "Saving…": "저장 중…",
@@ -1138,6 +1141,5 @@
   "{value0} tool-change records": "도구 변경 기록 {value0}개",
   "Safety is Off.": "안전이 꺼져 있습니다.",
   "Toolport records tool changes but does not block them.": "Toolport는 도구 변경을 기록하지만 차단하지 않습니다.",
-  "Toolport is capturing this tool's new definition. It stays blocked until then.": "Toolport가 이 도구의 새 정의를 캡처하고 있습니다. 그때까지 차단된 상태로 유지됩니다.",
-  "A saved credential can't be renamed. Remove it and add a new one with the name you want.": "저장된 자격증명은 이름을 바꿀 수 없습니다. 제거한 다음 원하는 이름으로 새로 추가하세요."
+  "Toolport is capturing this tool's new definition. It stays blocked until then.": "Toolport가 이 도구의 새 정의를 캡처하고 있습니다. 그때까지 차단된 상태로 유지됩니다."
 }

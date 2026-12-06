@@ -3,6 +3,7 @@
 //! The gateway owns long-lived downstream connections. Desktop shells use this
 //! module for explicit user-driven tests and playground operations only.
 
+use std::collections::BTreeSet;
 use std::time::Duration;
 
 use crate::downstream::{resolve_root_token, DownstreamServer, StdioTransport};
@@ -87,13 +88,14 @@ fn env_key_required(server: &ServerEntry, key: &str) -> bool {
         .is_none_or(|launch| launch.required_env.iter().any(|required| required == key))
 }
 
-fn missing_secret(server: &ServerEntry) -> bool {
+fn missing_secret_with(server: &ServerEntry, cleared: Option<&BTreeSet<String>>) -> bool {
     server.env.iter().any(|entry| {
         entry.secret
             && env_key_required(server, &entry.key)
             && entry.value.is_none()
             && !entry.unknown_fields.contains_key("source")
-            && matches!(secrets::get_secret_result(&server.id, &entry.key), Ok(None))
+            && (cleared.is_some_and(|keys| keys.contains(&entry.key))
+                || matches!(secrets::get_secret_result(&server.id, &entry.key), Ok(None)))
     })
 }
 
@@ -134,18 +136,24 @@ fn environment_for_probe_with(
 }
 
 pub fn connect_server(server: &ServerEntry) -> Result<DownstreamServer, String> {
-    connect_server_classified(server, false).map_err(|error| error.to_string())
+    connect_server_classified(server, None).map_err(|error| error.to_string())
 }
 
 fn connect_server_classified(
     server: &ServerEntry,
-    editor_probe: bool,
+    cleared: Option<&BTreeSet<String>>,
 ) -> Result<DownstreamServer, crate::call_failure::CallFailure> {
     if let Some(command) = &server.command {
         let resolved_server =
             crate::secret_refs::resolve_server(server).map_err(|e| e.to_string())?;
         let server = &resolved_server;
-        let env = environment_for_probe_with(server, secrets::get_secret_result)?;
+        let env = environment_for_probe_with(server, |id, key| {
+            if cleared.is_some_and(|keys| keys.contains(key)) {
+                Ok(None)
+            } else {
+                secrets::get_secret_result(id, key)
+            }
+        })?;
         let cwd = server
             .cwd
             .as_deref()
@@ -171,8 +179,8 @@ fn connect_server_classified(
             crate::call_failure::CallFailure::new(error.kind, resolved.redact(error.detail))
         })
     } else if server.url.is_some() {
-        if editor_probe {
-            remote::connect_remote_for_editor_probe(server)
+        if let Some(cleared) = cleared {
+            remote::connect_remote_for_editor_probe(server, cleared)
         } else {
             remote::connect_remote_classified(server, None, None, None, None)
         }
@@ -182,11 +190,14 @@ fn connect_server_classified(
 }
 
 pub fn probe_one(server: &ServerEntry) -> ProbeResult {
-    probe_one_with_mode(server, false)
+    probe_one_with_mode(server, None)
 }
 
-pub(crate) fn probe_one_with_mode(server: &ServerEntry, editor_probe: bool) -> ProbeResult {
-    match connect_server_classified(server, editor_probe) {
+pub(crate) fn probe_one_with_mode(
+    server: &ServerEntry,
+    cleared: Option<&BTreeSet<String>>,
+) -> ProbeResult {
+    match connect_server_classified(server, cleared) {
         Ok(connection) => ProbeResult {
             server_id: server.id.clone(),
             ok: true,
@@ -197,12 +208,16 @@ pub(crate) fn probe_one_with_mode(server: &ServerEntry, editor_probe: bool) -> P
             auth_target: None,
             keyring_locked: false,
         },
-        Err(error) => failed_probe(server, error),
+        Err(error) => failed_probe(server, error, cleared),
     }
 }
 
-fn failed_probe(server: &ServerEntry, error: crate::call_failure::CallFailure) -> ProbeResult {
-    let missing_credential = missing_secret(server);
+fn failed_probe(
+    server: &ServerEntry,
+    error: crate::call_failure::CallFailure,
+    cleared: Option<&BTreeSet<String>>,
+) -> ProbeResult {
+    let missing_credential = missing_secret_with(server, cleared);
     let typed_auth = match error.kind {
         crate::call_failure::CallFailureKind::Auth { target } => Some(target),
         _ => None,
@@ -250,15 +265,18 @@ fn probe_timeout(server: &ServerEntry) -> Duration {
 }
 
 pub fn probe_one_bounded(server: &ServerEntry) -> ProbeResult {
-    probe_one_bounded_with_mode(server, false)
+    probe_one_bounded_with_mode(server, None)
 }
 
 #[cfg(feature = "gtk-desktop")]
-pub(crate) fn probe_editor_bounded(server: &ServerEntry) -> ProbeResult {
-    probe_one_bounded_with_mode(server, true)
+pub(crate) fn probe_editor_bounded(server: &ServerEntry, cleared: BTreeSet<String>) -> ProbeResult {
+    probe_one_bounded_with_mode(server, Some(cleared))
 }
 
-fn probe_one_bounded_with_mode(server: &ServerEntry, editor_probe: bool) -> ProbeResult {
+fn probe_one_bounded_with_mode(
+    server: &ServerEntry,
+    cleared: Option<BTreeSet<String>>,
+) -> ProbeResult {
     let (sender, receiver) = std::sync::mpsc::channel();
     let server_for_probe = server.clone();
     // The keyring gates are per thread: a caller that may not ask to unlock (a quiet
@@ -267,7 +285,7 @@ fn probe_one_bounded_with_mode(server: &ServerEntry, editor_probe: bool) -> Prob
     let noninteractive = crate::clients::backup_vault::is_noninteractive();
     let quiet = crate::secrets::prompts_blocked();
     std::thread::spawn(move || {
-        let probe = || probe_one_with_mode(&server_for_probe, editor_probe);
+        let probe = || probe_one_with_mode(&server_for_probe, cleared.as_ref());
         let result = if noninteractive {
             crate::clients::backup_vault::noninteractive(probe)
         } else if quiet {
@@ -725,13 +743,17 @@ mod tests {
                 "Server failed",
             ),
         ] {
-            let result = failed_probe(&endpoint, CallFailure::new(kind.clone(), detail));
+            let result = failed_probe(&endpoint, CallFailure::new(kind.clone(), detail), None);
             assert!(!result.auth_required);
             assert_eq!(result.auth_target, None);
             assert_eq!(result.failure, Some(kind));
             assert_eq!(result.failure_label(), label);
         }
-        let fallback = failed_probe(&endpoint, CallFailure::new(K::Internal, "unauthorized"));
+        let fallback = failed_probe(
+            &endpoint,
+            CallFailure::new(K::Internal, "unauthorized"),
+            None,
+        );
         assert!(fallback.auth_required);
         assert_eq!(fallback.auth_target, Some(AuthTarget::Endpoint));
         let scope = failed_probe(
@@ -742,6 +764,7 @@ mod tests {
                 },
                 "401 unauthorized",
             ),
+            None,
         );
         assert_eq!(scope.failure_label(), "Permission required");
         assert_eq!(scope.auth_target, Some(AuthTarget::Scope));

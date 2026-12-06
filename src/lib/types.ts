@@ -707,6 +707,7 @@ export interface ToolOverride {
 }
 
 export interface Registry {
+  secretsGeneration?: number;
   version: number;
   servers: ServerEntry[];
   profiles: Profile[];

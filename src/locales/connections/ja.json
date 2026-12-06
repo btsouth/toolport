@@ -163,6 +163,10 @@
   "{value1}saved": "{value1}保存しました",
   "{value1}Team": "{value1}チーム",
   "{value1}vaulted": "{value1}保管済み",
+  "Enter a value, or leave it in the keychain.": "値を入力するか、キーチェーンに残してください。",
+  "Give this variable a name, or remove it.": "この変数に名前を付けるか、削除してください。",
+  "This name is already used by a secret argument. Choose another name.": "この名前はすでにシークレット引数で使用されています。別の名前を選んでください。",
+  "Credentials changed while this editor was open. Nothing was saved. Reopen the editor and review your changes.": "エディターを開いている間に認証情報が変更されました。変更は保存されていません。エディターを開き直し、変更内容を確認してください。",
   "•••• (saved)": "••••（保存済み）",
   "•••••••• (saved)": "••••••••（保存済み）",
   "•••••••• (set)": "••••••••（セット）",
@@ -826,7 +830,6 @@
   "Saved {input}": "保存しました {input}",
   "Saved {name}": "保存しました {name}",
   "Saved {value1}": "保存しました {value1}",
-  "Saved {value2}, but couldn't save: {value3}": "{value2} は保存されましたが、保存できませんでした: {value3}",
   "Saved auth token": "保存された認証トークン",
   "Saved client credentials": "保存されたクライアント認証情報",
   "Saving…": "保存中…",
@@ -1138,6 +1141,5 @@
   "{value0} tool-change records": "ツール変更記録{value0}件",
   "Safety is Off.": "安全性はオフです。",
   "Toolport records tool changes but does not block them.": "Toolport はツールの変更を記録しますが、ブロックはしません。",
-  "Toolport is capturing this tool's new definition. It stays blocked until then.": "Toolport はこのツールの新しい定義を取得しています。それまではブロックされたままです。",
-  "A saved credential can't be renamed. Remove it and add a new one with the name you want.": "保存済みの認証情報は名前を変更できません。削除してから、使いたい名前で新しく追加してください。"
+  "Toolport is capturing this tool's new definition. It stays blocked until then.": "Toolport はこのツールの新しい定義を取得しています。それまではブロックされたままです。"
 }

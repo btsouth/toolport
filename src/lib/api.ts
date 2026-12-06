@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import type { EditorSnapshot } from "./secretKeyChanges";
 import { listen } from "@tauri-apps/api/event";
 import type {
   AuditEntry,
@@ -154,8 +155,11 @@ export function probeServers(interactive = false): Promise<ProbeResult[]> {
 
 /** Connect to a (possibly unsaved) server entry to verify it works before
  * saving. Typed secret values ride in on `entry.env`; nothing is persisted. */
-export function testServer(entry: ServerEntry): Promise<ProbeResult> {
-  return invoke<ProbeResult>("test_server", { entry });
+export function testServer(
+  entry: ServerEntry,
+  snapshot?: EditorSnapshot,
+): Promise<ProbeResult> {
+  return invoke<ProbeResult>("test_server", { entry, snapshot });
 }
 
 /** Test a saved server from its saved definition, bounded by the probe timeout
@@ -1137,8 +1141,11 @@ export function addCatalogServer(entry: CatalogEntry): Promise<Registry> {
   return addServer(server);
 }
 
-export function updateServer(entry: ServerEntry): Promise<Registry> {
-  return invoke<Registry>("update_server", { entry });
+export function updateServer(
+  entry: ServerEntry,
+  snapshot: EditorSnapshot,
+): Promise<Registry> {
+  return invoke<Registry>("update_server", { entry, snapshot });
 }
 
 export function removeServer(id: string): Promise<Registry> {
