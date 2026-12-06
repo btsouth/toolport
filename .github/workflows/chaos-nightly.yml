@@ -31,32 +31,24 @@ jobs:
         with:
           persist-credentials: false
 
+      - if: matrix.os == 'windows-latest'
+        uses: ./.github/actions/win-defender-exclude
+
       - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable
 
       - name: Cache Rust dependencies
-        uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: src-tauri
+          prefix-key: v1-rust
           key: ci-chaos-nightly
           cache-bin: "false"
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       # `cargo test` has no glob for `--test`, so each chaos binary is named.
-      - name: Chaos suite (macOS)
-        if: matrix.os == 'macos-latest'
-        run: |
-          for test in chaos_concurrency chaos_env_allowlist chaos_faulty_servers chaos_process_kill chaos_registry; do
-            cargo test --manifest-path src-tauri/Cargo.toml --no-default-features --features test-support,search-static --test "$test"
-          done
-
-      - name: Chaos suite (Windows)
-        if: matrix.os == 'windows-latest'
-        shell: pwsh
-        run: |
-          foreach ($test in @(
-            "chaos_concurrency", "chaos_env_allowlist", "chaos_faulty_servers",
-            "chaos_process_kill", "chaos_registry"
-          )) {
-            cargo test --manifest-path src-tauri/Cargo.toml --no-default-features --features test-support,search-static --test $test
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          }
+      - name: Chaos suite
+        run: >-
+          cargo test --manifest-path src-tauri/Cargo.toml --no-default-features
+          --features test-support,search-static
+          --test chaos_concurrency --test chaos_env_allowlist
+          --test chaos_faulty_servers --test chaos_process_kill --test chaos_registry

@@ -72,7 +72,7 @@ gtk-desktop = ["cli", "dep:gtk", "dep:adw", "dep:image", "dep:ksni", "dep:future
 # to make the lib name unique and wouldn't conflict with the bin name.
 # This seems to be only an issue on Windows, see https://github.com/rust-lang/cargo/issues/8519
 name = "conduit_lib"
-crate-type = ["staticlib", "cdylib", "rlib"]
+crate-type = ["rlib"]
 
 [dev-dependencies.tokio]
 version = "1"
@@ -263,3 +263,42 @@ opt-level = 3
 opt-level = 3
 [profile.dev.package.gemm-f32]
 opt-level = 3
+
+# Hot third-party parsers, regex/tokenizers, and the JS engine run heavily in
+# debug test suites (64 MB config tests, search scale, redaction window cuts,
+# code-mode isolation). Optimizing these dependencies keeps application code at
+# opt-level = 0 with full debug assertions while cutting test CPU time sharply.
+[profile.dev.package.tiktoken-rs]
+opt-level = 2
+[profile.dev.package.fancy-regex]
+opt-level = 2
+[profile.dev.package.regex]
+opt-level = 2
+[profile.dev.package.regex-automata]
+opt-level = 2
+[profile.dev.package.regex-syntax]
+opt-level = 2
+[profile.dev.package.aho-corasick]
+opt-level = 2
+[profile.dev.package.tokenizers]
+opt-level = 2
+[profile.dev.package.serde_json]
+opt-level = 2
+[profile.dev.package.jsonc-parser]
+opt-level = 2
+[profile.dev.package.json5]
+opt-level = 2
+[profile.dev.package.base64]
+opt-level = 2
+[profile.dev.package.boa_engine]
+opt-level = 2
+[profile.dev.package.boa_parser]
+opt-level = 2
+[profile.dev.package.boa_ast]
+opt-level = 2
+[profile.dev.package.boa_gc]
+opt-level = 2
+[profile.dev.package.boa_interner]
+opt-level = 2
+[profile.dev.package.boa_string]
+opt-level = 2

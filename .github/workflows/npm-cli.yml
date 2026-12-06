@@ -68,6 +68,9 @@ jobs:
         with:
           persist-credentials: false
 
+      - if: matrix.os == 'windows-latest'
+        uses: ./.github/actions/win-defender-exclude
+
       - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable
         with:
           targets: ${{ matrix.target }}
@@ -78,9 +81,10 @@ jobs:
         with:
           packages: pkg-config libdbus-1-dev libssl-dev
 
-      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: src-tauri -> target
+          prefix-key: v1-rust
           key: cli-${{ matrix.platform }}
 
       - name: Build release-cli binary

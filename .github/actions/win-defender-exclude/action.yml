@@ -1,0 +1,34 @@
+name: Exclude CI build and cache directories from Windows Defender
+description: >
+  Adds disposable GitHub-hosted Windows runner workspace, toolchain, cache, and
+  temp directories to Windows Defender exclusions so real-time scanning does not
+  stall Rust compiles, installer bundling, or temp-file-heavy tests.
+runs:
+  using: composite
+  steps:
+    - name: Configure Windows Defender exclusions
+      shell: pwsh
+      run: |
+        $ErrorActionPreference = "Stop"
+        try {
+          $raw = @($env:GITHUB_WORKSPACE, $env:CARGO_HOME, $env:RUSTUP_HOME, $env:TEMP, $env:TMP, $env:RUNNER_TEMP)
+          if (-not [string]::IsNullOrWhiteSpace($env:USERPROFILE)) {
+            $raw += (Join-Path $env:USERPROFILE ".cargo")
+            $raw += (Join-Path $env:USERPROFILE ".rustup")
+          }
+          if (-not [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
+            $raw += (Join-Path $env:LOCALAPPDATA "npm-cache")
+          }
+          if (-not [string]::IsNullOrWhiteSpace($env:APPDATA)) {
+            $raw += (Join-Path $env:APPDATA "npm-cache")
+          }
+          $candidates = $raw | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -Unique
+          if ($candidates.Count -gt 0 -and (Get-Command Add-MpPreference -ErrorAction SilentlyContinue)) {
+            Add-MpPreference -ExclusionPath $candidates
+            Write-Host "Added Windows Defender exclusions for $($candidates.Count) paths."
+          } else {
+            Write-Host "Add-MpPreference not available; skipping Windows Defender exclusions."
+          }
+        } catch {
+          Write-Warning "Could not configure Windows Defender exclusions: $($_.Exception.Message)"
+        }

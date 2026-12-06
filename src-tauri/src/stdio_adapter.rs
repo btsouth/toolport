@@ -2386,7 +2386,7 @@ fn spawn_heartbeat(session: Arc<Session>) {
             let health = crate::daemon::probe_health(&descriptor);
             match health {
                 crate::daemon::Health::Silent
-                    if answered.elapsed() >= crate::daemon::SILENT_RETRY_TIMEOUT =>
+                    if answered.elapsed() >= crate::daemon::effective_silent_retry_timeout() =>
                 {
                     backoff.unhealthy();
                     crate::gatewaylog::append(&format!(

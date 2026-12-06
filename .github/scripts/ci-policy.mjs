@@ -107,6 +107,7 @@ export function needsInstallers(event, files) {
           "package-lock.json",
           "scripts/ci-apt-install.sh",
           ".github/actions/apt-install/action.yml",
+          ".github/actions/win-defender-exclude/action.yml",
           "scripts/macos-build-dmg.sh",
           "scripts/macos-package-ci.sh",
           "scripts/test-homebrew-cask-lifecycle.sh",
@@ -152,6 +153,7 @@ export function requireResults(needs) {
   for (const job of [
     "changes",
     "frontend",
+    "frontend-smoke",
     "installer-script-bash",
     "pinned-install-urls",
   ]) {

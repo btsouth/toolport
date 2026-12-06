@@ -114,7 +114,17 @@ done
 tmp=$(mktemp -d)
 # Names are task-owned and unique so cleanup cannot affect parallel work.
 prefix=toolport-p4-pkg-$$
+pids=()
 cleanup() {
+  if [ "${#pids[@]}" -gt 0 ]; then
+    for pid in "${pids[@]}"; do
+      pkill -P "$pid" >/dev/null 2>&1 || true
+      kill "$pid" >/dev/null 2>&1 || true
+    done
+    for pid in "${pids[@]}"; do
+      wait "$pid" >/dev/null 2>&1 || true
+    done
+  fi
   for mode in ubuntu debian fedora; do
     docker rm -f "$prefix-$mode" >/dev/null 2>&1 || true
     docker image rm "$prefix-$mode:latest" >/dev/null 2>&1 || true
@@ -122,6 +132,8 @@ cleanup() {
   rm -rf "$tmp"
 }
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 cp "$deb" "$tmp/new.deb"
 cp "$rpm" "$tmp/new.rpm"
 cp "$old_deb" "$tmp/old.deb"
@@ -130,8 +142,8 @@ cp scripts/test-linux-packages.sh "$tmp/test.sh"
 cp scripts/test-package-removal.sh "$tmp/roundtrip.sh"
 cp scripts/package-removal-fixture.py "$tmp/fixture.py"
 chmod 755 "$tmp"
-for mode in ubuntu debian fedora; do
-  if [ "$selected" != all ] && [ "$selected" != "$mode" ]; then continue; fi
+run_mode() {
+  local mode=$1 image alias_image
   case "$mode" in
     ubuntu) image=ubuntu:24.04 ;;
     debian) image=debian:13 ;;
@@ -148,6 +160,36 @@ for mode in ubuntu debian fedora; do
     docker image rm "$alias_image" >/dev/null
   else
     docker image rm "$alias_image" >/dev/null 2>&1 || true
+    return 1
+  fi
+}
+
+if [ "$selected" != all ]; then
+  run_mode "$selected"
+else
+  # Each distro mounts $tmp read-only and owns a unique container and alias image.
+  # Run all three in parallel and replay each complete log in deterministic order.
+  modes=(ubuntu debian fedora)
+  pids=()
+  for mode in "${modes[@]}"; do
+    run_mode "$mode" >"$tmp/log-$mode.txt" 2>&1 &
+    pids+=("$!")
+  done
+  failed=0
+  for i in "${!modes[@]}"; do
+    mode="${modes[$i]}"
+    pid="${pids[$i]}"
+    if wait "$pid"; then
+      status=0
+    else
+      status=$?
+      failed=1
+    fi
+    echo "=== $mode package install test (exit $status) ==="
+    cat "$tmp/log-$mode.txt"
+  done
+  pids=()
+  if [ "$failed" -ne 0 ]; then
     exit 1
   fi
-done
+fi

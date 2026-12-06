@@ -1568,9 +1568,20 @@ struct Breaker {
     open_until: Option<Instant>,
     /// When the last counted failure was recorded.
     last_failure: Option<Instant>,
+    /// Optional per-breaker cooldown override used by test fixtures.
+    #[cfg(feature = "test-support")]
+    cooldown_override: Option<Duration>,
 }
 
 impl Breaker {
+    fn cooldown(&self) -> Duration {
+        #[cfg(feature = "test-support")]
+        if let Some(cooldown) = self.cooldown_override {
+            return cooldown;
+        }
+        BREAKER_COOLDOWN
+    }
+
     /// Remaining open time if the circuit is tripped at `now`. A circuit whose
     /// cooldown has elapsed transitions to half-open here (clears `open_until` and
     /// returns `None`) so the next call probes the server.
@@ -1597,7 +1608,7 @@ impl Breaker {
         self.consecutive_failures = self.consecutive_failures.saturating_add(1);
         self.last_failure = Some(now);
         if self.consecutive_failures >= BREAKER_FAILURE_THRESHOLD {
-            self.open_until = Some(now + BREAKER_COOLDOWN);
+            self.open_until = Some(now + self.cooldown());
         }
     }
 
@@ -2895,6 +2906,18 @@ impl Router {
         }
         self.servers.push(slot);
         self.by_id.insert(id, idx);
+    }
+
+    /// Override a server's circuit-breaker cooldown for integration tests so
+    /// half-open probe transitions can be exercised without sleeping 20 seconds.
+    #[cfg(feature = "test-support")]
+    pub fn set_breaker_cooldown(&self, server_id: &str, cooldown: Duration) {
+        if let Ok(slot) = self.slot_for(server_id) {
+            slot.breaker
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .cooldown_override = Some(cooldown);
+        }
     }
 
     pub fn add_supervised(

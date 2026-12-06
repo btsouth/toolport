@@ -326,21 +326,36 @@ fn installed_copy(dir: &Path) -> PathBuf {
 }
 
 fn spawn_daemon_from(binary: &Path, dir: &Path, grace_ms: u64) -> ChildGuard {
+    spawn_daemon_from_with_check_interval(binary, dir, grace_ms, None)
+}
+
+fn spawn_daemon_from_with_check_interval(
+    binary: &Path,
+    dir: &Path,
+    grace_ms: u64,
+    binary_check_interval_ms: Option<u64>,
+) -> ChildGuard {
     // A copy just written can be briefly "text file busy" under `cargo test`: a
     // test on another thread forking at that moment inherits the copy's write
     // handle until its exec. Retry only that error, for a bounded time.
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     loop {
-        match Command::new(binary)
+        let mut command = Command::new(binary);
+        command
             .arg("--daemon")
             .env("TOOLPORT_DATA_DIR", dir)
             .env("TOOLPORT_REGISTRY", dir.join("registry.json"))
             .env("TOOLPORT_DAEMON_IDLE_GRACE_MS", grace_ms.to_string())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-        {
+            .stderr(Stdio::null());
+        if let Some(interval_ms) = binary_check_interval_ms {
+            command.env(
+                "TOOLPORT_TEST_BINARY_CHECK_INTERVAL_MS",
+                interval_ms.to_string(),
+            );
+        }
+        match command.spawn() {
             Ok(child) => return ChildGuard(child),
             Err(error)
                 if error.kind() == std::io::ErrorKind::ExecutableFileBusy
@@ -492,15 +507,33 @@ fn a_binary_that_disappears_briefly_and_comes_back_does_not_end_the_daemon() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("create data dir");
     let binary = installed_copy(&dir);
-    let mut child = spawn_daemon_from(&binary, &dir, 600_000);
+    #[cfg(feature = "test-support")]
+    let (check_interval_ms, settle, aside_wait, confirm_wait) = (
+        Some(500),
+        Duration::from_millis(350),
+        // With a 200ms watchdog poll and 500ms check interval, looks land every
+        // ~600ms, so 650ms guarantees >=1 Missing look while 3 consecutive looks
+        // require >=1200ms after the first (leaving >=550ms scheduling margin).
+        Duration::from_millis(650),
+        // Well past the 3-check confirmation window (~1200-1800ms).
+        Duration::from_millis(2400),
+    );
+    #[cfg(not(feature = "test-support"))]
+    let (check_interval_ms, settle, aside_wait, confirm_wait) = (
+        None,
+        Duration::from_millis(500),
+        Duration::from_millis(1500),
+        Duration::from_secs(8),
+    );
+    let mut child =
+        spawn_daemon_from_with_check_interval(&binary, &dir, 600_000, check_interval_ms);
     wait_for_descriptor(&mut child, &dir);
-    std::thread::sleep(Duration::from_millis(500));
+    std::thread::sleep(settle);
     let aside = binary.with_extension("aside");
     std::fs::rename(&binary, &aside).expect("move the gateway aside");
-    std::thread::sleep(Duration::from_millis(1500));
+    std::thread::sleep(aside_wait);
     std::fs::rename(&aside, &binary).expect("put the gateway back");
-    // Well past the confirmation window.
-    std::thread::sleep(Duration::from_secs(8));
+    std::thread::sleep(confirm_wait);
     still_running_then_exits_on_removal(&mut child, &dir, &binary);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -514,9 +547,24 @@ fn an_unreadable_binary_that_becomes_readable_again_does_not_end_the_daemon() {
     std::fs::create_dir_all(&dir).expect("create data dir");
     let binary = installed_copy(&dir);
     let app = binary.parent().expect("app folder").to_path_buf();
-    let mut child = spawn_daemon_from(&binary, &dir, 600_000);
+    #[cfg(feature = "test-support")]
+    let (check_interval_ms, settle, unreadable_wait, unlock_wait) = (
+        Some(500),
+        Duration::from_millis(350),
+        Duration::from_millis(2400),
+        Duration::from_millis(700),
+    );
+    #[cfg(not(feature = "test-support"))]
+    let (check_interval_ms, settle, unreadable_wait, unlock_wait) = (
+        None,
+        Duration::from_millis(500),
+        Duration::from_secs(8),
+        Duration::from_secs(3),
+    );
+    let mut child =
+        spawn_daemon_from_with_check_interval(&binary, &dir, 600_000, check_interval_ms);
     wait_for_descriptor(&mut child, &dir);
-    std::thread::sleep(Duration::from_millis(500));
+    std::thread::sleep(settle);
     std::fs::set_permissions(&app, std::fs::Permissions::from_mode(0o000)).expect("lock the app");
     if std::fs::metadata(&binary).is_ok() {
         // Root can stat through a 000 folder; there is nothing to test.
@@ -524,10 +572,10 @@ fn an_unreadable_binary_that_becomes_readable_again_does_not_end_the_daemon() {
         eprintln!("skipped: this user can stat through an unreadable folder");
         return;
     }
-    // Unreadable for longer than the confirmation window: unknown is not gone.
-    std::thread::sleep(Duration::from_secs(8));
+    // Unreadable for longer than the 3-check confirmation window: unknown is not gone.
+    std::thread::sleep(unreadable_wait);
     std::fs::set_permissions(&app, std::fs::Permissions::from_mode(0o755)).expect("unlock the app");
-    std::thread::sleep(Duration::from_secs(3));
+    std::thread::sleep(unlock_wait);
     still_running_then_exits_on_removal(&mut child, &dir, &binary);
     let _ = std::fs::remove_dir_all(&dir);
 }
