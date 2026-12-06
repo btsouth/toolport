@@ -522,7 +522,7 @@ fn fetch_config_mode(
                 *PERSONAL_ETAG
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                    etag.map(|etag| (format!("{}|{team_id}", base(server_url)), etag));
+                    etag.map(|etag| (format!("{}|{team_id}", base(server_url)), version, etag));
             }
             Ok((version, config))
         }
@@ -534,18 +534,21 @@ fn fetch_config_mode(
 }
 
 /// The ETag of the last personal config this process fetched, keyed by service
-/// and account. The background wait asks the service to hold its request until
-/// the config no longer matches it.
-static PERSONAL_ETAG: std::sync::Mutex<Option<(String, String)>> = std::sync::Mutex::new(None);
+/// and account, with its version. The background wait asks the service to hold
+/// its request until the config no longer matches it.
+static PERSONAL_ETAG: std::sync::Mutex<Option<(String, i64, String)>> = std::sync::Mutex::new(None);
 
-fn personal_etag(server_url: &str, team_id: &str) -> Option<String> {
+/// The ETag to wait on, only while it belongs to the version this machine
+/// applied. A fetch whose apply failed must not park the wait on a config this
+/// machine does not have.
+fn personal_etag(server_url: &str, team_id: &str, applied_version: i64) -> Option<String> {
     let key = format!("{}|{team_id}", base(server_url));
     PERSONAL_ETAG
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .as_ref()
-        .filter(|(k, _)| *k == key)
-        .map(|(_, etag)| etag.clone())
+        .filter(|(k, version, _)| *k == key && *version == applied_version)
+        .map(|(_, _, etag)| etag.clone())
 }
 
 /// Long poll the personal config. The service holds the request until the config
@@ -1431,10 +1434,10 @@ pub fn sync_now() -> Result<SyncResult, String> {
     result
 }
 
-/// Long-polling variant of [`sync_now`]: the config pull parks on the server for up to
-/// `wait_secs`, returning the instant the team's config view changes so a dashboard policy
-/// edit enforces in about a second. The membership heartbeat still runs first each cycle,
-/// so removal and role changes are caught at least once per cycle. The caller loops.
+/// Long-polling variant of [`sync_now`] for a team member: the config pull parks on the
+/// server for up to `wait_secs`, returning the instant the team's config view changes. Every
+/// call runs the membership and account checks first. A personal sync does not long poll
+/// here; the shells' background loop ([`background_sync`]) waits for it instead.
 pub fn sync_wait(wait_secs: u64) -> Result<SyncResult, String> {
     let result = sync_recorded(wait_secs, true);
     crate::personal_sync::record_error(result.as_ref().err().map(String::as_str));
@@ -1473,7 +1476,7 @@ fn background_step_with(pace: &Pace) -> Option<Result<SyncResult, String>> {
 /// connection, after any failed sync, and the activation and usage reports
 /// after a config change. The service reports a device it has not heard from in
 /// five minutes as out of contact, so this stays well under that.
-const BACKGROUND_EXTRAS_MS: i64 = 2 * 60 * 1000;
+const BACKGROUND_EXTRAS: std::time::Duration = std::time::Duration::from_secs(2 * 60);
 
 /// Timing of one background step. Tests shorten it; the shells use
 /// [`Pace::background`].
@@ -1482,7 +1485,9 @@ struct Pace {
     wait: std::time::Duration,
     /// How often a personal wait checks this machine for a new edit.
     tick: std::time::Duration,
-    extras_every_ms: i64,
+    extras_every: std::time::Duration,
+    /// One second of the failure schedule in [`retry_delay_seconds`].
+    retry_unit: std::time::Duration,
 }
 
 impl Pace {
@@ -1490,22 +1495,67 @@ impl Pace {
         Self {
             wait: std::time::Duration::from_secs(wait_secs),
             tick: std::time::Duration::from_millis(500),
-            extras_every_ms: BACKGROUND_EXTRAS_MS,
+            extras_every: BACKGROUND_EXTRAS,
+            retry_unit: std::time::Duration::from_secs(1),
         }
     }
     fn wait_secs(&self) -> u64 {
         self.wait.as_secs()
     }
+    /// The same 15, 30 and 60 second steps the shells wait after a failed sync.
+    fn retry(&self, failures: u32) -> std::time::Duration {
+        self.retry_unit * u32::try_from(retry_delay_seconds(failures)).unwrap_or(u32::MAX)
+    }
 }
 
 /// What the background loop knows about the current connection between steps.
+/// Times use this process's monotonic clock, so a wall clock set backwards
+/// cannot hold the periodic checks off.
 #[derive(Default)]
 struct BackgroundState {
     connection: (String, String, String),
-    extras_at: Option<i64>,
+    extras_at: Option<std::time::Instant>,
     failed: bool,
+    /// Periodic checks in a row that left the account status unknown.
+    status_failures: u32,
+    /// Long polls in a row that failed.
+    wait_failures: u32,
+    /// Until then a personal wait only watches for local edits, without a
+    /// long poll: after a failed poll, or one that reported a change that
+    /// was not there.
+    rest_until: Option<std::time::Instant>,
     /// Personal edits that were ready to publish when the last full sync began.
     handed_off: BTreeMap<String, crate::personal_sync::Mutation>,
+}
+
+impl BackgroundState {
+    fn checks_due(&self, reg: &Registry, pace: &Pace) -> bool {
+        let Some(at) = self.extras_at else {
+            return true;
+        };
+        let since = at.elapsed();
+        // An account status that failed or went missing is asked again on the
+        // failure schedule, then at the usual interval, so a passing hiccup
+        // clears in seconds and a status endpoint that stays down is not asked
+        // on every step.
+        self.failed
+            || since >= pace.extras_every
+            || (account_status_unsettled(reg)
+                && self.status_failures <= 3
+                && since >= pace.retry(self.status_failures.max(1)))
+    }
+}
+
+/// The last account status check failed, or found no status once (a second
+/// miss settles it).
+fn account_status_unsettled(reg: &Registry) -> bool {
+    reg.team.as_ref().is_some_and(|t| {
+        t.unknown_fields.contains_key("accountStatusError")
+            || t.unknown_fields
+                .get("accountStatusMissingCount")
+                .and_then(Value::as_u64)
+                == Some(1)
+    })
 }
 
 static BACKGROUND: std::sync::Mutex<Option<BackgroundState>> = std::sync::Mutex::new(None);
@@ -1543,40 +1593,31 @@ fn ready_edits(reg: &Registry, now: i64) -> BTreeMap<String, crate::personal_syn
         .collect()
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Wake {
-    /// Nothing changed here or on the service during the wait.
+    /// The wait ended with nothing new here or on the service.
     Quiet,
-    /// Something changed, or the wait failed; run a full sync now.
-    Changed { failed: bool },
+    /// A local edit is ready to publish, or this machine left the connection.
+    Local,
+    /// The service answered that the config changed.
+    Remote,
+    /// The long poll failed.
+    Failed,
 }
 
 /// Watch for a local edit to publish while a long poll waits for a remote
 /// change. A personal sync has no long poll of its own, so without this the
 /// loop ran a full sync every few seconds. The long poll runs on its own
 /// thread so a local edit does not wait for it to return; an abandoned poll
-/// ends on its own when the service answers it.
-fn wait_for_personal_change(conn: &TeamConnection, token: &str, pace: &Pace) -> Wake {
-    let started = std::time::Instant::now();
-    let deadline = started + pace.wait;
-    let (tx, rx) = std::sync::mpsc::channel();
-    {
-        let (server_url, team_id, token) = (
-            conn.server_url.clone(),
-            conn.team_id.clone(),
-            token.to_string(),
-        );
-        let etag = personal_etag(&server_url, &team_id);
-        let wait_secs = pace.wait_secs().max(1);
-        std::thread::spawn(move || {
-            let _ = tx.send(wait_personal_config(
-                &server_url,
-                &team_id,
-                &token,
-                etag.as_deref(),
-                wait_secs,
-            ));
-        });
-    }
+/// ends on its own when the service answers it. Until `rest_until` it only
+/// watches for local edits. Also returns when the wait would have ended had
+/// the service held the poll.
+fn wait_for_personal_change(
+    conn: &TeamConnection,
+    token: &str,
+    pace: &Pace,
+    rest_until: Option<std::time::Instant>,
+) -> (Wake, Option<std::time::Instant>) {
     let registry_path = crate::registry::resolved_path();
     let stamp = |path: &Option<std::path::PathBuf>| {
         path.as_ref()
@@ -1585,7 +1626,10 @@ fn wait_for_personal_change(conn: &TeamConnection, token: &str, pace: &Pace) -> 
     };
     let mut seen_stamp = None;
     let mut edits = BTreeMap::new();
-    let mut polling = true;
+    let mut poll: Option<std::sync::mpsc::Receiver<Result<bool, String>>> = None;
+    // Set when the poll starts: an unchanged answer before then is an older
+    // service that does not hold requests, and the step still lasts until it.
+    let mut deadline: Option<std::time::Instant> = None;
     loop {
         let current = stamp(&registry_path);
         if seen_stamp.as_ref() != Some(&current) {
@@ -1602,7 +1646,7 @@ fn wait_for_personal_change(conn: &TeamConnection, token: &str, pace: &Pace) -> 
                         .unwrap_or_default();
                 }
                 // Signed out, switched account or no longer personal.
-                _ => return Wake::Changed { failed: false },
+                _ => return (Wake::Local, deadline),
             }
         }
         let now = now_ms();
@@ -1610,33 +1654,59 @@ fn wait_for_personal_change(conn: &TeamConnection, token: &str, pace: &Pace) -> 
         if edits.iter().any(|(id, m)| {
             now - m.at >= crate::personal_sync::PUBLISH_SETTLE_MS && handed_off.get(id) != Some(m)
         }) {
-            return Wake::Changed { failed: false };
+            return (Wake::Local, deadline);
         }
-        let left = deadline.saturating_duration_since(std::time::Instant::now());
-        if !polling && left.is_zero() {
-            return Wake::Quiet;
-        }
-        let tick = if polling {
-            pace.tick
-        } else {
-            pace.tick.min(left)
-        };
-        if polling {
-            match rx.recv_timeout(tick) {
-                Ok(Ok(true)) => return Wake::Changed { failed: false },
+        let at = std::time::Instant::now();
+        match (&poll, deadline) {
+            (Some(rx), _) => match rx.recv_timeout(pace.tick) {
+                Ok(Ok(true)) => return (Wake::Remote, deadline),
                 Ok(Err(_)) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                    return Wake::Changed { failed: true }
+                    return (Wake::Failed, deadline)
                 }
-                // Unchanged. An older service answers at once instead of
-                // holding the request; keep watching for local edits until
-                // the wait would have ended.
-                Ok(Ok(false)) => polling = false,
+                Ok(Ok(false)) => poll = None,
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            },
+            (None, Some(deadline)) => {
+                let left = deadline.saturating_duration_since(at);
+                if left.is_zero() {
+                    return (Wake::Quiet, Some(deadline));
+                }
+                std::thread::sleep(pace.tick.min(left));
             }
-        } else {
-            std::thread::sleep(tick);
+            (None, None) => match rest_until.filter(|until| *until > at) {
+                Some(until) => std::thread::sleep(pace.tick.min(until - at)),
+                None => {
+                    deadline = Some(at + pace.wait);
+                    poll = Some(spawn_personal_wait(conn, token, pace));
+                }
+            },
         }
     }
+}
+
+fn spawn_personal_wait(
+    conn: &TeamConnection,
+    token: &str,
+    pace: &Pace,
+) -> std::sync::mpsc::Receiver<Result<bool, String>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (server_url, team_id, token) = (
+        conn.server_url.clone(),
+        conn.team_id.clone(),
+        token.to_string(),
+    );
+    let etag = personal_etag(&server_url, &team_id, conn.last_version);
+    let wait_secs = pace.wait_secs().max(1);
+    std::thread::spawn(move || {
+        let _ = tx.send(wait_personal_config(
+            &server_url,
+            &team_id,
+            &token,
+            etag.as_deref(),
+            wait_secs,
+        ));
+    });
+    rx
 }
 
 /// One background step. A team member's sync waits on the service itself. A
@@ -1646,17 +1716,21 @@ fn background_round(pace: &Pace) -> Result<SyncResult, String> {
     let reg = crate::registry::load()?;
     let conn = reg.team.clone().ok_or("not connected to a team")?;
     let personal = crate::personal_sync::is_personal(&reg);
-    let now = now_ms();
-    let mut extras = with_background(&conn, |s| {
-        s.failed
-            || s.extras_at
-                .is_none_or(|at| now.saturating_sub(at) >= pace.extras_every_ms)
+    let (mut extras, rest_until) = with_background(&conn, |s| {
+        let extras = s.checks_due(&reg, pace);
+        // A rest outlasts a round of checks; it applies to the next wait.
+        (extras, if extras { None } else { s.rest_until.take() })
     });
+    let mut wake = None;
+    let mut deadline = None;
     if personal && !extras {
         let token =
             load_token()?.ok_or("Sync sign-in is missing from this machine. Sign in again.")?;
-        match wait_for_personal_change(&conn, &token, pace) {
+        let woke;
+        (woke, deadline) = wait_for_personal_change(&conn, &token, pace, rest_until);
+        match woke {
             Wake::Quiet => {
+                with_background(&conn, |s| s.wait_failures = 0);
                 crate::team_sync_status::record(&conn, Ok(()))?;
                 crate::personal_sync::note_synced(&conn)?;
                 return Ok(SyncResult::Ok {
@@ -1665,33 +1739,72 @@ fn background_round(pace: &Pace) -> Result<SyncResult, String> {
                     applied: None,
                 });
             }
-            Wake::Changed { failed } => extras = failed,
+            Wake::Remote => with_background(&conn, |s| s.wait_failures = 0),
+            // The first failed poll in a row runs the checks, which report a
+            // revoked device or a lost active device with the account's reason.
+            Wake::Failed => {
+                extras = with_background(&conn, |s| {
+                    s.wait_failures = s.wait_failures.saturating_add(1);
+                    s.wait_failures == 1
+                })
+            }
+            Wake::Local => {}
         }
+        wake = Some(woke);
     }
+    let mut applied_before = conn.last_version;
     if personal {
         let fresh = crate::registry::load()?;
         // Signed out or switched accounts while waiting: the next step starts over.
-        if !fresh
+        let Some(team) = fresh
             .team
             .as_ref()
-            .is_some_and(|t| connection_identity(t) == connection_identity(&conn))
-        {
+            .filter(|t| connection_identity(t) == connection_identity(&conn))
+        else {
             return Ok(SyncResult::Ok {
                 role: conn.role.clone(),
                 role_changed: false,
                 applied: None,
             });
-        }
+        };
+        applied_before = team.last_version;
         let ready = ready_edits(&fresh, now_ms());
         with_background(&conn, |s| s.handed_off = ready);
     }
-    let started = now_ms();
+    let started = std::time::Instant::now();
     let result = sync_recorded(pace.wait_secs(), extras);
+    let unsettled = extras
+        && result.is_ok()
+        && crate::registry::load().is_ok_and(|r| account_status_unsettled(&r));
+    let moved = matches!(
+        &result,
+        Ok(SyncResult::Ok { applied: Some((version, _)), .. }) if *version != applied_before
+    );
     with_background(&conn, |s| {
         s.failed = result.is_err();
         if extras && result.is_ok() {
             s.extras_at = Some(started);
+            s.status_failures = if unsettled {
+                s.status_failures.saturating_add(1)
+            } else {
+                0
+            };
         }
+        if wake.is_none() {
+            return;
+        }
+        s.rest_until = match wake {
+            // A failed poll is paced like a failed sync even when the sync
+            // after it worked, so a proxy that cuts held requests cannot turn
+            // the loop into a fast one. Sync still works, only slower, so it
+            // is not shown as an error.
+            Some(Wake::Failed) => Some(std::time::Instant::now() + pace.retry(s.wait_failures)),
+            // The service said the config changed, but it had not. Its ETag
+            // never matches (missing, or rewritten by a proxy), so rest until
+            // the poll would have ended, as after an unchanged answer.
+            Some(Wake::Remote) if result.is_ok() && !moved => deadline,
+            _ => None,
+        };
     });
     result
 }
@@ -1903,14 +2016,17 @@ fn sync_config(
         .unwrap_or_default();
     if crate::personal_sync::is_personal(&fresh) {
         let personal = fresh.team.as_ref().ok_or("Sign in to sync first")?;
+        let before = personal.last_version;
         let result = crate::personal_sync::sync(personal, token)?;
+        // A personal sync always reports the version it applied; only a new one
+        // is news to the service.
         if report
             || matches!(
                 result,
                 SyncResult::Ok {
-                    applied: Some(_),
+                    applied: Some((version, _)),
                     ..
-                }
+                } if version != before
             )
         {
             report_activation(personal, token)?;
@@ -11477,6 +11593,28 @@ mod background_pace_tests {
         requests: Vec<String>,
         device_ok: bool,
         personal: bool,
+        tag: Tag,
+        /// Answer every long poll at once with this status.
+        fail_wait: Option<u16>,
+        /// Answer the account status request with this status.
+        fail_status: Option<u16>,
+        /// Answer every request with 503.
+        down: bool,
+        /// Store each published server URL with a trailing slash, as a
+        /// service that normalizes URLs would.
+        rewrite_urls: bool,
+    }
+
+    /// How the service, or a proxy in front of it, handles the config ETag.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Tag {
+        Strong,
+        /// No ETag at all.
+        Missing,
+        /// A proxy weakens the ETag, so the service never matches it.
+        Weak,
+        /// The service ignores If-None-Match and answers 200 at once.
+        Ignored,
     }
 
     struct Fixture {
@@ -11508,6 +11646,11 @@ mod background_pace_tests {
                     requests: Vec::new(),
                     device_ok: true,
                     personal,
+                    tag: Tag::Strong,
+                    fail_wait: None,
+                    fail_status: None,
+                    down: false,
+                    rewrite_urls: false,
                 }),
                 Condvar::new(),
             ));
@@ -11572,7 +11715,27 @@ mod background_pace_tests {
             }
             response
         };
+        let matches = |service: &Service| {
+            service.tag != Tag::Ignored
+                && if_none_match.as_deref() == Some(etag(service.version).as_str())
+        };
+        let sent_tag = |service: &Service| match service.tag {
+            Tag::Missing => None,
+            Tag::Weak => Some(format!("W/{}", etag(service.version))),
+            Tag::Strong | Tag::Ignored => Some(etag(service.version)),
+        };
         let response = match (method.as_str(), path.rsplit('/').next().unwrap_or("")) {
+            _ if service.down => reply(503, json!({"error":"down"}), None),
+            ("GET", "config") if waits && service.fail_wait.is_some() => reply(
+                service.fail_wait.unwrap_or(504),
+                json!({"error":"gateway timeout"}),
+                None,
+            ),
+            ("GET", "status") if service.fail_status.is_some() => reply(
+                service.fail_status.unwrap_or(503),
+                json!({"error":"unavailable"}),
+                None,
+            ),
             ("GET", "me") => reply(
                 200,
                 json!({"role": if service.personal { "admin" } else { "member" },"teamName":"Solo"}),
@@ -11590,7 +11753,7 @@ mod background_pace_tests {
             ("GET", "config") => {
                 let deadline = Instant::now() + hold;
                 while waits
-                    && if_none_match.as_deref() == Some(etag(service.version).as_str())
+                    && matches(&service)
                     && service.device_ok
                     && !stop.load(Ordering::SeqCst)
                 {
@@ -11600,22 +11763,33 @@ mod background_pace_tests {
                     }
                     service = changed.wait_timeout(service, left).unwrap().0;
                 }
-                let tag = etag(service.version);
+                let tag = sent_tag(&service);
                 if !service.device_ok {
                     reply(402, json!({"error":"Choose your active device."}), None)
-                } else if if_none_match.as_deref() == Some(tag.as_str()) {
-                    reply(304, Value::Null, Some(tag))
+                } else if matches(&service) {
+                    reply(304, Value::Null, tag)
                 } else {
                     reply(
                         200,
                         json!({"version":service.version,"config":service.config}),
-                        Some(tag),
+                        tag,
                     )
                 }
             }
             ("PUT", "config") => {
                 service.version += 1;
                 service.config = body["config"].clone();
+                if service.rewrite_urls {
+                    for server in service.config["servers"]
+                        .as_array_mut()
+                        .into_iter()
+                        .flatten()
+                    {
+                        if let Some(url) = server["url"].as_str() {
+                            server["url"] = json!(format!("{url}/"));
+                        }
+                    }
+                }
                 changed.notify_all();
                 reply(200, json!({"version":service.version}), None)
             }
@@ -11648,7 +11822,8 @@ mod background_pace_tests {
         Pace {
             wait: Duration::from_millis(wait_ms),
             tick: Duration::from_millis(10),
-            extras_every_ms: i64::MAX,
+            extras_every: Duration::MAX,
+            retry_unit: Duration::from_millis(1),
         }
     }
 
@@ -11718,7 +11893,7 @@ mod background_pace_tests {
             step(&pace).unwrap();
             step(&pace).unwrap();
             fixture.requests();
-            pace.extras_every_ms = 0;
+            pace.extras_every = Duration::ZERO;
             step(&pace).unwrap();
             let due = fixture.requests();
             assert_eq!(count(&due, "GET /me"), 1, "{due:?}");
@@ -11842,9 +12017,18 @@ mod background_pace_tests {
             let requests = fixture.requests();
             assert_eq!(count(&requests, "GET /account/status"), 1, "{requests:?}");
             fixture.change(|s| s.device_ok = true);
-            step(&pace(30)).unwrap();
+            // The step after a failure runs the checks straight away, without
+            // first parking a long poll.
+            let started = Instant::now();
+            step(&pace(20_000)).unwrap();
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "{:?}",
+                started.elapsed()
+            );
             let next = fixture.requests();
             assert_eq!(count(&next, "GET /account/status"), 1, "{next:?}");
+            assert_eq!(count(&next, "GET /config wait"), 0, "{next:?}");
         });
     }
 
@@ -11902,6 +12086,366 @@ mod background_pace_tests {
             assert_eq!(count(&idle, "GET /config wait"), 4, "{idle:?}");
             for label in ["GET /me", "GET /account/status", "POST /activation"] {
                 assert_eq!(count(&idle, label), 0, "{label}: {idle:?}");
+            }
+        });
+    }
+
+    /// A pace with a real wait and a short failure schedule (`retry_ms` per
+    /// second of the shells' schedule).
+    fn paced(wait_ms: u64, retry_ms: u64) -> Pace {
+        Pace {
+            wait: Duration::from_millis(wait_ms),
+            tick: Duration::from_millis(5),
+            extras_every: Duration::MAX,
+            retry_unit: Duration::from_millis(retry_ms),
+        }
+    }
+
+    /// The first step of a connection runs every check; start each test after it.
+    fn settle(fixture: &Fixture) {
+        step(&Pace {
+            wait: Duration::ZERO,
+            ..pace(0)
+        })
+        .unwrap();
+        fixture.requests();
+    }
+
+    /// Failure mode: with a proxy that cuts held requests, every long poll
+    /// failed, the full sync after it worked, and the loop sent five requests
+    /// every three seconds with no error and no backoff.
+    #[test]
+    fn a_failing_long_poll_backs_off_without_an_error() {
+        crate::secrets::tests::with_isolated_vault(|| {
+            let fixture = Fixture::start(true, Duration::from_millis(30));
+            connect(&fixture, true);
+            settle(&fixture);
+            fixture.change(|s| s.fail_wait = Some(504));
+            // The failure schedule is 150, 300 and then 600 ms here.
+            let pace = paced(30, 10);
+            // The first failure runs the checks, at once.
+            step(&pace).unwrap();
+            let first = fixture.requests();
+            assert_eq!(count(&first, "GET /config wait"), 1, "{first:?}");
+            assert_eq!(count(&first, "GET /account/status"), 1, "{first:?}");
+            // Later ones wait out the schedule before polling again, then send
+            // only the poll and a plain config read.
+            for expected in [150, 300, 600, 600] {
+                let started = Instant::now();
+                step(&pace).unwrap();
+                let took = started.elapsed();
+                assert!(
+                    took >= Duration::from_millis(expected),
+                    "{took:?} < {expected} ms"
+                );
+                assert_eq!(fixture.requests(), ["GET /config wait", "GET /config"]);
+            }
+            // A round of periodic checks in between does not cut the rest short.
+            let checks = Pace {
+                extras_every: Duration::ZERO,
+                ..paced(30, 10)
+            };
+            step(&checks).unwrap();
+            assert_eq!(count(&fixture.requests(), "GET /account/status"), 1);
+            let started = Instant::now();
+            step(&pace).unwrap();
+            assert!(
+                started.elapsed() >= Duration::from_millis(400),
+                "{:?}",
+                started.elapsed()
+            );
+            assert_eq!(fixture.requests(), ["GET /config wait", "GET /config"]);
+            // Sync still works, so nothing is shown as an error.
+            assert_eq!(crate::team_sync_status::current().state, "synced");
+            let reg = crate::registry::load().unwrap();
+            assert_eq!(crate::personal_sync::state(&reg).unwrap().error, None);
+            // Once the poll works again the step parks on it with no rest first.
+            fixture.change(|s| s.fail_wait = None);
+            step(&pace).unwrap();
+            fixture.requests();
+            let started = Instant::now();
+            step(&pace).unwrap();
+            assert!(
+                started.elapsed() < Duration::from_millis(400),
+                "{:?}",
+                started.elapsed()
+            );
+            assert_eq!(fixture.requests(), ["GET /config wait"]);
+        });
+    }
+
+    /// Failure mode: when the ETag never matched (missing, or weakened by a
+    /// proxy) or the service ignored it, every poll came back at once as a
+    /// change, and the loop sent the poll, a config read and an activation
+    /// report every three seconds.
+    #[test]
+    fn a_change_that_is_not_there_rests_until_the_poll_would_have_ended() {
+        crate::secrets::tests::with_isolated_vault(|| {
+            for tag in [Tag::Missing, Tag::Weak, Tag::Ignored] {
+                let fixture = Fixture::start(true, Duration::from_secs(20));
+                fixture.change(|s| s.tag = tag);
+                connect(&fixture, true);
+                settle(&fixture);
+                let pace = paced(150, 1);
+                const STEPS: u32 = 4;
+                let started = Instant::now();
+                for _ in 0..STEPS {
+                    step(&pace).unwrap();
+                }
+                let took = started.elapsed();
+                // One poll and one config read per wait, and no activation or
+                // usage report for a version that did not move.
+                assert_eq!(
+                    fixture.requests(),
+                    ["GET /config wait", "GET /config"].repeat(STEPS as usize),
+                    "{tag:?}"
+                );
+                assert!(took >= pace.wait * (STEPS - 1), "{tag:?}: {took:?}");
+            }
+        });
+    }
+
+    /// A service that answers an unchanged poll at once (one that does not hold
+    /// requests) still gets one poll per wait, not one per step.
+    #[test]
+    fn an_unchanged_answer_at_once_still_lasts_the_whole_wait() {
+        crate::secrets::tests::with_isolated_vault(|| {
+            let fixture = Fixture::start(true, Duration::ZERO);
+            connect(&fixture, true);
+            settle(&fixture);
+            let pace = paced(200, 1);
+            for _ in 0..3 {
+                let started = Instant::now();
+                step(&pace).unwrap();
+                let took = started.elapsed();
+                assert!(took >= pace.wait, "{took:?}");
+                assert_eq!(fixture.requests(), ["GET /config wait"]);
+            }
+        });
+    }
+
+    /// An edit the service stores in another form (here a URL with a trailing
+    /// slash) stays pending after it is published. The wait must not take it
+    /// for a new edit on every step.
+    #[test]
+    fn an_edit_that_stays_pending_after_publishing_does_not_wake_each_step() {
+        crate::secrets::tests::with_isolated_vault(|| {
+            let fixture = Fixture::start(true, Duration::from_millis(40));
+            fixture.change(|s| s.rewrite_urls = true);
+            connect(&fixture, true);
+            settle(&fixture);
+            crate::registry::update(|r| {
+                r.servers.push(
+                    serde_json::from_value(json!({
+                        "id":"docs","name":"Docs","transport":"http",
+                        "url":"https://example.com/mcp","env":[]
+                    }))
+                    .unwrap(),
+                );
+                Ok(())
+            })
+            .unwrap();
+            std::thread::sleep(Duration::from_millis(
+                crate::personal_sync::PUBLISH_SETTLE_MS as u64 + 50,
+            ));
+            let pace = paced(60, 1);
+            step(&pace).unwrap();
+            let publish = fixture.requests();
+            assert_eq!(count(&publish, "PUT /config"), 1, "{publish:?}");
+            let pending = crate::personal_sync::state(&crate::registry::load().unwrap())
+                .unwrap()
+                .pending;
+            assert!(!pending.is_empty(), "the edit must stay pending here");
+            const IDLE_STEPS: usize = 4;
+            for _ in 0..IDLE_STEPS {
+                step(&pace).unwrap();
+            }
+            assert_eq!(
+                fixture.requests(),
+                vec!["GET /config wait".to_string(); IDLE_STEPS]
+            );
+        });
+    }
+
+    /// Failure mode: a failed account status request left its error on screen
+    /// until the next periodic check, two minutes later.
+    #[test]
+    fn a_failed_account_status_is_asked_again_on_the_failure_schedule() {
+        crate::secrets::tests::with_isolated_vault(|| {
+            let error = |fixture: &Fixture| {
+                let reg = crate::registry::load().unwrap();
+                let team = reg.team.unwrap();
+                assert_eq!(team.server_url, fixture.url);
+                team.unknown_fields.get("accountStatusError").cloned()
+            };
+            // The failure schedule is 75, 150 and 300 ms here, then the usual
+            // interval, which this pace never reaches.
+            let pace = paced(20, 5);
+            // A service whose status keeps failing is asked on that schedule, then left alone.
+            let fixture = Fixture::start(true, Duration::from_millis(20));
+            fixture.change(|s| s.fail_status = Some(503));
+            connect(&fixture, true);
+            step(&pace).unwrap();
+            assert!(error(&fixture).is_some());
+            fixture.requests();
+            // Three retries, then nothing until the usual interval.
+            let started = Instant::now();
+            let mut asks = 0;
+            while asks < 3 {
+                assert!(started.elapsed() < Duration::from_secs(5), "{asks} asks");
+                step(&pace).unwrap();
+                asks += count(&fixture.requests(), "GET /account/status");
+            }
+            let started = Instant::now();
+            while started.elapsed() < Duration::from_millis(800) {
+                step(&pace).unwrap();
+            }
+            let requests = fixture.requests();
+            assert_eq!(count(&requests, "GET /account/status"), 0, "{requests:?}");
+            // A passing failure clears at the first retry.
+            let fixture = Fixture::start(true, Duration::from_millis(20));
+            fixture.change(|s| s.fail_status = Some(503));
+            connect(&fixture, true);
+            step(&pace).unwrap();
+            assert!(error(&fixture).is_some());
+            fixture.change(|s| s.fail_status = None);
+            let started = Instant::now();
+            while error(&fixture).is_some() {
+                assert!(started.elapsed() < Duration::from_secs(2));
+                step(&pace).unwrap();
+            }
+            fixture.requests();
+            for _ in 0..10 {
+                step(&pace).unwrap();
+            }
+            let settled = fixture.requests();
+            assert_eq!(count(&settled, "GET /account/status"), 0, "{settled:?}");
+            // "Temporarily unavailable" needs a second miss to settle; it comes
+            // on the same schedule.
+            let fixture = Fixture::start(true, Duration::from_millis(20));
+            fixture.change(|s| s.fail_status = Some(404));
+            connect(&fixture, true);
+            step(&pace).unwrap();
+            assert!(error(&fixture).is_some());
+            let started = Instant::now();
+            while error(&fixture).is_some() {
+                assert!(started.elapsed() < Duration::from_secs(2));
+                let _ = step(&pace);
+            }
+            assert_eq!(count(&fixture.requests(), "GET /account/status"), 2);
+        });
+    }
+
+    /// A fetch this machine did not apply (a manual sync that failed after
+    /// fetching) must not park the background poll on that newer version.
+    #[test]
+    fn the_wait_uses_only_the_etag_of_the_applied_version() {
+        crate::secrets::tests::with_isolated_vault(|| {
+            let fixture = Fixture::start(true, Duration::from_secs(20));
+            connect(&fixture, true);
+            settle(&fixture);
+            fixture.change(|s| s.version = 2);
+            fetch_personal_config(&fixture.url, TEAM, "fixture-token").unwrap();
+            assert_eq!(personal_etag(&fixture.url, TEAM, 1), None);
+            assert_eq!(personal_etag(&fixture.url, TEAM, 2), Some(etag(2)));
+            // So the next wait sees the change at once and applies it.
+            let started = Instant::now();
+            step(&pace(20_000)).unwrap();
+            assert!(started.elapsed() < Duration::from_secs(5));
+            let reg = crate::registry::load().unwrap();
+            assert_eq!(reg.team.unwrap().last_version, 2);
+        });
+    }
+
+    /// A locked keyring skips the step: no request and no unlock prompt.
+    #[test]
+    fn a_locked_keyring_skips_the_step_without_a_request_or_prompt() {
+        crate::secrets::tests::with_isolated_vault(|| {
+            let fixture = Fixture::start(true, Duration::from_millis(20));
+            connect(&fixture, true);
+            settle(&fixture);
+            let prompts = crate::secrets::locked_store::prompts_during(|| {
+                assert!(background_sync(1).is_none());
+            });
+            assert!(prompts.is_empty(), "{prompts:?}");
+            assert!(fixture.requests().is_empty());
+        });
+    }
+
+    /// Run background steps for `run` the way both shells do: 3 seconds after
+    /// a step that worked, their failure schedule after one that failed, and
+    /// 5 seconds after a skipped one, each second scaled to `pace.retry_unit`.
+    fn run_like_a_shell(pace: &Pace, run: Duration) -> Duration {
+        let started = Instant::now();
+        let mut failures = 0u32;
+        while started.elapsed() < run {
+            let seconds = match background_step_with(pace) {
+                None => 5,
+                Some(Ok(_)) => {
+                    failures = 0;
+                    retry_delay_seconds(0)
+                }
+                Some(Err(_)) => {
+                    failures += 1;
+                    crate::registry::load()
+                        .map(|r| sync_retry_seconds(&r, failures))
+                        .unwrap_or_else(|_| retry_delay_seconds(failures))
+                }
+            };
+            std::thread::sleep(pace.retry_unit * u32::try_from(seconds).unwrap());
+        }
+        started.elapsed()
+    }
+
+    /// However the service or the network misbehaves, an idle device sends no
+    /// more than a small fixed number of requests per wait. A fast loop sends
+    /// several per shell delay, which here is an eighth of a wait.
+    #[test]
+    fn an_idle_device_stays_slow_whatever_the_service_does() {
+        crate::secrets::tests::with_isolated_vault(|| {
+            // A wait is 100 ms here (25 s in the shells) and a second of the
+            // shells' schedule 4 ms, so the periodic checks every 500 ms stand
+            // for about two minutes.
+            let pace = Pace {
+                wait: Duration::from_millis(100),
+                tick: Duration::from_millis(5),
+                extras_every: Duration::from_millis(500),
+                retry_unit: Duration::from_millis(4),
+            };
+            let held = pace.wait;
+            type Setup = fn(&mut Service);
+            let cases: [(&str, Duration, Setup, f64); 8] = [
+                ("healthy", held, |_| {}, 2.0),
+                ("unchanged answered at once", Duration::ZERO, |_| {}, 2.0),
+                ("long poll fails", held, |s| s.fail_wait = Some(504), 2.5),
+                ("no ETag", held, |s| s.tag = Tag::Missing, 3.5),
+                ("weak ETag", held, |s| s.tag = Tag::Weak, 3.5),
+                ("ETag ignored", held, |s| s.tag = Tag::Ignored, 3.5),
+                (
+                    "account status fails",
+                    held,
+                    |s| s.fail_status = Some(503),
+                    2.5,
+                ),
+                ("service down", held, |s| s.down = true, 1.0),
+            ];
+            for (name, hold, setup, ceiling) in cases {
+                let fixture = Fixture::start(true, hold);
+                connect(&fixture, true);
+                settle(&fixture);
+                fixture.change(setup);
+                let took = run_like_a_shell(&pace, Duration::from_millis(1500));
+                let requests = fixture.requests();
+                let waits = took.as_secs_f64() / pace.wait.as_secs_f64();
+                let rate = requests.len() as f64 / waits;
+                eprintln!(
+                    "{name}: {} requests in {waits:.1} waits, {rate:.2} per wait",
+                    requests.len()
+                );
+                assert!(
+                    rate <= ceiling,
+                    "{name}: {rate:.2} requests per wait > {ceiling}: {requests:?}"
+                );
             }
         });
     }
