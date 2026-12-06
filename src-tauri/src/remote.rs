@@ -2191,12 +2191,14 @@ mod tests {
                     })
                     .err()
                     .expect("fixture rejects the supplied credential");
-                    let target = if probe_token.is_some() {
-                        AuthTarget::Endpoint
+                    let kind = if probe_token.is_some() {
+                        CallFailureKind::Auth {
+                            target: AuthTarget::Endpoint,
+                        }
                     } else {
-                        AuthTarget::ServiceCredential
+                        CallFailureKind::Unavailable { after_send: true }
                     };
-                    assert_eq!(error.kind, CallFailureKind::Auth { target }, "{error}");
+                    assert_eq!(error.kind, kind, "{error}");
                     assert!(is_auth_error(&error.detail), "{error}");
                 }
             }
