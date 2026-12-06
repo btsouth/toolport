@@ -153,11 +153,30 @@ pub(crate) fn redact_share_url(url: &str) -> String {
         let authority = &head[at + 3..];
         at + 3 + authority.find('/').unwrap_or(authority.len())
     });
+    let capability_mcp_host = url::Url::parse(url)
+        .ok()
+        .and_then(|parsed| {
+            parsed
+                .host_str()
+                .map(crate::import_credentials::is_agent_inception_host)
+        })
+        .unwrap_or(false);
     let (origin, path) = head.split_at(path_start);
+    let mut non_empty_index = 0usize;
+    let mut capability_mcp_path = false;
     let path = path
         .split('/')
         .map(|segment| {
-            if url_part_looks_like_credential(segment) {
+            if segment.is_empty() {
+                return segment;
+            }
+            let current = non_empty_index;
+            non_empty_index += 1;
+            if current == 0 && capability_mcp_host && segment.eq_ignore_ascii_case("mcp") {
+                capability_mcp_path = true;
+                return segment;
+            }
+            if (capability_mcp_path && current >= 1) || url_part_looks_like_credential(segment) {
                 SHARE_KEY_PLACEHOLDER
             } else {
                 segment
@@ -854,6 +873,26 @@ mod controller_tests {
         assert_eq!(
             redact_share_url("https://example.com/token=abc/mcp#sk-live-abcdef"),
             "https://example.com/YOUR_API_KEY/mcp"
+        );
+    }
+
+    #[test]
+    fn share_url_redaction_masks_agent_inception_capability_code() {
+        assert_eq!(
+            redact_share_url("https://agent-inception.com/mcp/lowentropy"),
+            "https://agent-inception.com/mcp/YOUR_API_KEY"
+        );
+        assert_eq!(
+            redact_share_url("https://WWW.AGENT-INCEPTION.COM./MCP/lowentropy/extra"),
+            "https://WWW.AGENT-INCEPTION.COM./MCP/YOUR_API_KEY/YOUR_API_KEY"
+        );
+        assert_eq!(
+            redact_share_url("https://agent-inception.com/mcp"),
+            "https://agent-inception.com/mcp"
+        );
+        assert_eq!(
+            redact_share_url("https://agent-inception.com.evil.dev/mcp/lowentropy"),
+            "https://agent-inception.com.evil.dev/mcp/lowentropy"
         );
     }
 

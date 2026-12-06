@@ -264,7 +264,42 @@ pub(crate) fn transaction<T>(
     }
 }
 
+/// True for `agent-inception.com` and its subdomains, which hand out secret
+/// world links as `/mcp/<code>` capability URLs.
+pub(crate) fn is_agent_inception_host(host: &str) -> bool {
+    let host = host.trim_end_matches('.');
+    host.eq_ignore_ascii_case("agent-inception.com")
+        || host
+            .len()
+            .checked_sub("agent-inception.com".len() + 1)
+            .is_some_and(|idx| {
+                host.as_bytes()[idx] == b'.'
+                    && host[idx + 1..].eq_ignore_ascii_case("agent-inception.com")
+            })
+}
+
+fn known_capability_url_path(url: &url::Url) -> bool {
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    if !is_agent_inception_host(host) {
+        return false;
+    }
+    let mut segments = url
+        .path_segments()
+        .into_iter()
+        .flatten()
+        .filter(|segment| !segment.is_empty());
+    segments
+        .next()
+        .is_some_and(|first| first.eq_ignore_ascii_case("mcp"))
+        && segments.next().is_some()
+}
+
 pub(crate) fn secret_url_path(url: &url::Url) -> bool {
+    if known_capability_url_path(url) {
+        return true;
+    }
     let mut after_secret_name = false;
     url.path_segments().into_iter().flatten().any(|segment| {
         let decoded = url::form_urlencoded::parse(format!("v={segment}").as_bytes())
@@ -1111,6 +1146,57 @@ mod tests {
         assert!(!serde_json::to_string(&import.entry)
             .unwrap()
             .contains("sk-private-path"));
+    }
+
+    #[test]
+    fn agent_inception_capability_urls_are_vaulted_even_with_low_entropy() {
+        for secret_url in [
+            "https://agent-inception.com/mcp/aaaaaaaaaaaaaaaabbbb",
+            "https://agent-inception.com/mcp/world-code-1234",
+            "https://WWW.AGENT-INCEPTION.COM./MCP/abc",
+        ] {
+            assert!(
+                secret_url_path(&url::Url::parse(secret_url).unwrap()),
+                "expected capability URL to be treated as secret: {secret_url}"
+            );
+        }
+        for public_or_other in [
+            "https://agent-inception.com/mcp",
+            "https://agent-inception.com/mcp/",
+            "http://localhost:5173/mcp",
+            "file:///mcp/world-code-1234",
+            "https://agent-inception.com.evil.dev/mcp/world-code-1234",
+            "https://evilagent-inception.com/mcp/world-code-1234",
+        ] {
+            assert!(
+                !secret_url_path(&url::Url::parse(public_or_other).unwrap()),
+                "expected URL not to trigger capability path vaulting: {public_or_other}"
+            );
+        }
+
+        let mut raw = entry(true);
+        raw.env.clear();
+        raw.url = Some("https://agent-inception.com/mcp/aaaaaaaaaaaaaaaabbbb".into());
+        let import = Import::prepare(raw, None).unwrap();
+        assert_eq!(
+            import.entry.url.as_deref(),
+            Some("https://agent-inception.com/")
+        );
+        assert_eq!(
+            import
+                .entry
+                .unknown_fields
+                .get("importedUrlKey")
+                .and_then(|v| v.as_str()),
+            Some(secrets::IMPORTED_URL_KEY)
+        );
+        assert!(import.values.iter().any(|(key, value)| {
+            key == secrets::IMPORTED_URL_KEY
+                && value.as_deref() == Some("https://agent-inception.com/mcp/aaaaaaaaaaaaaaaabbbb")
+        }));
+        assert!(!serde_json::to_string(&import.entry)
+            .unwrap()
+            .contains("aaaaaaaaaaaaaaaabbbb"));
     }
 
     #[test]
