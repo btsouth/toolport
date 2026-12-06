@@ -49,6 +49,12 @@ const CLIENT_PATHS: &[(&str, &str, Expect)] = &[
     ("vscode", "JsonServers", |h, p| {
         roaming(h, p).join("Code").join("User").join("mcp.json")
     }),
+    ("vscode-insiders", "JsonServers", |h, p| {
+        roaming(h, p)
+            .join("Code - Insiders")
+            .join("User")
+            .join("mcp.json")
+    }),
     ("amp", "JsonAmpMcpServers", |h, _| {
         h.join(".config/amp/settings.json")
     }),
@@ -345,6 +351,7 @@ fn every_moved_location_is_listed_as_legacy_on_the_right_os() {
             "omp",
             "openclaw",
             "vscode",
+            "vscode-insiders",
         ] {
             assert!(legacy(id).is_empty(), "{id} on {platform:?}");
         }

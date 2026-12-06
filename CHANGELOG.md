@@ -6,6 +6,10 @@ Entries before the rename below shipped under the project's former name, Conduit
 
 ## [Unreleased]
 
+### Added
+
+- Support for VS Code Insiders (`vscode-insiders`), reading and writing its `Code - Insiders/User/mcp.json` configuration. (#1477)
+
 ### Fixed
 
 - Toolport no longer tells clients it supports the MCP Skills extension when a
