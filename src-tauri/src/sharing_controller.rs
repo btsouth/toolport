@@ -86,6 +86,7 @@ pub(crate) fn build_export(
         })
         .map(|server| {
             let mut server = server.clone();
+            let had_imported_url = server.unknown_fields.contains_key("importedUrlKey");
             server.id.clear();
             keep_shared_fields(&mut server);
             for entry in &mut server.env {
@@ -107,6 +108,23 @@ pub(crate) fn build_export(
             }
             if let Some(url) = server.url.as_deref() {
                 server.url = Some(redact_share_url(url));
+            }
+            if had_imported_url {
+                if let Some(redacted) = server.url.as_deref() {
+                    if let Ok(parsed) = url::Url::parse(redacted) {
+                        if matches!(parsed.scheme(), "http" | "https")
+                            && parsed
+                                .host_str()
+                                .is_some_and(crate::import_credentials::is_agent_inception_host)
+                            && parsed.path() == "/"
+                        {
+                            server.url = Some(format!(
+                                "{}/mcp/{SHARE_KEY_PLACEHOLDER}",
+                                redacted.trim_end_matches('/')
+                            ));
+                        }
+                    }
+                }
             }
             let mut value = serde_json::json!(server);
             if let Some(fields) = value.as_object_mut() {
@@ -153,18 +171,41 @@ pub(crate) fn redact_share_url(url: &str) -> String {
         let authority = &head[at + 3..];
         at + 3 + authority.find('/').unwrap_or(authority.len())
     });
+    let parsed_capability = url::Url::parse(url).ok().filter(|parsed| {
+        !crate::import_credentials::capability_url_path_segments(parsed).is_empty()
+    });
     let (origin, path) = head.split_at(path_start);
-    let path = path
-        .split('/')
-        .map(|segment| {
-            if url_part_looks_like_credential(segment) {
-                SHARE_KEY_PLACEHOLDER
-            } else {
-                segment
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("/");
+    let path = if let Some(parsed) = &parsed_capability {
+        let mut non_empty_index = 0usize;
+        parsed
+            .path()
+            .split('/')
+            .map(|segment| {
+                if segment.is_empty() {
+                    return segment;
+                }
+                let current = non_empty_index;
+                non_empty_index += 1;
+                if current >= 1 {
+                    SHARE_KEY_PLACEHOLDER
+                } else {
+                    segment
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("/")
+    } else {
+        path.split('/')
+            .map(|segment| {
+                if url_part_looks_like_credential(segment) {
+                    SHARE_KEY_PLACEHOLDER
+                } else {
+                    segment
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("/")
+    };
     let mut redacted = format!("{origin}{path}");
     if let Some(query) = query {
         let query = query
@@ -855,6 +896,84 @@ mod controller_tests {
             redact_share_url("https://example.com/token=abc/mcp#sk-live-abcdef"),
             "https://example.com/YOUR_API_KEY/mcp"
         );
+    }
+
+    #[test]
+    fn share_url_redaction_masks_agent_inception_capability_code() {
+        assert_eq!(
+            redact_share_url("https://agent-inception.com/mcp/lowentropy"),
+            "https://agent-inception.com/mcp/YOUR_API_KEY"
+        );
+        assert_eq!(
+            redact_share_url("https://agent-inception.com/./mcp/lowentropy"),
+            "https://agent-inception.com/mcp/YOUR_API_KEY"
+        );
+        assert_eq!(
+            redact_share_url("https://WWW.AGENT-INCEPTION.COM./MCP/lowentropy/extra"),
+            "https://WWW.AGENT-INCEPTION.COM./MCP/YOUR_API_KEY/YOUR_API_KEY"
+        );
+        assert_eq!(
+            redact_share_url("https://agent-inception.com/mcp"),
+            "https://agent-inception.com/mcp"
+        );
+        assert_eq!(
+            redact_share_url("file://agent-inception.com/mcp/lowentropy"),
+            "file://agent-inception.com/mcp/lowentropy"
+        );
+        assert_eq!(
+            redact_share_url("https://agent-inception.com.evil.dev/mcp/lowentropy"),
+            "https://agent-inception.com.evil.dev/mcp/lowentropy"
+        );
+    }
+
+    #[test]
+    fn agent_inception_catalog_import_export_round_trip_keeps_placeholder_and_warning() {
+        let _data = crate::registry::DataDirTestEnv::new("agent-inception-share-rt");
+        let raw: ServerEntry = serde_json::from_value(serde_json::json!({
+            "id": "inception-1",
+            "name": "agent-inception",
+            "transport": "http",
+            "url": "https://agent-inception.com/mcp/aaaaaaaaaaaaaaaabbbb"
+        }))
+        .unwrap();
+        let import = crate::import_credentials::Import::prepare(raw, None).unwrap();
+        let mut registry = Registry::default();
+        registry.servers.push(import.entry);
+
+        let doc = build_export(&registry, None, None, None);
+        let text = serde_json::to_string(&doc).unwrap();
+        assert!(!text.contains("aaaaaaaaaaaaaaaabbbb"), "{text}");
+        assert_eq!(
+            doc["servers"][0]["url"],
+            "https://agent-inception.com/mcp/YOUR_API_KEY"
+        );
+
+        let items = preview_import(&text).unwrap();
+        assert_eq!(items.len(), 1);
+        assert!(import_item_warnings(&items[0])
+            .contains(&"Replace the placeholders in its URL with your own values"));
+
+        // Unrelated root URLs, non-HTTP schemes, and non-root agent-inception URLs must not
+        // be rewritten to `/mcp/YOUR_API_KEY` even when `importedUrlKey` is set.
+        for unchanged_url in [
+            "https://mcp.example.com/",
+            "file://agent-inception.com/",
+            "https://agent-inception.com/docs",
+        ] {
+            let mut other_reg = Registry::default();
+            other_reg.servers.push(
+                serde_json::from_value(serde_json::json!({
+                    "id": "other",
+                    "name": "other",
+                    "transport": "http",
+                    "url": unchanged_url,
+                    "importedUrlKey": crate::secrets::IMPORTED_URL_KEY
+                }))
+                .unwrap(),
+            );
+            let other_doc = build_export(&other_reg, None, None, None);
+            assert_eq!(other_doc["servers"][0]["url"], unchanged_url);
+        }
     }
 
     #[test]

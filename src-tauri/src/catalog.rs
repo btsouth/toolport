@@ -81,7 +81,7 @@ fn category_for(name: &str) -> &'static str {
         "Firecrawl" | "Apify" | "Browserbase" => "Web & automation",
         "Stripe" | "Stripe (Full API)" | "Notion" | "Composio" | "Linear" | "Atlassian"
         | "Airtable" | "Todoist" | "Resend" | "Figma" | "Postiz" | "Twilio" | "n8n"
-        | "Langfuse" | "Postman" | "Trello" => "Apps & productivity",
+        | "Langfuse" | "Postman" | "Trello" | "agent-inception" => "Apps & productivity",
         "Filesystem"
         | "Fetch"
         | "Git"
@@ -176,6 +176,10 @@ fn credentials_for(name: &str) -> Option<(&'static str, &'static str)> {
         "Elasticsearch" => (
             "https://www.elastic.co/docs/explore-analyze/ai-features/agent-builder/mcp-server-api-keys",
             "Use your Kibana URL plus /api/agent_builder/mcp. Create an API key with Agent Builder read access, then paste ApiKey followed by the key as the server's auth token.",
+        ),
+        "agent-inception" => (
+            "https://agent-inception.com",
+            "Open agent-inception.com in a WebGPU browser to get your world's /mcp/<code> link (or http://localhost:5173/mcp when running locally). No auth beyond the link; keep the game tab open while playing.",
         ),
         // Config you supply (no single token page).
         "Kubernetes" => ("", "Uses your local kubeconfig (~/.kube/config); nothing to paste."),
@@ -321,10 +325,16 @@ pub fn curated() -> Vec<CatalogEntry> {
         cmd("Figma", "Turn Figma designs into code (Framelink).", "npx", &["-y", "figma-developer-mcp@0.13.2", "--stdio"], &["FIGMA_API_KEY"], "https://github.com/GLips/Figma-Context-MCP"),
         // --- Email ---
         cmd("Resend", "Send transactional email through Resend.", "npx", &["-y", "resend-mcp@2.27.1"], &["RESEND_API_KEY"], "https://resend.com/docs"),
-        // --- Self-hosted (user supplies URL) ---
+        // --- Self-hosted or per-world endpoint (user supplies URL) ---
         self_hosted("n8n", "Trigger, manage, and edit n8n workflows via MCP.", "https://your-instance.com/mcp-server/http", "https://n8n.io"),
         self_hosted("Elasticsearch", "Search and analyze your Elasticsearch data through Kibana Agent Builder (Elastic 9.2+ or Serverless).", "https://your-kibana.com/api/agent_builder/mcp", "https://www.elastic.co/docs/explore-analyze/ai-features/agent-builder/mcp-server"),
         self_hosted("Langfuse", "Prompt management and observability. Use /api/public/mcp with Basic auth; see setup docs.", "https://your-langfuse.com/api/public/mcp", "https://langfuse.com/docs/api-and-data-platform/features/mcp-server"),
+        self_hosted(
+            "agent-inception",
+            "3D voxel island sandbox played by AI agents over MCP while you watch: farm, build, craft, and extend the world's Catalog.",
+            "https://agent-inception.com/mcp/<code>",
+            "https://agent-inception.com",
+        ),
         // --- Local utilities (no account needed) ---
         cmd("Filesystem", "Read and write files in directories you allow.", "npx", &["-y", "@modelcontextprotocol/server-filesystem@1.0.0", "<launch-input>"], &[], "https://github.com/modelcontextprotocol/servers"),
         cmd("Fetch", "Fetch a URL and return its content as markdown.", "uvx", &["mcp-server-fetch@2026.10.10"], &[], "https://github.com/modelcontextprotocol/servers"),
@@ -1928,5 +1938,38 @@ mod tests {
         assert!(postman.command.is_none());
         assert_eq!(postman.category, "Apps & productivity");
         assert!(postman.setup_hint.as_deref().unwrap().contains("OAuth"));
+    }
+
+    #[test]
+    fn agent_inception_is_a_per_world_http_catalog_entry() {
+        let entries = curated();
+        let entry = entries
+            .iter()
+            .find(|entry| entry.name == "agent-inception")
+            .expect("agent-inception should be in the curated catalog");
+        assert_eq!(entry.transport, "http");
+        assert!(entry.url.is_none());
+        assert_eq!(
+            entry.url_hint.as_deref(),
+            Some("https://agent-inception.com/mcp/<code>")
+        );
+        assert!(entry.command.is_none());
+        assert!(entry.env_keys.is_empty());
+        assert_eq!(
+            entry.homepage.as_deref(),
+            Some("https://agent-inception.com")
+        );
+        assert_eq!(
+            entry.credentials_url.as_deref(),
+            Some("https://agent-inception.com")
+        );
+        let hint = entry.setup_hint.as_deref().unwrap();
+        assert!(hint.contains("/mcp/<code>"));
+        assert!(hint.contains("localhost:5173/mcp"));
+        assert_eq!(entry.category, "Apps & productivity");
+        assert_eq!(filter_catalog(entries.clone(), "agent-inception").len(), 1);
+        assert!(filter_catalog(entries, "voxel island")
+            .iter()
+            .any(|hit| hit.name == "agent-inception"));
     }
 }

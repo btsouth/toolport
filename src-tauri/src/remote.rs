@@ -1568,6 +1568,9 @@ impl Redaction {
                     }
                     after_secret_name = crate::import_credentials::secret_url_name(&value);
                 }
+                for segment in crate::import_credentials::capability_url_path_segments(&parsed) {
+                    add("url_path", &segment);
+                }
             }
         }
         for env in server.env.iter().filter(|e| e.secret) {
@@ -2236,6 +2239,16 @@ mod tests {
         assert_eq!(
             result,
             "HTTP 401: [secret:url_user] [secret:url_password] [secret:url_path] [secret:token] [secret:token]; attempt 1"
+        );
+    }
+
+    #[test]
+    fn redaction_scrubs_low_entropy_agent_inception_capability_code() {
+        let server = remote_server("https://agent-inception.com/mcp/aaaaaaaaaaaaaaaabbbb", None);
+        let redaction = Redaction::for_server(&server);
+        assert_eq!(
+            redaction.text("upstream rejected code aaaaaaaaaaaaaaaabbbb".into()),
+            "upstream rejected code [secret:url_path]"
         );
     }
 
