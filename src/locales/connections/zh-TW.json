@@ -1138,5 +1138,6 @@
   "{value0} tool-change records": "{value0} 條工具變更記錄",
   "Safety is Off.": "安全已關閉。",
   "Toolport records tool changes but does not block them.": "Toolport 會記錄工具變更，但不會封鎖這些變更。",
-  "Toolport is capturing this tool's new definition. It stays blocked until then.": "Toolport 正在擷取此工具的新定義。在此之前會持續封鎖。"
+  "Toolport is capturing this tool's new definition. It stays blocked until then.": "Toolport 正在擷取此工具的新定義。在此之前會持續封鎖。",
+  "A saved credential can't be renamed. Remove it and add a new one with the name you want.": "已儲存的憑證無法重新命名。請將其移除，然後以想要的名稱新增憑證。"
 }

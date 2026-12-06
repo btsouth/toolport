@@ -1211,5 +1211,8 @@
   "Paste a setup to review it.": "貼上設定後即可檢視。",
   "Left the team, but its access token could not be removed from the keychain: {value1}. It is not used while you are not on a team, and joining again replaces it.": "已離開團隊，但無法從鑰匙圈中移除其存取權杖：{value1}。不在團隊中時不會使用它，重新加入時會被取代。",
   "Runs in the folder {folder}": "在資料夾 {folder} 中執行",
-  "{file} changed while Toolport was editing it. Nothing was written. Try again.": "Toolport 編輯期間 {file} 已遭變更。未寫入任何內容。請再試一次。"
+  "{file} changed while Toolport was editing it. Nothing was written. Try again.": "Toolport 編輯期間 {file} 已遭變更。未寫入任何內容。請再試一次。",
+  "Remote servers don't read environment variables, so Toolport would send {value0} to this server as its bearer token. Remove it, or name it Authorization if it is this server's token.": "遠端伺服器不會讀取環境變數，因此 Toolport 會把 {value0} 當作 Bearer 權杖傳送給此伺服器。請移除它；如果它就是此伺服器的權杖，請將其命名為 Authorization。",
+  "Remote servers have no environment. When this server has no other token, Toolport sends the first stored value to it as its bearer token.": "遠端伺服器沒有環境。如果此伺服器沒有其他權杖，Toolport 會把第一個儲存的值當作 Bearer 權杖傳送給它。",
+  "Not imported: {value0}. Remote servers don't read environment variables, so Toolport leaves them out rather than send one as the bearer token.": "未匯入：{value0}。遠端伺服器不會讀取環境變數，因此 Toolport 會將其排除，而不是將其作為 Bearer 權杖傳送。"
 }

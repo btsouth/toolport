@@ -1371,8 +1371,13 @@ fn guard_connect_target(server: &ServerEntry) -> Result<(), String> {
 /// source for such servers, so swallowing the error here would connect
 /// anonymous exactly like the `HTTP_AUTH_KEY` path used to.
 fn first_vaulted_secret(server: &ServerEntry) -> Result<Option<String>, String> {
+    let headers = server.unknown_fields.get("headerKeys");
     for e in &server.env {
-        if e.secret && e.value.is_none() && e.key != secrets::IMPORTED_URL_KEY {
+        if e.secret
+            && e.value.is_none()
+            && e.key != secrets::IMPORTED_URL_KEY
+            && !crate::import_credentials::header_row(headers, &e.key)
+        {
             if let Some(v) = secrets::get_secret_result(&server.id, &e.key)? {
                 return Ok(Some(v));
             }
@@ -1443,6 +1448,47 @@ pub fn connect_remote_classified(
     progress: Option<ProgressSink>,
     change_dirty: Option<Arc<AtomicU8>>,
 ) -> Result<DownstreamServer, crate::call_failure::CallFailure> {
+    connect_remote_with_mode(
+        server,
+        server_handler,
+        resource_updated,
+        progress,
+        change_dirty,
+        false,
+    )
+}
+
+pub(crate) fn connect_remote_for_editor_probe(
+    server: &ServerEntry,
+) -> Result<DownstreamServer, crate::call_failure::CallFailure> {
+    connect_remote_with_mode(server, None, None, None, None, true)
+}
+
+fn connect_remote_with_mode(
+    server: &ServerEntry,
+    server_handler: Option<ServerRequestHandler>,
+    resource_updated: Option<ResourceUpdatedSink>,
+    progress: Option<ProgressSink>,
+    change_dirty: Option<Arc<AtomicU8>>,
+    editor_probe: bool,
+) -> Result<DownstreamServer, crate::call_failure::CallFailure> {
+    // Only the editor can send a freshly typed bearer. Select it before
+    // resolving references or adding credential headers.
+    let probe_token = editor_probe
+        .then(|| {
+            server.env.iter().find_map(|row| {
+                (row.key == secrets::HTTP_AUTH_KEY
+                    && row.secret
+                    && !row.unknown_fields.contains_key("source")
+                    && !crate::import_credentials::header_row(
+                        server.unknown_fields.get("headerKeys"),
+                        &row.key,
+                    ))
+                .then_some(row.value.as_deref())
+                .flatten()
+            })
+        })
+        .flatten();
     let _destination =
         crate::local_auth::pin_http_destination(&server.id, server.url.as_deref().unwrap_or(""))?;
     let (resolved, header_values) =
@@ -1453,6 +1499,7 @@ pub fn connect_remote_classified(
         return connect_remote_inner(
             server,
             header_values,
+            probe_token,
             server_handler,
             resource_updated,
             progress,
@@ -1485,6 +1532,7 @@ pub fn connect_remote_classified(
     connect_remote_inner(
         &resolved,
         header_values,
+        probe_token,
         server_handler,
         resource_updated,
         progress,
@@ -1871,6 +1919,7 @@ fn has_imported_credentials(server: &ServerEntry) -> bool {
 fn connect_remote_inner(
     server: &ServerEntry,
     mut header_values: Vec<(String, String)>,
+    probe_token: Option<&str>,
     server_handler: Option<ServerRequestHandler>,
     resource_updated: Option<ResourceUpdatedSink>,
     progress: Option<ProgressSink>,
@@ -1914,7 +1963,7 @@ fn connect_remote_inner(
     //
     // Handled here because this is the only place that sees both the current entry
     // and the vault; the reacquire seam takes just a server id by design.
-    if !crate::secret_refs::has_references(server) {
+    if probe_token.is_none() && !crate::secret_refs::has_references(server) {
         let stale_cc =
             client_credentials_state_is_stale(server, server_id, url).or_else(|error| {
                 let update = credential_update(server_id);
@@ -1949,7 +1998,9 @@ fn connect_remote_inner(
         .iter()
         .find(|e| e.unknown_fields.contains_key("source") && e.secret)
         .and_then(|e| e.value.clone());
-    let auth = if crate::secret_refs::has_references(server) && !header_values.is_empty() {
+    let auth = if let Some(token) = probe_token {
+        Some(token.to_string())
+    } else if crate::secret_refs::has_references(server) && !header_values.is_empty() {
         None
     } else if reference_auth.is_some() {
         reference_auth.clone()
@@ -1971,7 +2022,8 @@ fn connect_remote_inner(
         // connect (SOU-474).
     };
     let sent_auth = auth.clone();
-    let (mut transport, refreshed_during_connect) = if reference_auth.is_some()
+    let (mut transport, refreshed_during_connect) = if probe_token.is_some()
+        || reference_auth.is_some()
         || crate::secret_refs::has_references(server)
     {
         require_secure_for_auth(url)?;
@@ -2006,7 +2058,11 @@ fn connect_remote_inner(
             ds.set_call_timeout(request_timeout);
             Ok(ds)
         }
-        Err(e) if is_auth_error(&e.detail) && !crate::secret_refs::has_references(server) => {
+        Err(e)
+            if probe_token.is_none()
+                && is_auth_error(&e.detail)
+                && !crate::secret_refs::has_references(server) =>
+        {
             // The transport already gets one forced refresh per token on a 401/403.
             // If it spent one during this connect, the vault now holds a token that
             // has ALREADY been rejected, so minting yet another cannot help - and
@@ -2087,6 +2143,159 @@ fn connect_remote_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn runtime_ignores_inline_bearer_and_refreshes_oauth() {
+        secrets::tests::with_isolated_vault(|| {
+            let endpoint = RotatingEndpoint::new();
+            endpoint.seed();
+            endpoint.release.send(()).unwrap();
+            let mut server = remote_server(&endpoint.url, None);
+            server.id = "rotation".into();
+            server.env = serde_json::from_value(serde_json::json!([
+                {"key":"__http_auth__", "secret":true, "value":"leftover-inline"}
+            ]))
+            .unwrap();
+            let mut connection = connect_remote(&server).unwrap();
+            assert_eq!(
+                connection.call("fixture", serde_json::json!({})).unwrap()["authorization"],
+                "Bearer token-1"
+            );
+            assert_eq!(endpoint.count(), 1);
+            assert_eq!(
+                current_credential(&server.id).unwrap().as_deref(),
+                Some("token-1")
+            );
+        });
+    }
+
+    #[test]
+    fn editor_probe_ignores_non_bearer_plain_and_sourced_rows() {
+        struct EnvGuard(&'static str, Option<std::ffi::OsString>);
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                match &self.1 {
+                    Some(prev) => std::env::set_var(self.0, prev),
+                    None => std::env::remove_var(self.0),
+                }
+            }
+        }
+        const REF_ENV: &str = "TOOLPORT_REMOTE_PROBE_REF_TEST";
+        let _env_guard = EnvGuard(REF_ENV, std::env::var_os(REF_ENV));
+        std::env::set_var(REF_ENV, "resolved-ref-token");
+
+        for (env_json, header_keys, expected_bearer) in [
+            (
+                serde_json::json!([
+                    {"key":"API_KEY", "secret":true, "value":"decoy-api-key"}
+                ]),
+                None,
+                "Bearer token-1",
+            ),
+            (
+                serde_json::json!([
+                    {"key":"REGION", "secret":false, "value":"us-east"},
+                    {"key":"__http_auth__", "secret":false, "value":"plain-bearer"}
+                ]),
+                None,
+                "Bearer token-1",
+            ),
+            (
+                serde_json::json!([
+                    {"key":"__http_auth__", "secret":true,
+                     "source":{"ref":"env:TOOLPORT_REMOTE_PROBE_REF_TEST"}}
+                ]),
+                None,
+                "Bearer [secret:http_auth]",
+            ),
+            (
+                serde_json::json!([
+                    {"key":"__http_auth__", "secret":true, "value":"decoy-header-value"}
+                ]),
+                Some(serde_json::json!([{"key":"X-Auth","env":"__http_auth__"}])),
+                "Bearer token-1",
+            ),
+        ] {
+            secrets::tests::with_isolated_vault(|| {
+                let endpoint = RotatingEndpoint::new();
+                endpoint.seed();
+                endpoint.release.send(()).unwrap();
+                let mut server = remote_server(&endpoint.url, None);
+                server.id = "rotation".into();
+                server.env = serde_json::from_value(env_json).unwrap();
+                if let Some(headers) = header_keys.clone() {
+                    server.unknown_fields.insert("headerKeys".into(), headers);
+                }
+                let mut connection = connect_remote_for_editor_probe(&server).unwrap();
+                assert_eq!(
+                    connection.call("fixture", serde_json::json!({})).unwrap()["authorization"],
+                    expected_bearer
+                );
+            });
+        }
+    }
+
+    #[test]
+    fn remote_probe_and_reference_rejections_do_not_read_oauth_state() {
+        use crate::call_failure::{AuthTarget, CallFailureKind};
+        secrets::tests::with_isolated_vault(|| {
+            let endpoint = RotatingEndpoint::new();
+            endpoint.reject_access.store(true, Ordering::SeqCst);
+            for probe_token in [Some("typed-probe"), None] {
+                let mut server = remote_server(&endpoint.url, None);
+                if probe_token.is_none() {
+                    // References have already been resolved when the inner connector runs.
+                    server.env = serde_json::from_value(serde_json::json!([
+                        {"key":"TOKEN", "secret":true, "value":"resolved-reference",
+                         "source":{"ref":"op://Private/Service/token"}}
+                    ]))
+                    .unwrap();
+                }
+                for unreadable in [CC_STATE_KEY, secrets::HTTP_AUTH_KEY] {
+                    let error = secrets::tests::with_failed_read(unreadable, || {
+                        connect_remote_inner(&server, vec![], probe_token, None, None, None, None)
+                    })
+                    .err()
+                    .expect("fixture rejects the supplied credential");
+                    let kind = if probe_token.is_some() {
+                        CallFailureKind::Auth {
+                            target: AuthTarget::Endpoint,
+                        }
+                    } else {
+                        CallFailureKind::Unavailable { after_send: true }
+                    };
+                    assert_eq!(error.kind, kind, "{error}");
+                    assert!(is_auth_error(&error.detail), "{error}");
+                }
+            }
+            assert_eq!(endpoint.count(), 0);
+        });
+    }
+
+    #[test]
+    fn remote_server_error_does_not_attempt_an_oauth_exchange() {
+        secrets::tests::with_isolated_vault(|| {
+            let endpoint = RotatingEndpoint::with_rejection(true, 500);
+            endpoint.seed();
+            endpoint.release.send(()).unwrap();
+            let mut state = load_state("rotation").unwrap().unwrap();
+            state.expires_at = Some(now_epoch_seconds() + 3600);
+            secrets::set_secret(
+                "rotation",
+                STATE_KEY,
+                &serde_json::to_string(&state).unwrap(),
+            )
+            .unwrap();
+            let mut server = remote_server(&endpoint.url, None);
+            server.id = "rotation".into();
+            endpoint.reject_access.store(true, Ordering::SeqCst);
+            let error = connect_remote(&server)
+                .err()
+                .expect("fixture returns HTTP 500");
+            assert!(error.contains("500"), "{error}");
+            assert_eq!(endpoint.count(), 0);
+        });
+    }
 
     #[test]
     fn legacy_authorization_sends_bearer_or_nothing_without_oauth() {
@@ -2175,7 +2384,12 @@ mod tests {
     #[test]
     fn legacy_headers_do_not_skip_client_credentials_state_validation() {
         secrets::tests::with_isolated_vault(|| {
-            let mut server = remote_server("https://example.com/mcp", None);
+            let endpoint = RotatingEndpoint::new();
+            let mut server = remote_server(&endpoint.url, None);
+            server.env = serde_json::from_value(serde_json::json!([
+                {"key":"__http_auth__", "secret":true, "value":"leftover-inline"}
+            ]))
+            .unwrap();
             server.client_credentials = Some(crate::registry::ClientCredentials {
                 client_id: "client".into(),
                 ..Default::default()
@@ -2187,6 +2401,11 @@ mod tests {
             secrets::set_secret(&server.id, "API_HEADER", "header-fixture").unwrap();
             let result = secrets::tests::with_failed_read(CC_STATE_KEY, || connect_remote(&server));
             assert!(result.err().unwrap().contains("client-credentials state"));
+            let error = connect_remote(&server)
+                .err()
+                .expect("client secret is missing");
+            assert!(error.contains("no client secret is vaulted"), "{error}");
+            assert_eq!(endpoint.count(), 0);
         });
     }
     #[test]
@@ -2489,6 +2708,10 @@ mod tests {
         }
 
         fn with_rotation(rotates: bool) -> Self {
+            Self::with_rejection(rotates, 401)
+        }
+
+        fn with_rejection(rotates: bool, rejection_status: u16) -> Self {
             let server = Arc::new(tiny_http::Server::http("127.0.0.1:0").unwrap());
             let url = format!("http://{}/token", server.server_addr());
             let exchanges = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -2506,7 +2729,9 @@ mod tests {
                     request.as_reader().read_to_string(&mut body).unwrap();
                     if !body.contains("grant_type=refresh_token") {
                         if reject.load(Ordering::SeqCst) {
-                            request.respond(tiny_http::Response::empty(401)).unwrap();
+                            request
+                                .respond(tiny_http::Response::empty(rejection_status))
+                                .unwrap();
                             continue;
                         }
                         let message: serde_json::Value = serde_json::from_str(&body).unwrap();

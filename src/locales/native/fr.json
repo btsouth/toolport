@@ -1211,5 +1211,8 @@
   "Paste a setup to review it.": "Collez une configuration pour la vérifier.",
   "Left the team, but its access token could not be removed from the keychain: {value1}. It is not used while you are not on a team, and joining again replaces it.": "Vous avez quitté l'équipe, mais son jeton d'accès n'a pas pu être retiré du trousseau : {value1}. Il n'est pas utilisé tant que vous n'êtes dans aucune équipe, et il est remplacé si vous la rejoignez à nouveau.",
   "Runs in the folder {folder}": "S'exécute dans le dossier {folder}",
-  "{file} changed while Toolport was editing it. Nothing was written. Try again.": "{file} a changé pendant que Toolport le modifiait. Rien n'a été écrit. Réessayez."
+  "{file} changed while Toolport was editing it. Nothing was written. Try again.": "{file} a changé pendant que Toolport le modifiait. Rien n'a été écrit. Réessayez.",
+  "Remote servers don't read environment variables, so Toolport would send {value0} to this server as its bearer token. Remove it, or name it Authorization if it is this server's token.": "Les serveurs distants ne lisent pas les variables d'environnement : Toolport enverrait donc {value0} à ce serveur comme jeton bearer. Supprimez-la, ou nommez-la Authorization s'il s'agit du jeton de ce serveur.",
+  "Remote servers have no environment. When this server has no other token, Toolport sends the first stored value to it as its bearer token.": "Les serveurs distants n'ont pas d'environnement. Si ce serveur n'a pas d'autre jeton, Toolport lui envoie la première valeur enregistrée comme jeton bearer.",
+  "Not imported: {value0}. Remote servers don't read environment variables, so Toolport leaves them out rather than send one as the bearer token.": "Non importé : {value0}. Les serveurs distants ne lisent pas les variables d'environnement, donc Toolport les ignore au lieu d'en envoyer une comme jeton Bearer."
 }

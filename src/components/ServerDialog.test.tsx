@@ -103,6 +103,283 @@ describe("ServerDialog", () => {
     api.setServerEnabled.mockResolvedValue(savedRegistry("demo"));
   });
 
+  it("blocks saving and testing a local credential after switching to a remote server", async () => {
+    const user = userEvent.setup();
+    render(
+      <ServerDialog
+        autoOpen
+        editId="demo"
+        initial={savedRegistry("demo").servers[0]}
+        onSaved={vi.fn()}
+      />,
+    );
+    await user.click(screen.getByLabelText("Transport"));
+    await user.click(screen.getByRole("option", { name: "http (remote)" }));
+    await user.type(screen.getByLabelText("URL"), "https://example.com/mcp");
+    expect(screen.getByText(/Toolport would send KEY_A/)).toBeVisible();
+    expect(screen.getByRole("button", { name: "Save" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Test connection" })).toBeDisabled();
+    expect(screen.getAllByPlaceholderText("ENV_NAME")[0]).toHaveAttribute("readonly");
+    for (const key of ["KEY_A", "KEY_B", "KEY_C"]) {
+      expect(screen.getByText(new RegExp(`Toolport would send ${key}`))).toBeVisible();
+      await user.click(screen.getAllByRole("button", { name: "Remove variable" })[0]);
+    }
+    expect(screen.getByRole("button", { name: "Save" })).toBeEnabled();
+    expect(api.updateServer).not.toHaveBeenCalled();
+  });
+
+  it("sends an edited remote bearer with the edit and keeps it typed when the save fails", async () => {
+    const user = userEvent.setup();
+    const initial: ServerEntry = {
+      ...savedRegistry("demo").servers[0],
+      transport: "sse",
+      command: null,
+      url: "https://example.com/mcp",
+      env: [
+        { key: "Authorization", value: null, secret: true },
+        { key: "LEGACY_TOKEN", value: null, secret: true },
+      ],
+    };
+    api.updateServer.mockRejectedValueOnce("Keychain unavailable");
+    render(<ServerDialog autoOpen editId="demo" initial={initial} onSaved={vi.fn()} />);
+    const token = screen.getAllByPlaceholderText("•••• (saved)")[0];
+    await user.type(token, "Bearer synthetic-new");
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    await expectFooterError("Couldn't save demo: Keychain unavailable");
+    expect(api.updateServer).toHaveBeenCalledWith(
+      expect.objectContaining({
+        env: [
+          { key: "Authorization", value: "Bearer synthetic-new", secret: true },
+          { key: "LEGACY_TOKEN", value: null, secret: true },
+        ],
+      }),
+    );
+    expect(api.setSecret).not.toHaveBeenCalled();
+    expect(token).toHaveValue("Bearer synthetic-new");
+  });
+
+  it("adds a new bearer to a remote edit without calling setSecret after saving", async () => {
+    const user = userEvent.setup();
+    const registry = savedRegistry("demo");
+    const initial: ServerEntry = {
+      ...registry.servers[0],
+      transport: "http",
+      command: null,
+      url: "https://example.com/mcp",
+      env: [],
+    };
+    const onSaved = vi.fn();
+    api.updateServer.mockResolvedValueOnce(registry);
+    render(<ServerDialog autoOpen editId="demo" initial={initial} onSaved={onSaved} />);
+    await user.click(screen.getByRole("button", { name: "Bearer token" }));
+    await user.type(screen.getByPlaceholderText("value"), "Bearer synthetic-new");
+    expect(screen.getByRole("button", { name: "Save" })).toBeEnabled();
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(onSaved).toHaveBeenCalledWith(registry));
+    expect(api.updateServer).toHaveBeenCalledWith(
+      expect.objectContaining({
+        env: [{ key: "Authorization", value: "Bearer synthetic-new", secret: true }],
+      }),
+    );
+    expect(api.setSecret).not.toHaveBeenCalled();
+  });
+
+  it("accepts the declared names of header credentials when duplicating a remote server", async () => {
+    const user = userEvent.setup();
+    const registry = savedRegistry("demo");
+    const initial: ServerEntry = {
+      ...registry.servers[0],
+      transport: "http",
+      command: null,
+      url: "https://example.com/mcp",
+      headerKeys: [{ key: "X-Custom" }, { key: "X-Api-Key", env: "HEADER_TOKEN" }],
+      env: [
+        { key: "X-Custom", secret: true, value: null },
+        { key: "HEADER_TOKEN", secret: true, value: null },
+        { key: "UNDECLARED_TOKEN", secret: true, value: null },
+      ],
+    };
+    const onSaved = vi.fn();
+    api.addServerWithRows.mockResolvedValueOnce(rowsResult(registry));
+    render(<ServerDialog autoOpen initial={initial} onSaved={onSaved} />);
+    const add = screen.getByRole("button", { name: "Add" });
+    expect(add).toBeDisabled();
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      /Toolport would send UNDECLARED_TOKEN/,
+    );
+    await user.click(screen.getAllByRole("button", { name: "Remove variable" })[2]);
+    const values = screen.getAllByPlaceholderText("•••• (saved)");
+    const keys = screen.getAllByPlaceholderText("ENV_NAME");
+    expect(keys[0]).toBeEnabled();
+    expect(keys[0]).not.toHaveAttribute("readonly");
+    expect(keys[0]).not.toHaveAttribute("title");
+    await user.type(values[0], "synthetic-header");
+    await user.type(values[1], "synthetic-alias");
+    expect(screen.getByRole("button", { name: "Add" })).toBeEnabled();
+    await user.click(screen.getByRole("button", { name: "Add" }));
+    await waitFor(() => expect(onSaved).toHaveBeenCalledWith(registry));
+    expect(api.addServerWithRows).toHaveBeenCalledWith(
+      expect.objectContaining({
+        headerKeys: initial.headerKeys,
+        env: [
+          { key: "X-Custom", secret: true, value: "synthetic-header" },
+          { key: "HEADER_TOKEN", secret: true, value: "synthetic-alias" },
+        ],
+      }),
+    );
+  });
+
+  it("keeps legacy remote rows while refusing a plain row made into a bearer candidate", async () => {
+    const user = userEvent.setup();
+    const initial: ServerEntry = {
+      ...savedRegistry("demo").servers[0],
+      transport: "http",
+      command: null,
+      url: "https://example.com/mcp",
+      env: [
+        { key: "LEGACY", value: null, secret: true },
+        {
+          key: "REFERENCE",
+          value: null,
+          secret: false,
+          source: { ref: "op://Private/Service/token" },
+        },
+        { key: "REGION", value: "eu", secret: false },
+      ],
+    };
+    render(<ServerDialog autoOpen editId="demo" initial={initial} onSaved={vi.fn()} />);
+    const save = screen.getByRole("button", { name: "Save" });
+    expect(save).toBeEnabled();
+    const keys = screen.getAllByPlaceholderText("ENV_NAME");
+    expect(keys[0]).toHaveAttribute("readonly");
+    expect(keys[0]).toHaveAttribute("title", expect.stringContaining("can't be renamed"));
+    expect(keys[2]).not.toHaveAttribute("readonly");
+    expect(keys[2]).not.toHaveAttribute("title");
+    await user.click(
+      screen.getByRole("checkbox", { name: "Keep REFERENCE in keychain" }),
+    );
+    expect(save).toBeEnabled();
+    const region = screen.getByRole("checkbox", { name: "Keep REGION in keychain" });
+    await user.click(region);
+    expect(save).toBeDisabled();
+    expect(screen.getByRole("alert")).toHaveTextContent(/Toolport would send REGION/);
+    await user.click(region);
+    expect(save).toBeEnabled();
+  });
+
+  it("masks a plain Authorization row only when the transport is remote", async () => {
+    const user = userEvent.setup();
+    const initial = {
+      ...savedRegistry("demo").servers[0],
+      env: [{ key: "Authorization", value: "synthetic", secret: false }],
+    };
+    render(<ServerDialog autoOpen editId="demo" initial={initial} onSaved={vi.fn()} />);
+    const value = screen.getByPlaceholderText("•••• (saved)");
+    expect(value).toHaveAttribute("type", "text");
+    await user.click(screen.getByLabelText("Transport"));
+    await user.click(screen.getByRole("option", { name: "http (remote)" }));
+    expect(value).toHaveAttribute("type", "password");
+    expect(value).toHaveValue("synthetic");
+    await user.click(screen.getByLabelText("Transport"));
+    await user.click(screen.getByRole("option", { name: "stdio (local command)" }));
+    expect(value).toHaveAttribute("type", "text");
+  });
+
+  it("vaults only supplied credential values after a local edit", async () => {
+    const user = userEvent.setup();
+    const registry = savedRegistry("demo");
+    const initial: ServerEntry = {
+      ...registry.servers[0],
+      env: [
+        { key: "TYPED", value: null, secret: true },
+        { key: "EMPTY", value: null, secret: true },
+        { key: "REGION", value: "eu", secret: false },
+        {
+          key: "REFERENCE",
+          value: null,
+          secret: true,
+          source: { ref: "op://Private/Service/token" },
+        },
+      ],
+    };
+    const onSaved = vi.fn();
+    api.updateServer.mockResolvedValueOnce(registry);
+    api.setSecret.mockResolvedValueOnce(registry);
+    render(<ServerDialog autoOpen editId="demo" initial={initial} onSaved={onSaved} />);
+    await user.type(screen.getAllByPlaceholderText("•••• (saved)")[0], "synthetic");
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(onSaved).toHaveBeenCalledWith(registry));
+    expect(api.setSecret.mock.calls).toEqual([["demo", "TYPED", "synthetic"]]);
+    expect(api.updateServer).toHaveBeenCalledWith(
+      expect.objectContaining({
+        env: initial.env,
+      }),
+    );
+  });
+
+  it("defaults a named pasted bearer to the keychain even when marked plain", async () => {
+    const user = userEvent.setup();
+    api.parseServerSnippet.mockResolvedValueOnce([
+      {
+        name: "remote",
+        transport: "http",
+        command: null,
+        args: [],
+        url: "https://example.com/mcp",
+        bearerEnv: "NAMED_BEARER",
+        env: [{ key: "NAMED_BEARER", value: "synthetic", secret: false }],
+      },
+      {
+        name: "local",
+        transport: "stdio",
+        command: "npx",
+        args: [],
+        url: null,
+        env: [{ key: "REGION", value: "eu", secret: false }],
+      },
+    ]);
+    render(<ServerDialog autoOpen onSaved={vi.fn()} />);
+    await user.click(screen.getByRole("button", { name: "Paste from client config" }));
+    await user.type(screen.getByPlaceholderText(/Paste a config snippet/i), "pasted");
+    await user.click(screen.getByRole("button", { name: "Parse & fill" }));
+    expect(
+      await screen.findByRole("checkbox", { name: /Keep NAMED_BEARER in keychain/ }),
+    ).toBeChecked();
+    expect(
+      screen.getByRole("checkbox", { name: /Keep REGION in keychain/ }),
+    ).not.toBeChecked();
+  });
+
+  it("saves a stdio Authorization secret under its original name", async () => {
+    const user = userEvent.setup();
+    const registry = savedRegistry("demo");
+    const initial: ServerEntry = {
+      ...registry.servers[0],
+      env: [{ key: "Authorization", secret: true, value: null }],
+    };
+    api.updateServer.mockResolvedValueOnce(registry);
+    api.setSecret.mockResolvedValueOnce(registry);
+    render(<ServerDialog autoOpen editId="demo" initial={initial} onSaved={vi.fn()} />);
+    await user.type(
+      screen.getByPlaceholderText("•••• (saved)"),
+      "synthetic-local-secret",
+    );
+    expect(screen.getByRole("button", { name: "Save" })).toBeEnabled();
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() =>
+      expect(api.setSecret).toHaveBeenCalledWith(
+        "demo",
+        "Authorization",
+        "synthetic-local-secret",
+      ),
+    );
+    expect(api.updateServer).toHaveBeenCalledWith(
+      expect.objectContaining({
+        env: [{ key: "Authorization", secret: true, value: null }],
+      }),
+    );
+  });
+
   it("waits for each field to blur before showing its validation error", async () => {
     const user = userEvent.setup();
     render(<ServerDialog autoOpen onSaved={vi.fn()} />);
