@@ -759,6 +759,7 @@ const CODING_AGENTS: &[&str] = &[
     "opencode",
     "windsurf",
     "vscode",
+    "vscode-insiders",
     "zed",
     "amp",
     "kilo-code",

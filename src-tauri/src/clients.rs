@@ -17699,6 +17699,7 @@ command = "npx"
 
     #[test]
     fn vscode_insiders_connect_and_disconnect_preserve_jsonc_and_other_servers() {
+        let _data = crate::registry::DataDirTestEnv::new("vscode-insiders-jsonc");
         let path = temp_path("vscode-insiders-mcp-jsonc");
         std::fs::write(
             &path,
@@ -17719,7 +17720,10 @@ command = "npx"
         let lenient = config_is_whole_app_state("vscode-insiders");
         let entry = sample_gateway(None, "vscode-insiders");
 
-        edit_format(def.format, &path, Some(&entry), lenient).unwrap();
+        mutation::run("vscode-insiders", &path, def.format, || {
+            edit_format(def.format, &path, Some(&entry), lenient)
+        })
+        .unwrap();
         let connected = std::fs::read_to_string(&path).unwrap();
         assert!(
             connected.contains("// Keep this JSONC comment"),
@@ -17729,7 +17733,10 @@ command = "npx"
         assert!(parsed.iter().any(|s| s.name == GATEWAY_ENTRY_NAME));
         assert!(parsed.iter().any(|s| s.name == "native"));
 
-        edit_format(def.format, &path, None, lenient).unwrap();
+        mutation::run("vscode-insiders", &path, def.format, || {
+            edit_format(def.format, &path, None, lenient)
+        })
+        .unwrap();
         let disconnected = std::fs::read_to_string(&path).unwrap();
         std::fs::remove_file(&path).ok();
         assert!(

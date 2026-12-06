@@ -55,7 +55,7 @@ pub(super) fn client_logo(id: &str) -> gtk::Image {
         "claude-desktop" => Some(include_bytes!("../../icons/client-logos/claude.png")),
         "claude-code" => Some(include_bytes!("../../icons/client-logos/claude-code.png")),
         "cursor" => Some(include_bytes!("../../icons/client-logos/cursor.png")),
-        "vscode" => Some(include_bytes!("../../icons/client-logos/vscode.png")),
+        "vscode" | "vscode-insiders" => Some(include_bytes!("../../icons/client-logos/vscode.png")),
         "codex" => Some(include_bytes!("../../icons/client-logos/codex.png")),
         "antigravity" => Some(include_bytes!("../../icons/client-logos/antigravity.png")),
         "gemini-cli" => Some(include_bytes!("../../icons/client-logos/gemini-cli.png")),
