@@ -4,10 +4,18 @@ use super::*;
 const ORIGINAL: &str = "{\n  \"keep\": 1,\n  \"mcpServers\": {\n    \"github\": {\n      \"command\": \"gh-mcp\",\n      \"env\": {\"GITHUB_TOKEN\": \"ghp_syntheticSharedConfig000000000001\"}\n    }\n  }\n}\n";
 
 struct Fixture {
+    home: PathBuf,
     path: PathBuf,
-    _vars: Vec<clients::EnvRestore>,
+    _paths: (clients::TestHome, clients::EnvRestore),
     _env: std::sync::MutexGuard<'static, ()>,
     _registry: std::sync::MutexGuard<'static, ()>,
+}
+
+fn test_client_home(home: &Path) -> (clients::TestHome, clients::EnvRestore) {
+    (
+        clients::TestHome::set(home),
+        clients::EnvRestore::set("XDG_CONFIG_HOME", home),
+    )
 }
 
 /// Call inside `with_isolated_vault`: a scratch data dir and synthetic vault.
@@ -16,14 +24,16 @@ fn fixture() -> Fixture {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let env = clients::env_test_lock();
-    let xdg = registry::conduit_dir().unwrap().join("xdg");
-    std::fs::create_dir_all(xdg.join("devin")).unwrap();
-    let path = xdg.join("devin").join("mcp_config.json");
+    let home = registry::conduit_dir().unwrap().join("client-home");
+    let paths = test_client_home(&home);
+    let path = PathBuf::from(clients::detect_client("windsurf").unwrap().config_path);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(&path, ORIGINAL).unwrap();
     registry::save(&Registry::default()).unwrap();
     Fixture {
+        home,
         path,
-        _vars: vec![clients::EnvRestore::set("XDG_CONFIG_HOME", &xdg)],
+        _paths: paths,
         _env: env,
         _registry: registry_lock,
     }
@@ -448,9 +458,9 @@ fn connect_and_disconnect_on_one_file_serialize_on_the_path_lock() {
         let fx = fixture();
         connect("windsurf").unwrap();
         let held = clients::shared::lock(&fx.path).unwrap();
-        let xdg = fx.path.parent().unwrap().parent().unwrap().to_path_buf();
+        let home = fx.home.clone();
         let join = std::thread::spawn(move || {
-            let _xdg = clients::EnvRestore::set("XDG_CONFIG_HOME", &xdg);
+            let _paths = test_client_home(&home);
             connect_client_stdio("devin-cli", None, false).map(|_| ())
         });
         std::thread::sleep(std::time::Duration::from_millis(700));
@@ -458,15 +468,15 @@ fn connect_and_disconnect_on_one_file_serialize_on_the_path_lock() {
         drop(held);
         join.join().unwrap().unwrap();
         assert_eq!(records(), ["devin-cli", "windsurf"]);
-        let xdg = fx.path.parent().unwrap().parent().unwrap().to_path_buf();
+        let home = fx.home.clone();
         let leave = std::thread::spawn(move || {
-            let _xdg = clients::EnvRestore::set("XDG_CONFIG_HOME", &xdg);
+            let _paths = test_client_home(&home);
             disconnect_client("windsurf").map(|_| ())
         });
         let again = std::thread::spawn({
-            let xdg = fx.path.parent().unwrap().parent().unwrap().to_path_buf();
+            let home = fx.home.clone();
             move || {
-                let _xdg = clients::EnvRestore::set("XDG_CONFIG_HOME", &xdg);
+                let _paths = test_client_home(&home);
                 connect_client_stdio("devin-cli", None, false).map(|_| ())
             }
         });
@@ -667,8 +677,8 @@ fn the_group_comes_from_facts_after_the_owner_moves_off_the_file() {
         joined("windsurf", "devin-cli");
         // Both Devin apps now resolve elsewhere; the receipt and records still name P.
         let elsewhere = registry::conduit_dir().unwrap().join("moved");
-        std::fs::create_dir_all(elsewhere.join("devin")).unwrap();
-        let _moved = clients::EnvRestore::set("XDG_CONFIG_HOME", &elsewhere);
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let _moved = test_client_home(&elsewhere);
         assert_eq!(group("windsurf").path, fx.path);
         disconnect_client("windsurf").unwrap();
         assert_eq!(carrier(&fx.path).as_deref(), Some("devin-cli"));
@@ -873,9 +883,9 @@ fn recovery_retry_and_discard_wait_for_the_path_lock() {
             let id = pending().expect("a pending recovery").id;
             let before = read(&fx.path);
             let held = clients::shared::lock(&fx.path).unwrap();
-            let xdg = fx.path.parent().unwrap().parent().unwrap().to_path_buf();
+            let home = fx.home.clone();
             let worker = std::thread::spawn(move || {
-                let _xdg = clients::EnvRestore::set("XDG_CONFIG_HOME", &xdg);
+                let _paths = test_client_home(&home);
                 if discarding {
                     clients::recovery::discard(&id)
                 } else {
