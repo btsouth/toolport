@@ -233,6 +233,7 @@ async function replay(profile) {
     // Assert fast work finishes while the slow call is known to be dispatched.
     await fixture.dispatched(
       (r) => r.method === "tools/call" && r.params.name === "sleep",
+      "slow sleep call dispatched",
     );
     const fast = await client.call("mock__echo", { text: "concurrent fast" });
     success(fast);
@@ -240,7 +241,10 @@ async function replay(profile) {
     assert(slowPending, "slow call completed before concurrent fast call");
     client.cancel(slowId, "fixture done");
     assert((await slow).cancelled, "cancelled call was answered");
-    await fixture.dispatched((r) => r.method === "notifications/cancelled");
+    await fixture.dispatched(
+      (r) => r.method === "notifications/cancelled",
+      "notifications/cancelled forwarded downstream",
+    );
     // Outlast the server's own answer: nothing may arrive for the cancelled ID
     // (the client asserts that on every message it reads).
     await new Promise((resolve) =>
@@ -262,6 +266,7 @@ async function replay(profile) {
     await catalog(client, "mock__echo");
     await fixture.untilRecords(
       (records) => records.filter((r) => r.method === "initialize").length > starts,
+      "downstream re-initialized after oversized frame",
     );
     success(await client.call("mock__echo", { text: "after oversized" }));
     pass(`${profile.id}: bounded large output and oversized-frame recovery`);
@@ -272,6 +277,7 @@ async function replay(profile) {
     await catalog(client, "mock__echo");
     await fixture.untilRecords(
       (records) => records.filter((r) => r.method === "initialize").length > starts,
+      "downstream re-initialized after crash",
     );
     success(await client.call("mock__echo", { text: "after crash" }));
     assert.equal(
@@ -292,6 +298,7 @@ async function replay(profile) {
       (records) =>
         records.filter((r) => r.method === "tools/call" && r.params.name === "sleep")
           .length > previous,
+      "in-flight sleep call dispatched before daemon kill",
     );
     await fixture.killDaemon();
     assert(failed(await inflight));

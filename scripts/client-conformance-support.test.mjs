@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { access, readFile, writeFile } from "node:fs/promises";
+import { access, appendFile, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import test from "node:test";
 import {
@@ -237,6 +237,52 @@ test("cleanup waits for daemon and mock exit before removing their working direc
     await assert.rejects(access(fixture.home), { code: "ENOENT" });
   } finally {
     await Promise.all(children.map(stop));
+    await fixture.close();
+  }
+});
+
+test("transcript waits see records without any file-system event", async () => {
+  const fixture = await Fixture.create("cursor");
+  try {
+    // A partial line is not a record yet, and must not fail the read.
+    await writeFile(fixture.transcript, '{"method":"initialize"}\n{"method":"notif');
+    assert.deepEqual(await fixture.records(), [{ method: "initialize" }]);
+    // Finish the line from a timer while the wait is already polling.
+    setTimeout(() => appendFile(fixture.transcript, 'ications/cancelled"}\n'), 100);
+    await fixture.dispatched(
+      (r) => r.method === "notifications/cancelled",
+      "cancellation forwarded",
+      5_000,
+    );
+  } finally {
+    await fixture.close();
+  }
+});
+
+test("transcript deadline names the fixture, the condition and the last records", async () => {
+  const fixture = await Fixture.create("cursor");
+  fixture.diagnosticsKey = "cursor-7";
+  try {
+    await writeFile(
+      fixture.transcript,
+      Array.from({ length: 7 }, (_, i) => JSON.stringify({ method: `m${i}` })).join(
+        "\n",
+      ) + "\n",
+    );
+    await assert.rejects(
+      fixture.dispatched((r) => r.method === "never", "a record that never comes", 50),
+      (error) => {
+        assert.match(
+          error.message,
+          /^cursor-7: downstream dispatch deadline after 50 ms/,
+        );
+        assert.match(error.message, /waiting for a record that never comes; 7 records/);
+        assert.match(error.message, /"m2"[\s\S]*"m6"/);
+        assert.doesNotMatch(error.message, /"m1"/);
+        return true;
+      },
+    );
+  } finally {
     await fixture.close();
   }
 });
