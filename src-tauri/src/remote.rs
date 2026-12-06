@@ -1371,8 +1371,13 @@ fn guard_connect_target(server: &ServerEntry) -> Result<(), String> {
 /// source for such servers, so swallowing the error here would connect
 /// anonymous exactly like the `HTTP_AUTH_KEY` path used to.
 fn first_vaulted_secret(server: &ServerEntry) -> Result<Option<String>, String> {
+    let headers = server.unknown_fields.get("headerKeys");
     for e in &server.env {
-        if e.secret && e.value.is_none() && e.key != secrets::IMPORTED_URL_KEY {
+        if e.secret
+            && e.value.is_none()
+            && e.key != secrets::IMPORTED_URL_KEY
+            && !crate::import_credentials::header_row(headers, &e.key)
+        {
             if let Some(v) = secrets::get_secret_result(&server.id, &e.key)? {
                 return Ok(Some(v));
             }
@@ -1897,6 +1902,13 @@ fn connect_remote_inner(
     let block_private = is_untrusted_source(server.source.as_deref());
     let request_timeout = request_timeout(server)?;
     let initialize_timeout = server.initialize_timeout()?.unwrap_or(request_timeout);
+    // The editor supplies its unsaved token in the canonical slot for this
+    // probe only. It never consults or refreshes the saved sign-in.
+    let probe_token = server.env.iter().find_map(|row| {
+        (row.key == secrets::HTTP_AUTH_KEY && row.secret)
+            .then_some(row.value.as_deref())
+            .flatten()
+    });
     // First connect for a headless server: mint a token now. Only this path has the
     // registry config (client id, method, scopes); every later reacquisition runs
     // from the state vaulted here, which is why it can go through the shared seam
@@ -1914,7 +1926,7 @@ fn connect_remote_inner(
     //
     // Handled here because this is the only place that sees both the current entry
     // and the vault; the reacquire seam takes just a server id by design.
-    if !crate::secret_refs::has_references(server) {
+    if probe_token.is_none() && !crate::secret_refs::has_references(server) {
         let stale_cc =
             client_credentials_state_is_stale(server, server_id, url).or_else(|error| {
                 let update = credential_update(server_id);
@@ -1949,7 +1961,9 @@ fn connect_remote_inner(
         .iter()
         .find(|e| e.unknown_fields.contains_key("source") && e.secret)
         .and_then(|e| e.value.clone());
-    let auth = if crate::secret_refs::has_references(server) && !header_values.is_empty() {
+    let auth = if let Some(token) = probe_token {
+        Some(token.to_string())
+    } else if crate::secret_refs::has_references(server) && !header_values.is_empty() {
         None
     } else if reference_auth.is_some() {
         reference_auth.clone()
@@ -1971,7 +1985,8 @@ fn connect_remote_inner(
         // connect (SOU-474).
     };
     let sent_auth = auth.clone();
-    let (mut transport, refreshed_during_connect) = if reference_auth.is_some()
+    let (mut transport, refreshed_during_connect) = if probe_token.is_some()
+        || reference_auth.is_some()
         || crate::secret_refs::has_references(server)
     {
         require_secure_for_auth(url)?;
@@ -2006,7 +2021,11 @@ fn connect_remote_inner(
             ds.set_call_timeout(request_timeout);
             Ok(ds)
         }
-        Err(e) if is_auth_error(&e.detail) && !crate::secret_refs::has_references(server) => {
+        Err(e)
+            if probe_token.is_none()
+                && is_auth_error(&e.detail)
+                && !crate::secret_refs::has_references(server) =>
+        {
             // The transport already gets one forced refresh per token on a 401/403.
             // If it spent one during this connect, the vault now holds a token that
             // has ALREADY been rejected, so minting yet another cannot help - and

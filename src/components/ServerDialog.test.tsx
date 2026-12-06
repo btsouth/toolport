@@ -103,6 +103,61 @@ describe("ServerDialog", () => {
     api.setServerEnabled.mockResolvedValue(savedRegistry("demo"));
   });
 
+  it("blocks saving and testing a local credential after switching to a remote server", async () => {
+    const user = userEvent.setup();
+    render(
+      <ServerDialog
+        autoOpen
+        editId="demo"
+        initial={savedRegistry("demo").servers[0]}
+        onSaved={vi.fn()}
+      />,
+    );
+    await user.click(screen.getByLabelText("Transport"));
+    await user.click(screen.getByRole("option", { name: "http (remote)" }));
+    await user.type(screen.getByLabelText("URL"), "https://example.com/mcp");
+    expect(screen.getByText(/Toolport would send KEY_A/)).toBeVisible();
+    expect(screen.getByRole("button", { name: "Save" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Test connection" })).toBeDisabled();
+    expect(screen.getAllByPlaceholderText("ENV_NAME")[0]).toHaveAttribute("readonly");
+    for (const key of ["KEY_A", "KEY_B", "KEY_C"]) {
+      expect(screen.getByText(new RegExp(`Toolport would send ${key}`))).toBeVisible();
+      await user.click(screen.getAllByRole("button", { name: "Remove variable" })[0]);
+    }
+    expect(screen.getByRole("button", { name: "Save" })).toBeEnabled();
+    expect(api.updateServer).not.toHaveBeenCalled();
+  });
+
+  it("sends an edited remote bearer with the edit and keeps it typed when the save fails", async () => {
+    const user = userEvent.setup();
+    const initial: ServerEntry = {
+      ...savedRegistry("demo").servers[0],
+      transport: "sse",
+      command: null,
+      url: "https://example.com/mcp",
+      env: [
+        { key: "Authorization", value: null, secret: true },
+        { key: "LEGACY_TOKEN", value: null, secret: true },
+      ],
+    };
+    api.updateServer.mockRejectedValueOnce("Keychain unavailable");
+    render(<ServerDialog autoOpen editId="demo" initial={initial} onSaved={vi.fn()} />);
+    const token = screen.getAllByPlaceholderText("•••• (saved)")[0];
+    await user.type(token, "Bearer synthetic-new");
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    await expectFooterError("Couldn't save demo: Keychain unavailable");
+    expect(api.updateServer).toHaveBeenCalledWith(
+      expect.objectContaining({
+        env: [
+          { key: "Authorization", value: "Bearer synthetic-new", secret: true },
+          { key: "LEGACY_TOKEN", value: null, secret: true },
+        ],
+      }),
+    );
+    expect(api.setSecret).not.toHaveBeenCalled();
+    expect(token).toHaveValue("Bearer synthetic-new");
+  });
+
   it("waits for each field to blur before showing its validation error", async () => {
     const user = userEvent.setup();
     render(<ServerDialog autoOpen onSaved={vi.fn()} />);

@@ -1162,6 +1162,22 @@ pub(super) fn review_with_notice(
         error_chip.set_visible(false);
         row.add_suffix(&error_chip);
         rows.append(&check);
+        if !item.skipped_env.is_empty() {
+            let skipped = gtk::Label::builder()
+                .wrap(true)
+                .xalign(0.0)
+                .margin_start(16)
+                .margin_end(16)
+                .margin_bottom(8)
+                .css_classes(["dim-label", "caption"])
+                .build();
+            l10n::bind_formatted_label(
+                &skipped,
+                "Not imported: {value0}. Remote servers don't read environment variables, so Toolport leaves them out rather than send one as the bearer token.",
+                &[("value0", &item.skipped_env.join(", "))],
+            );
+            rows.append(&skipped);
+        }
         let row_error = gtk::Label::builder()
             .wrap(true)
             .xalign(0.0)
@@ -2661,6 +2677,7 @@ mod tests {
                     present: true,
                     required: true,
                 }],
+                skipped_env: Vec::new(),
                 unsupported: None,
                 updates: Vec::new(),
                 source_name: None,
@@ -2736,6 +2753,7 @@ mod tests {
                     present: false,
                     required: false,
                 }],
+                skipped_env: Vec::new(),
                 unsupported: None,
                 updates: vec![],
                 source_name: None,
@@ -2783,6 +2801,7 @@ mod tests {
             env_keys: Vec::new(),
             is_new: true,
             credentials: Vec::new(),
+            skipped_env: Vec::new(),
             unsupported: unsupported.map(str::to_string),
             updates: Vec::new(),
             source_name: source.map(str::to_string),
@@ -2890,6 +2909,7 @@ mod tests {
             env_keys: Vec::new(),
             is_new: true,
             credentials: Vec::new(),
+            skipped_env: Vec::new(),
             unsupported: unsupported.map(str::to_string),
             updates: Vec::new(),
             source_name: None,
@@ -3042,6 +3062,7 @@ mod tests {
                     present: false,
                     required: true,
                 }],
+                skipped_env: Vec::new(),
                 unsupported: None,
                 updates: vec!["Environment".into(), "Launch settings".into()],
                 source_name: None,
@@ -3280,6 +3301,7 @@ mod tests {
                 } else {
                     Vec::new()
                 },
+                skipped_env: Vec::new(),
                 unsupported: None,
                 updates: Vec::new(),
                 source_name: None,
@@ -3485,6 +3507,7 @@ mod tests {
             env_keys: vec![],
             is_new: true,
             credentials: vec![],
+            skipped_env: Vec::new(),
             unsupported: None,
             updates: vec![],
         };

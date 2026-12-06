@@ -3371,6 +3371,7 @@ impl ClientPage {
                     .map(|env| env.key.clone())
                     .collect(),
                 credentials: candidate.credentials,
+                skipped_env: candidate.skipped_env,
                 unsupported: candidate.unsupported,
                 updates: Vec::new(),
                 is_new: true,
@@ -14097,6 +14098,7 @@ fn open_credentials_editor(server: state::ServerView, page: ServerPage) {
     add_actions.append(&add);
     add_row.append(&add_actions);
     add_section.append(&add_row);
+    add_section.set_visible(server.transport_id == "stdio" && server.command.is_some());
     content.append(&add_section);
 
     {
@@ -15821,8 +15823,14 @@ fn open_server_editor_prefilled(
     test.set_halign(gtk::Align::End);
     form.append(&connection);
 
-    // Plain values can only be edited once the server exists; a new server
-    // takes them from a pasted config.
+    let saved_entry = server_id.as_ref().and_then(|id| {
+        crate::registry::load()
+            .ok()?
+            .servers
+            .into_iter()
+            .find(|server| &server.id == id)
+    });
+    let removed = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
     let plain_env = editing.then(|| {
         let personal = page
             .last_snapshot
@@ -15835,8 +15843,34 @@ fn open_server_editor_prefilled(
                 .map(|server| server.plain_env.as_slice())
                 .unwrap_or_default(),
             personal,
+            transport.clone(),
             env_edited.clone(),
         );
+        if let Some(saved) = &saved_entry {
+            for row in saved.env.iter().filter(|row| crate::registry_controller::is_vaulted(row)) {
+                let line = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+                let key = gtk::Label::new(Some(&row.key));
+                key.set_hexpand(true);
+                key.set_xalign(0.0);
+                key.add_css_class("monospace");
+                l10n::bind_tooltip(&key, "A saved credential can't be renamed. Remove it and add a new one with the name you want.");
+                let button = gtk::Button::from_icon_name("user-trash-symbolic");
+                l10n::bind_tooltip(&button, "Remove this value");
+                let (line_for_remove, removed, stored_key, edited) = (
+                    line.downgrade(), removed.clone(), row.key.clone(), env_edited.clone()
+                );
+                button.connect_clicked(move |_| {
+                    if let Some(line) = line_for_remove.upgrade() {
+                        line.set_visible(false);
+                        removed.borrow_mut().push(stored_key.clone());
+                        run_late(&edited);
+                    }
+                });
+                line.append(&key);
+                line.append(&button);
+                section.append(&line);
+            }
+        }
         form.append(&section);
         (section, rows)
     });
@@ -15933,7 +15967,7 @@ fn open_server_editor_prefilled(
                     if servers.len() > 1 {
                         let Some(parent) = fill.root().and_downcast::<gtk::Window>() else { return; };
                         // Snippets have no launch metadata; Import::prepare requires every env key.
-                        let items = servers.iter().enumerate().map(|(i, s)| crate::registry_controller::SetupItem {key:i.to_string(),name:s.name.clone(),transport:s.transport.clone(),command:s.command.clone(),args:s.args.clone(),url:s.url.clone(),env_keys:s.env.iter().map(|e| e.key.clone()).collect(),is_new:true,credentials:s.env.iter().map(|e|crate::registry_controller::CredentialReview{key:e.key.clone(),secret:crate::import_credentials::secret_env(&e.key,e.value.as_deref()),present:e.value.as_deref().is_some_and(crate::import_credentials::provided),required:true}).collect(),updates:Vec::new(),unsupported:None,source_name:None}).collect();
+                        let items = servers.iter().enumerate().map(|(i, s)| crate::registry_controller::SetupItem {key:i.to_string(),name:s.name.clone(),transport:s.transport.clone(),command:s.command.clone(),args:s.args.clone(),url:s.url.clone(),env_keys:s.env.iter().map(|e| e.key.clone()).collect(),is_new:true,credentials:s.env.iter().map(|e|crate::registry_controller::CredentialReview{key:e.key.clone(),secret:s.bearer_env.as_deref()==Some(e.key.as_str()) || crate::import_credentials::secret_env(&e.key,e.value.as_deref()),present:e.value.as_deref().is_some_and(crate::import_credentials::provided),required:true}).collect(),updates:Vec::new(),skipped_env:s.skipped_env.clone(),unsupported:None,source_name:None}).collect();
                         setup::review(&parent, &crate::i18n::tr("Review pasted servers"), items, &crate::i18n::tr("Review each command and URL. Credentials go to the keychain. Missing inputs stay off."), crate::i18n::msg("Add selected servers"), false, move |selected,choices,inputs| {
                             let outcome = crate::registry_controller::add_snippet_servers_inputs(&text, &selected, &choices, &inputs)?;
                             if !outcome.failed.is_empty() { return Err(crate::i18n::tr("Could not save credentials. Open Credentials and retry.")); }
@@ -16011,10 +16045,6 @@ fn open_server_editor_prefilled(
     let args_row_for_transport = args_row.clone();
     let cwd_row_for_transport = cwd_row.clone();
     let url_row_for_transport = url_row.clone();
-    let env_section = plain_env.as_ref().map(|(section, _)| section.clone());
-    if let Some(section) = &env_section {
-        section.set_visible(transport.selected() == 0);
-    }
     let id = transport.connect_selected_notify(move |transport| {
         update_editor_transport(
             transport.selected(),
@@ -16023,9 +16053,6 @@ fn open_server_editor_prefilled(
             &cwd_row_for_transport,
             &url_row_for_transport,
         );
-        if let Some(section) = &env_section {
-            section.set_visible(transport.selected() == 0);
-        }
     });
     editor_handlers.keep(&transport, id);
     let plain_env = plain_env.map(|(_, rows)| rows);
@@ -16087,6 +16114,13 @@ fn open_server_editor_prefilled(
     // Set while a Test or Save runs: edits must not re-enable either button
     // or hide the result that is on its way.
     let busy = std::rc::Rc::new(std::cell::Cell::new(false));
+    let remote_error = gtk::Label::builder()
+        .wrap(true)
+        .xalign(0.0)
+        .visible(false)
+        .css_classes(["error"])
+        .build();
+    form.append(&remote_error);
     let validate: std::rc::Rc<dyn Fn()> = {
         let busy = busy.clone();
         let (name, command, url, transport, timeout, save, test) = (
@@ -16097,6 +16131,12 @@ fn open_server_editor_prefilled(
             timeout.clone(),
             save.clone(),
             test.clone(),
+        );
+        let (saved_entry, removed, plain_env, pasted_env) = (
+            saved_entry.clone(),
+            removed.clone(),
+            plain_env.clone(),
+            pasted_env.clone(),
         );
         let validation_errors = validation_errors.clone();
         std::rc::Rc::new(move || {
@@ -16127,8 +16167,28 @@ fn open_server_editor_prefilled(
                     "The URL must start with http:// or https://."
                 },
             );
-            save.set_sensitive(valid && !busy.get());
-            test.set_sensitive(valid && !busy.get());
+            let refusal = remote
+                .then(|| {
+                    let typed = pasted_env
+                        .as_ref()
+                        .map(PastedEnvSection::collect)
+                        .unwrap_or_default();
+                    let plain = plain_env
+                        .as_ref()
+                        .map(collect_plain_env)
+                        .unwrap_or_default();
+                    crate::registry_controller::editor_remote_env_refusal(
+                        saved_entry.as_ref(),
+                        &plain,
+                        &typed,
+                        &removed.borrow(),
+                    )
+                })
+                .flatten();
+            remote_error.set_label(refusal.as_deref().unwrap_or_default());
+            remote_error.set_visible(refusal.is_some());
+            save.set_sensitive(valid && refusal.is_none() && !busy.get());
+            test.set_sensitive(valid && refusal.is_none() && !busy.get());
         })
     };
     {
@@ -16279,6 +16339,8 @@ fn open_server_editor_prefilled(
     let launch_definition_for_test = original_launch.clone();
     let original_command_for_test = original_command.clone();
     let original_args_for_test = original_args.clone();
+    let removed_for_test = removed.clone();
+    let pasted_env_for_test = pasted_env.clone();
     let plain_env_for_test = plain_env.clone();
     let exact_args_for_test = exact_args.clone();
     let busy_for_test = busy.clone();
@@ -16326,6 +16388,11 @@ fn open_server_editor_prefilled(
             .collect::<Vec<_>>();
         let launch_definition = launch_definition_for_test.clone();
         let env_edits = plain_env_for_test.as_ref().map(collect_plain_env);
+        let removed = removed_for_test.borrow().clone();
+        let pasted = pasted_env_for_test
+            .as_ref()
+            .map(PastedEnvSection::collect)
+            .unwrap_or_default();
         // Plain environment rows come and go, so they are compared instead.
         let (started, env_at_start, plain_env) = (
             generation_for_test.get(),
@@ -16347,10 +16414,10 @@ fn open_server_editor_prefilled(
                 let mut entry = crate::registry_controller::server_entry_for_probe(
                     server_id.as_deref(),
                     fields,
+                    env_edits,
+                    &removed,
+                    &pasted,
                 )?;
-                if let Some(edits) = env_edits {
-                    crate::registry_controller::apply_plain_env(&mut entry, edits)?;
-                }
                 if !binding_changed {
                     if entry.launch.is_none() {
                         entry.launch = launch_definition;
@@ -16487,6 +16554,7 @@ fn open_server_editor_prefilled(
             .map(PastedEnvSection::collect)
             .unwrap_or_default();
         let env_edits = plain_env.as_ref().map(collect_plain_env);
+        let removed = removed.borrow().clone();
         let page = page.clone();
         let busy = busy_for_save.clone();
         let validate = validate_for_save.clone();
@@ -16511,8 +16579,8 @@ fn open_server_editor_prefilled(
                 match server_id {
                     Some(server_id) => {
                         let mut registry =
-                            crate::registry_controller::update_server_fields_and_env(
-                                &server_id, fields, env_edits,
+                            crate::registry_controller::update_server_fields_and_env_removing(
+                                &server_id, fields, env_edits, &removed,
                             )?;
                         if !binding_changed {
                             registry = save_launch_entries(&server_id, &launch_values, registry)?;
@@ -17665,11 +17733,21 @@ type PlainEnvRows = std::rc::Rc<std::cell::RefCell<Vec<PlainEnvRow>>>;
 fn plain_env_section(
     values: &[state::PlainEnvView],
     personal: bool,
+    transport: gtk::DropDown,
     edited: LateAction,
 ) -> (gtk::Box, PlainEnvRows) {
     let section = gtk::Box::new(gtk::Orientation::Vertical, 8);
     section.add_css_class("toolport-form-section");
-    section.append(&section_heading(crate::i18n::msg("Environment"), crate::i18n::msg("Plain settings the command reads, such as a region or a feature flag. Keys and tokens belong in Credentials.")));
+    let local_heading = section_heading(crate::i18n::msg("Environment"), crate::i18n::msg("Plain settings the command reads, such as a region or a feature flag. Keys and tokens belong in Credentials."));
+    let remote_heading = section_heading(crate::i18n::msg("Bearer token"), crate::i18n::msg("Remote servers have no environment. When this server has no other token, Toolport sends the first stored value to it as its bearer token."));
+    section.append(&local_heading);
+    section.append(&remote_heading);
+    let update_heading = move |transport: &gtk::DropDown| {
+        local_heading.set_visible(transport.selected() == 0);
+        remote_heading.set_visible(transport.selected() != 0);
+    };
+    update_heading(&transport);
+    transport.connect_selected_notify(update_heading);
     let list = gtk::Box::new(gtk::Orientation::Vertical, 8);
     section.append(&list);
     let rows: PlainEnvRows = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
@@ -17681,8 +17759,15 @@ fn plain_env_section(
     add.set_halign(gtk::Align::Start);
     let list_for_add = list.clone();
     let rows_for_add = rows.clone();
+    let transport = transport.downgrade();
     add.connect_clicked(move |_| {
         let key = add_plain_env_row(&list_for_add, &rows_for_add, None, personal, &edited);
+        if transport
+            .upgrade()
+            .is_some_and(|transport| transport.selected() != 0)
+        {
+            key.set_text("Authorization");
+        }
         key.grab_focus();
         run_late(&edited);
     });
@@ -17715,6 +17800,16 @@ fn add_plain_env_row(
         l10n::bind_placeholder(&widget, "Value");
         widget
     };
+    let visibility = {
+        let value = value.downgrade();
+        move |key: &gtk::Entry| {
+            if let Some(value) = value.upgrade() {
+                value.set_visibility(!key.text().trim().eq_ignore_ascii_case("authorization"));
+            }
+        }
+    };
+    visibility(&key);
+    key.connect_changed(visibility);
     let remove = gtk::Button::builder()
         .icon_name("user-trash-symbolic")
         .tooltip_text(crate::i18n::tr("Remove this value"))
@@ -18603,7 +18698,12 @@ mod tests {
             value: "eu".into(),
             portable: None,
         };
-        let (plain, rows) = plain_env_section(&[saved], true, edited);
+        let (plain, rows) = plain_env_section(
+            &[saved],
+            true,
+            gtk::DropDown::from_strings(&["stdio"]),
+            edited,
+        );
         window.set_child(Some(&plain));
         window.present();
         let row = rows.borrow()[0].clone();
@@ -25945,6 +26045,7 @@ mod setup_import_share_tests {
             args: vec!["linear".into()],
             url: None,
             credentials: Vec::new(),
+            skipped_env: Vec::new(),
             unsupported: None,
             source_name: None,
             connection: "linear".into(),

@@ -1153,5 +1153,6 @@
   "{other} already uses {file}. Toolport can connect only one of them to that file for now. Disconnect {other} first, or point one of them at another file.": "{other}已在使用{file}。目前 Toolport 只能将其中一个连接到该文件。请先断开{other}，或让其中一个使用其他文件。",
   "Toolport removed its entry. The file from before Toolport is no longer saved, because its recovery file was discarded.": "Toolport 已删除其条目。由于恢复文件已被丢弃，Toolport 之前的文件已不再保存。",
   "Restored with {owner}.": "已与{owner}一起恢复。",
-  "Stays in the file": "保留在文件中"
+  "Stays in the file": "保留在文件中",
+  "A saved credential can't be renamed. Remove it and add a new one with the name you want.": "已保存的凭证无法重命名。请将其删除，然后用想要的名称添加新的凭证。"
 }
