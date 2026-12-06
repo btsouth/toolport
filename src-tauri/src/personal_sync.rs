@@ -2591,9 +2591,9 @@ fn acknowledge(
                         .insert("syncCommandConsent".into(), command_identity(stored));
                     s.unknown_fields
                         .insert("syncExecutionReview".into(), json!(fields));
-                    if same(Some(stored), Some(after)) {
-                        s.unknown_fields.remove(STORED_ECHO);
-                    } else {
+                    // A mark left by an earlier echo is dropped when apply
+                    // rewrites the row from the cloud.
+                    if !same(Some(stored), Some(after)) {
                         s.unknown_fields.insert(
                             STORED_ECHO.into(),
                             json!({"sent": definition(after), "stored": definition(stored)}),
