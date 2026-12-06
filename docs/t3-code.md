@@ -184,6 +184,36 @@ nothing for this and starts no extra threads. "via T3 Code" is for information
 only: it comes from the process tree and environment at start, and Toolport never
 uses it for access or approval decisions.
 
+## T3 Code's MCP gateway and Tools list
+
+T3 Code's MCP gateway (Settings, Labs) signs in to HTTP servers with OAuth itself, so
+agents never hold those tokens. It changes only the HTTP servers T3 Code holds a
+sign-in for. Every other server, Toolport included, reaches the agent unchanged, so
+Toolport works the same with the gateway on or off. This was tested with Claude Code
+and Codex on Linux.
+
+You can keep connecting each provider on the Clients page, as above. You can also
+add Toolport once to T3 Code's own Tools list, which T3 Code passes to every agent it
+starts:
+
+- Add a stdio server named `toolport` with the same command Toolport writes into
+  Claude Code or Codex. Under the same name, T3 Code's entry replaces the agent's
+  own `toolport` entry for that session, so no agent sees Toolport twice.
+- Leave `TOOLPORT_CLIENT_ID` out of that entry. One entry serves every agent, so a
+  client ID there would label every agent's calls as that one client. Without it,
+  Activity names the agent from its process, such as `codex` or `claude`.
+- When T3 Code imports servers from an agent's config, it keeps only the names of
+  environment variables and headers and leaves their values empty. Toolport's stdio
+  entry still works with the default data folder. If the entry needs
+  `TOOLPORT_DATA_DIR` to find your servers, restore its value after importing.
+- To use Toolport's [HTTP gateway](headless.md) instead, add it as an HTTP server
+  with the header `Authorization: Bearer <token>`. An imported HTTP entry loses
+  that token, so type it in again. Without it, Codex reports the server missing and
+  T3 Code marks it unavailable for Claude Code.
+
+Give each OAuth server to one of T3 Code or Toolport, not both. If the same server
+is signed in on both under different names, agents see its tools twice.
+
 ## T3 Code's own tools
 
 T3 Code gives each session its own tools, named like `mcp__t3-code__…`. They come
