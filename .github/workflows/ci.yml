@@ -622,10 +622,6 @@ jobs:
     # hang backstop, not a target - a cold run is well under it.
     timeout-minutes: 45
     runs-on: ubuntu-22.04
-    env:
-      # Optimize dev/test builds in CI: third-party crates stay cached across runs
-      # while CPU-heavy Rust tests run ~2x faster and warm relinks shrink.
-      CARGO_PROFILE_DEV_OPT_LEVEL: "1"
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
@@ -669,7 +665,7 @@ jobs:
         with:
           workspaces: src-tauri
           prefix-key: v1-rust
-          key: ci-desktop-opt1
+          key: ci-desktop
           cache-bin: "false"
           save-if: ${{ matrix.group == 'integration' && github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/next/2.0') }}
       - run: npm ci
@@ -738,7 +734,6 @@ jobs:
     timeout-minutes: ${{ matrix.os == 'macos-latest' && 45 || 35 }}
     env:
       TOOLPORT_TEST_FAILURE_LOG_DIR: ${{ github.workspace }}/.verify/one-gateway-failures
-      CARGO_PROFILE_DEV_OPT_LEVEL: "1"
     strategy:
       fail-fast: false
       matrix:
@@ -786,7 +781,7 @@ jobs:
         with:
           workspaces: src-tauri
           prefix-key: v1-rust
-          key: ci-headless-opt1
+          key: ci-headless
           cache-bin: "false"
           # Only one group per OS saves the shared dependency cache, after desktop checks.
           save-if: ${{ matrix.group != 'core' && github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/next/2.0') }}
