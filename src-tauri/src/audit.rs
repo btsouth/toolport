@@ -82,8 +82,8 @@ pub fn record_timed(
 pub struct PiiPass {
     /// How many values were replaced with tokens.
     pub replaced: usize,
-    /// False when the pass left values in the clear: the session map hit its cap, or
-    /// the result exceeded the scan cap. This path fails OPEN by design, so an
+    /// False when the pass left values in the clear because the session map hit its
+    /// cap. This path fails OPEN by design, so an
     /// incomplete pass is the case a governance reader most needs to see.
     pub complete: bool,
 }

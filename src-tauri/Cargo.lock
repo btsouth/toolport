@@ -978,6 +978,7 @@ dependencies = [
  "memchr",
  "rayon",
  "regex",
+ "regex-syntax",
  "rusqlite",
  "security-framework 3.7.0",
  "security-framework-sys",

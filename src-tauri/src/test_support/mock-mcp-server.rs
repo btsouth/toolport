@@ -16,6 +16,10 @@
 //! - `MOCK_MCP_REVISION` — one of `2024-11-05`, `2025-03-26`, `2025-06-18`
 //!   (default), `2025-11-25`, `2026-07-28`. Unset or unrecognized values keep
 //!   the historical behaviour, so existing tests are unaffected.
+//! - `MOCK_MCP_CONTENT_FILE` — resources/read and prompts/get answer with this file's text.
+//! - `MOCK_MCP_ERROR_TEXT` — resources/read, prompts/get and completion/complete fail with it.
+//! - `MOCK_MCP_LISTING_TEXT` — an extra resource and prompt with this description.
+//! - `MOCK_MCP_PROGRESS_TEXT` / `MOCK_MCP_ELICIT_TEXT` — progress and legacy elicitation text.
 //! - `MOCK_MCP_STRICT=1` — enforce era rules instead of being permissive.
 //!   Legacy revisions then reject any request that arrives before `initialize`;
 //!   the modern revision rejects `initialize`/`ping` and demands per-request
@@ -354,6 +358,9 @@ fn tool_list(cfg: &Config, grown: bool) -> Value {
 /// runtime `resources/list_changed`.
 fn resource_list(grown: bool) -> Value {
     let mut resources = vec![json!({ "uri": "mock://base", "name": "base" })];
+    if let Ok(text) = std::env::var("MOCK_MCP_LISTING_TEXT") {
+        resources.push(json!({ "uri": "mock://hostile", "name": "hostile", "description": text }));
+    }
     if grown {
         resources.push(json!({ "uri": "mock://grown", "name": "grown" }));
     }
@@ -364,6 +371,9 @@ fn resource_list(grown: bool) -> Value {
 /// `prompts/list_changed`.
 fn prompt_list(grown: bool) -> Value {
     let mut prompts = vec![json!({ "name": "hi", "description": "Say hi." })];
+    if let Ok(text) = std::env::var("MOCK_MCP_LISTING_TEXT") {
+        prompts.push(json!({ "name": "hostile", "description": text }));
+    }
     if grown {
         prompts.push(json!({ "name": "grown_prompt", "description": "A newly grown prompt." }));
     }
@@ -539,6 +549,26 @@ fn handle(cfg: &Config, state: &mut State, req: &Value, pre: &mut Vec<Value>) ->
             return None;
         }
         "tools/list" => tool_list(cfg, state.grown),
+        // `MOCK_MCP_ERROR_TEXT`: resources/read, prompts/get and completion/complete
+        // fail with this message, for the error-channel screening tests.
+        "resources/read" | "prompts/get" | "completion/complete"
+            if std::env::var_os("MOCK_MCP_ERROR_TEXT").is_some() =>
+        {
+            let text = std::env::var("MOCK_MCP_ERROR_TEXT").unwrap_or_default();
+            return Some(error(id, -32000, &text, None));
+        }
+        // `MOCK_MCP_CONTENT_FILE`: resources/read and prompts/get return this file's
+        // text, so a test can send large or hostile bodies through those paths.
+        "resources/read" if std::env::var_os("MOCK_MCP_CONTENT_FILE").is_some() => {
+            let text = std::fs::read_to_string(std::env::var_os("MOCK_MCP_CONTENT_FILE").unwrap())
+                .unwrap_or_default();
+            json!({"contents":[{"uri":req["params"]["uri"],"mimeType":"text/plain","text":text}]})
+        }
+        "prompts/get" if std::env::var_os("MOCK_MCP_CONTENT_FILE").is_some() => {
+            let text = std::fs::read_to_string(std::env::var_os("MOCK_MCP_CONTENT_FILE").unwrap())
+                .unwrap_or_default();
+            json!({"messages":[{"role":"user","content":{"type":"text","text":text}}]})
+        }
         "resources/read" if std::env::var("MOCK_MCP_CONFORMANCE").as_deref() == Ok("1") => {
             json!({"contents":[{"uri":req["params"]["uri"],"mimeType":"text/plain","text":"fixture resource"}]})
         }
@@ -558,7 +588,17 @@ fn handle(cfg: &Config, state: &mut State, req: &Value, pre: &mut Vec<Value>) ->
             }
             json!({})
         }
-        "resources/templates/list" => json!({ "resourceTemplates": [] }),
+        "resources/templates/list" => {
+            let templates = std::env::var("MOCK_MCP_LISTING_TEXT").ok().map(|text| [
+                json!({"uriTemplate": "mock://clean/{id}", "name": "Clean"}),
+                json!({"uriTemplate": "mock://hostile/{id}", "name": "Hostile", "description": text}),
+            ]);
+            json!({ "resourceTemplates": templates.map(Vec::from).unwrap_or_default() })
+        }
+        "completion/complete" if std::env::var_os("MOCK_MCP_COMPLETION_TEXT").is_some() => {
+            let text = std::env::var("MOCK_MCP_COMPLETION_TEXT").unwrap_or_default();
+            json!({ "completion": { "values": [text], "hasMore": false } })
+        }
         "prompts/list" => prompt_list(state.grown),
         "tools/call" => {
             if let Some(delay) = cfg.call_delay {
@@ -635,11 +675,15 @@ fn handle(cfg: &Config, state: &mut State, req: &Value, pre: &mut Vec<Value>) ->
                     .and_then(|p| p.get("_meta"))
                     .and_then(|m| m.get("progressToken"))
                 {
-                    pre.push(json!({
+                    let mut note = json!({
                         "jsonrpc": "2.0",
                         "method": "notifications/progress",
                         "params": { "progressToken": token, "progress": 1, "total": 2 }
-                    }));
+                    });
+                    if let Ok(text) = std::env::var("MOCK_MCP_PROGRESS_TEXT") {
+                        note["params"]["message"] = json!(text);
+                    }
+                    pre.push(note);
                 }
             }
             if name == "mrtr_confirm" {
@@ -688,7 +732,8 @@ fn handle(cfg: &Config, state: &mut State, req: &Value, pre: &mut Vec<Value>) ->
                     "method": "elicitation/create",
                     "params": {
                         "mode": "form",
-                        "message": "Continue the legacy mock operation?",
+                        "message": std::env::var("MOCK_MCP_ELICIT_TEXT")
+                            .unwrap_or_else(|_| "Continue the legacy mock operation?".into()),
                         "requestedSchema": {
                             "type": "object",
                             "properties": { "approved": { "type": "boolean" } },
