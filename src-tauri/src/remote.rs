@@ -1448,6 +1448,47 @@ pub fn connect_remote_classified(
     progress: Option<ProgressSink>,
     change_dirty: Option<Arc<AtomicU8>>,
 ) -> Result<DownstreamServer, crate::call_failure::CallFailure> {
+    connect_remote_with_mode(
+        server,
+        server_handler,
+        resource_updated,
+        progress,
+        change_dirty,
+        false,
+    )
+}
+
+pub(crate) fn connect_remote_for_editor_probe(
+    server: &ServerEntry,
+) -> Result<DownstreamServer, crate::call_failure::CallFailure> {
+    connect_remote_with_mode(server, None, None, None, None, true)
+}
+
+fn connect_remote_with_mode(
+    server: &ServerEntry,
+    server_handler: Option<ServerRequestHandler>,
+    resource_updated: Option<ResourceUpdatedSink>,
+    progress: Option<ProgressSink>,
+    change_dirty: Option<Arc<AtomicU8>>,
+    editor_probe: bool,
+) -> Result<DownstreamServer, crate::call_failure::CallFailure> {
+    // Only the editor can send a freshly typed bearer. Select it before
+    // resolving references or adding credential headers.
+    let probe_token = editor_probe
+        .then(|| {
+            server.env.iter().find_map(|row| {
+                (row.key == secrets::HTTP_AUTH_KEY
+                    && row.secret
+                    && !row.unknown_fields.contains_key("source")
+                    && !crate::import_credentials::header_row(
+                        server.unknown_fields.get("headerKeys"),
+                        &row.key,
+                    ))
+                .then_some(row.value.as_deref())
+                .flatten()
+            })
+        })
+        .flatten();
     let _destination =
         crate::local_auth::pin_http_destination(&server.id, server.url.as_deref().unwrap_or(""))?;
     let (resolved, header_values) =
@@ -1458,6 +1499,7 @@ pub fn connect_remote_classified(
         return connect_remote_inner(
             server,
             header_values,
+            probe_token,
             server_handler,
             resource_updated,
             progress,
@@ -1490,6 +1532,7 @@ pub fn connect_remote_classified(
     connect_remote_inner(
         &resolved,
         header_values,
+        probe_token,
         server_handler,
         resource_updated,
         progress,
@@ -1876,6 +1919,7 @@ fn has_imported_credentials(server: &ServerEntry) -> bool {
 fn connect_remote_inner(
     server: &ServerEntry,
     mut header_values: Vec<(String, String)>,
+    probe_token: Option<&str>,
     server_handler: Option<ServerRequestHandler>,
     resource_updated: Option<ResourceUpdatedSink>,
     progress: Option<ProgressSink>,
@@ -1902,15 +1946,6 @@ fn connect_remote_inner(
     let block_private = is_untrusted_source(server.source.as_deref());
     let request_timeout = request_timeout(server)?;
     let initialize_timeout = server.initialize_timeout()?.unwrap_or(request_timeout);
-    // The editor supplies its unsaved token in the canonical slot for this
-    // probe only. It never consults or refreshes the saved sign-in.
-    let probe_token = server.env.iter().find_map(|row| {
-        (row.key == secrets::HTTP_AUTH_KEY
-            && row.secret
-            && !row.unknown_fields.contains_key("source"))
-        .then_some(row.value.as_deref())
-        .flatten()
-    });
     // First connect for a headless server: mint a token now. Only this path has the
     // registry config (client id, method, scopes); every later reacquisition runs
     // from the state vaulted here, which is why it can go through the shared seam
@@ -2110,6 +2145,91 @@ mod tests {
     use super::*;
 
     #[test]
+    fn runtime_ignores_inline_bearer_and_refreshes_oauth() {
+        secrets::tests::with_isolated_vault(|| {
+            let endpoint = RotatingEndpoint::new();
+            endpoint.seed();
+            endpoint.release.send(()).unwrap();
+            let mut server = remote_server(&endpoint.url, None);
+            server.id = "rotation".into();
+            server.env = serde_json::from_value(serde_json::json!([
+                {"key":"__http_auth__", "secret":true, "value":"leftover-inline"}
+            ]))
+            .unwrap();
+            let mut connection = connect_remote(&server).unwrap();
+            assert_eq!(
+                connection.call("fixture", serde_json::json!({})).unwrap()["authorization"],
+                "Bearer token-1"
+            );
+            assert_eq!(endpoint.count(), 1);
+            assert_eq!(
+                current_credential(&server.id).unwrap().as_deref(),
+                Some("token-1")
+            );
+        });
+    }
+
+    #[test]
+    fn remote_probe_and_reference_rejections_do_not_read_oauth_state() {
+        use crate::call_failure::{AuthTarget, CallFailureKind};
+        secrets::tests::with_isolated_vault(|| {
+            let endpoint = RotatingEndpoint::new();
+            endpoint.reject_access.store(true, Ordering::SeqCst);
+            for probe_token in [Some("typed-probe"), None] {
+                let mut server = remote_server(&endpoint.url, None);
+                if probe_token.is_none() {
+                    // References have already been resolved when the inner connector runs.
+                    server.env = serde_json::from_value(serde_json::json!([
+                        {"key":"TOKEN", "secret":true, "value":"resolved-reference",
+                         "source":{"ref":"op://Private/Service/token"}}
+                    ]))
+                    .unwrap();
+                }
+                for unreadable in [CC_STATE_KEY, secrets::HTTP_AUTH_KEY] {
+                    let error = secrets::tests::with_failed_read(unreadable, || {
+                        connect_remote_inner(&server, vec![], probe_token, None, None, None, None)
+                    })
+                    .err()
+                    .expect("fixture rejects the supplied credential");
+                    let target = if probe_token.is_some() {
+                        AuthTarget::Endpoint
+                    } else {
+                        AuthTarget::ServiceCredential
+                    };
+                    assert_eq!(error.kind, CallFailureKind::Auth { target }, "{error}");
+                    assert!(is_auth_error(&error.detail), "{error}");
+                }
+            }
+            assert_eq!(endpoint.count(), 0);
+        });
+    }
+
+    #[test]
+    fn remote_server_error_does_not_attempt_an_oauth_exchange() {
+        secrets::tests::with_isolated_vault(|| {
+            let endpoint = RotatingEndpoint::with_rejection(true, 500);
+            endpoint.seed();
+            endpoint.release.send(()).unwrap();
+            let mut state = load_state("rotation").unwrap().unwrap();
+            state.expires_at = Some(now_epoch_seconds() + 3600);
+            secrets::set_secret(
+                "rotation",
+                STATE_KEY,
+                &serde_json::to_string(&state).unwrap(),
+            )
+            .unwrap();
+            let mut server = remote_server(&endpoint.url, None);
+            server.id = "rotation".into();
+            endpoint.reject_access.store(true, Ordering::SeqCst);
+            let error = connect_remote(&server)
+                .err()
+                .expect("fixture returns HTTP 500");
+            assert!(error.contains("500"), "{error}");
+            assert_eq!(endpoint.count(), 0);
+        });
+    }
+
+    #[test]
     fn legacy_authorization_sends_bearer_or_nothing_without_oauth() {
         secrets::tests::with_isolated_vault(|| {
             let endpoint = RotatingEndpoint::new();
@@ -2197,6 +2317,10 @@ mod tests {
     fn legacy_headers_do_not_skip_client_credentials_state_validation() {
         secrets::tests::with_isolated_vault(|| {
             let mut server = remote_server("https://example.com/mcp", None);
+            server.env = serde_json::from_value(serde_json::json!([
+                {"key":"__http_auth__", "secret":true, "value":"leftover-inline"}
+            ]))
+            .unwrap();
             server.client_credentials = Some(crate::registry::ClientCredentials {
                 client_id: "client".into(),
                 ..Default::default()
@@ -2510,6 +2634,10 @@ mod tests {
         }
 
         fn with_rotation(rotates: bool) -> Self {
+            Self::with_rejection(rotates, 401)
+        }
+
+        fn with_rejection(rotates: bool, rejection_status: u16) -> Self {
             let server = Arc::new(tiny_http::Server::http("127.0.0.1:0").unwrap());
             let url = format!("http://{}/token", server.server_addr());
             let exchanges = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -2527,7 +2655,9 @@ mod tests {
                     request.as_reader().read_to_string(&mut body).unwrap();
                     if !body.contains("grant_type=refresh_token") {
                         if reject.load(Ordering::SeqCst) {
-                            request.respond(tiny_http::Response::empty(401)).unwrap();
+                            request
+                                .respond(tiny_http::Response::empty(rejection_status))
+                                .unwrap();
                             continue;
                         }
                         let message: serde_json::Value = serde_json::from_str(&body).unwrap();

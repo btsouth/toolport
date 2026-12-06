@@ -134,11 +134,12 @@ fn environment_for_probe_with(
 }
 
 pub fn connect_server(server: &ServerEntry) -> Result<DownstreamServer, String> {
-    connect_server_classified(server).map_err(|error| error.to_string())
+    connect_server_classified(server, false).map_err(|error| error.to_string())
 }
 
 fn connect_server_classified(
     server: &ServerEntry,
+    editor_probe: bool,
 ) -> Result<DownstreamServer, crate::call_failure::CallFailure> {
     if let Some(command) = &server.command {
         let resolved_server =
@@ -170,14 +171,22 @@ fn connect_server_classified(
             crate::call_failure::CallFailure::new(error.kind, resolved.redact(error.detail))
         })
     } else if server.url.is_some() {
-        remote::connect_remote_classified(server, None, None, None, None)
+        if editor_probe {
+            remote::connect_remote_for_editor_probe(server)
+        } else {
+            remote::connect_remote_classified(server, None, None, None, None)
+        }
     } else {
         Err("no command or url".to_string().into())
     }
 }
 
 pub fn probe_one(server: &ServerEntry) -> ProbeResult {
-    match connect_server_classified(server) {
+    probe_one_with_mode(server, false)
+}
+
+pub(crate) fn probe_one_with_mode(server: &ServerEntry, editor_probe: bool) -> ProbeResult {
+    match connect_server_classified(server, editor_probe) {
         Ok(connection) => ProbeResult {
             server_id: server.id.clone(),
             ok: true,
@@ -241,6 +250,15 @@ fn probe_timeout(server: &ServerEntry) -> Duration {
 }
 
 pub fn probe_one_bounded(server: &ServerEntry) -> ProbeResult {
+    probe_one_bounded_with_mode(server, false)
+}
+
+#[cfg(feature = "gtk-desktop")]
+pub(crate) fn probe_editor_bounded(server: &ServerEntry) -> ProbeResult {
+    probe_one_bounded_with_mode(server, true)
+}
+
+fn probe_one_bounded_with_mode(server: &ServerEntry, editor_probe: bool) -> ProbeResult {
     let (sender, receiver) = std::sync::mpsc::channel();
     let server_for_probe = server.clone();
     // The keyring gates are per thread: a caller that may not ask to unlock (a quiet
@@ -249,7 +267,7 @@ pub fn probe_one_bounded(server: &ServerEntry) -> ProbeResult {
     let noninteractive = crate::clients::backup_vault::is_noninteractive();
     let quiet = crate::secrets::prompts_blocked();
     std::thread::spawn(move || {
-        let probe = || probe_one(&server_for_probe);
+        let probe = || probe_one_with_mode(&server_for_probe, editor_probe);
         let result = if noninteractive {
             crate::clients::backup_vault::noninteractive(probe)
         } else if quiet {
