@@ -6745,9 +6745,15 @@ mod tests {
             &Configured::new(),
         );
         assert_eq!(report.projects.len(), 2);
-        assert_eq!(report.projects[0].label, format::home_relative(&large));
+        assert_eq!(
+            report.projects[0].label,
+            format::home_relative(Path::new(&project_path(&large).unwrap()))
+        );
         assert_eq!(report.projects[0].list_price_usd, None);
-        assert_eq!(report.projects[1].label, format::home_relative(&small));
+        assert_eq!(
+            report.projects[1].label,
+            format::home_relative(Path::new(&project_path(&small).unwrap()))
+        );
         assert!(report.projects[1].list_price_usd.is_some());
         std::fs::remove_dir_all(root).unwrap();
     }
