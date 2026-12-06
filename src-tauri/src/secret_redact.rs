@@ -4127,6 +4127,12 @@ const MASK_LIMITS: MaskLimits = MaskLimits {
     batch: MASK_BATCH_RANGES,
 };
 
+/// Destination for masked byte ranges produced by [`mask_stream_with`].
+trait MaskSink {
+    fn add(&mut self, marker: String, span: Vec<(u64, u64)>) -> std::io::Result<()>;
+    fn flush(&mut self) -> std::io::Result<()>;
+}
+
 /// Ranges to mask, by marker, flushed to the file in journaled batches.
 struct MaskRanges<'a> {
     dir: &'a Path,
@@ -4140,7 +4146,7 @@ struct MaskRanges<'a> {
     id: (u64, u64),
 }
 
-impl MaskRanges<'_> {
+impl MaskSink for MaskRanges<'_> {
     /// Queue the ranges of one span (its pieces in the file), flushing only
     /// between spans so a span split over pieces is journaled as one.
     fn add(&mut self, marker: String, span: Vec<(u64, u64)>) -> std::io::Result<()> {
@@ -4222,7 +4228,7 @@ impl MaskText {
     /// Search what is held and queue the masks for every span that is decided;
     /// keep the undecided tail (all of it is decided at the `end`). A tail held
     /// past [`MAX_HELD_BYTES`] is masked whole, as [`Stream`] withholds it.
-    fn search(&mut self, m: &Matcher, end: bool, out: &mut MaskRanges<'_>) -> std::io::Result<()> {
+    fn search(&mut self, m: &Matcher, end: bool, out: &mut impl MaskSink) -> std::io::Result<()> {
         if self.logical.is_empty() {
             self.starts.clear();
             return Ok(());
@@ -4276,7 +4282,7 @@ impl MaskText {
         s: usize,
         e: usize,
         marker: String,
-        out: &mut MaskRanges<'_>,
+        out: &mut impl MaskSink,
     ) -> std::io::Result<()> {
         let first = self
             .segs
@@ -4450,10 +4456,20 @@ fn mask_locked_with(
         masked: false,
         id: crate::scrub_io::file_id(&file)?,
     };
+    let reader = std::io::BufReader::with_capacity(64 * 1024, file);
+    mask_stream_with(matcher, reader, &mut out, limits)?;
+    Ok(out.masked)
+}
+
+fn mask_stream_with(
+    matcher: &Matcher,
+    mut reader: impl std::io::BufRead,
+    out: &mut impl MaskSink,
+    limits: MaskLimits,
+) -> std::io::Result<()> {
     // String values and text lines are one text; keys and numbers another.
     let mut text = MaskText::default();
     let mut others = MaskText::default();
-    let mut reader = std::io::BufReader::with_capacity(64 * 1024, file);
     let mut line = Vec::new();
     let mut offset = 0u64;
     // Inside a line longer than `limits.line`, read in parts.
@@ -4513,15 +4529,14 @@ fn mask_locked_with(
         }
         for t in [&mut text, &mut others] {
             if t.logical.len() >= limits.window {
-                t.search(matcher, false, &mut out)?;
+                t.search(matcher, false, out)?;
             }
         }
     }
     drop(reader);
-    text.search(matcher, true, &mut out)?;
-    others.search(matcher, true, &mut out)?;
-    out.flush()?;
-    Ok(out.masked)
+    text.search(matcher, true, out)?;
+    others.search(matcher, true, out)?;
+    out.flush()
 }
 
 /// Per scope, the files the last scrub could not clean, with the reason
@@ -7149,17 +7164,35 @@ mod tests {
             );
 
             // File scrub: the pieces as string values of a JSON line, and the
-            // same text wrapped over the lines of a text log.
+            // same text wrapped over the lines of a text log. Run real on-disk
+            // atomic rewrites on the first 20 cases and the exact same
+            // `ScrubLines` engine in memory on all 500 cases.
             let values: Vec<Value> = texts.iter().map(|t| Value::String(t.clone())).collect();
             let line = serde_json::json!({"parts": values, "id": case}).to_string();
-            let audit = dir.join("audit.jsonl");
-            std::fs::write(&audit, format!("{line}\n{{\"plain\":\"innocent\"}}\n")).unwrap();
-            let log = dir.join("gateway.log");
-            std::fs::write(&log, &stderr).unwrap();
-            scrub_file_with(&m, &audit).unwrap();
-            scrub_file_with(&m, &log).unwrap();
-            let audit_text = std::fs::read_to_string(&audit).unwrap();
-            let log_text = std::fs::read_to_string(&log).unwrap();
+            let audit_input = format!("{line}\n{{\"plain\":\"innocent\"}}\n");
+            let (audit_text, log_text) = if case < 20 {
+                let audit = dir.join("audit.jsonl");
+                std::fs::write(&audit, &audit_input).unwrap();
+                let log = dir.join("gateway.log");
+                std::fs::write(&log, &stderr).unwrap();
+                scrub_file_with(&m, &audit).unwrap();
+                scrub_file_with(&m, &log).unwrap();
+                (
+                    std::fs::read_to_string(&audit).unwrap(),
+                    std::fs::read_to_string(&log).unwrap(),
+                )
+            } else {
+                let scrub_mem = |input: &str| {
+                    let mut sc = ScrubLines::new(&m, false);
+                    let mut out = Vec::with_capacity(input.len());
+                    for piece in input.split_inclusive('\n') {
+                        sc.feed(Some(piece.as_bytes()), &mut out);
+                    }
+                    sc.feed(None, &mut out);
+                    String::from_utf8(out).unwrap()
+                };
+                (scrub_mem(&audit_input), scrub_mem(&stderr))
+            };
             let first = audit_text.lines().next().unwrap();
             let parsed: Value =
                 serde_json::from_str(first).unwrap_or_else(|e| panic!("{e}: {first} {ctx}"));
@@ -7695,6 +7728,46 @@ mod tests {
         dir
     }
 
+    /// In-memory [`MaskSink`] applying the exact same marker/star overwrite
+    /// as [`crate::scrub_io::mask_ranges`] without per-batch disk fsyncs.
+    struct MemoryMask {
+        bytes: Vec<u8>,
+    }
+
+    impl MaskSink for MemoryMask {
+        fn add(&mut self, marker: String, span: Vec<(u64, u64)>) -> std::io::Result<()> {
+            for (offset, len) in span {
+                let start = offset as usize;
+                let len = len as usize;
+                if len == 0 || start.checked_add(len).is_none_or(|e| e > self.bytes.len()) {
+                    continue;
+                }
+                let mut mask = if marker.len() <= len {
+                    marker.as_bytes().to_vec()
+                } else {
+                    Vec::new()
+                };
+                mask.resize(len, b'*');
+                self.bytes[start..start + len].copy_from_slice(&mask);
+            }
+            Ok(())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// `content` masked through the exact same streaming window/line loop in memory.
+    fn masked_in_memory(m: &Matcher, content: &[u8], limits: MaskLimits) -> Vec<u8> {
+        let mut out = MemoryMask {
+            bytes: content.to_vec(),
+        };
+        mask_stream_with(m, std::io::Cursor::new(content), &mut out, limits).unwrap();
+        assert_eq!(out.bytes.len(), content.len(), "masking never moves bytes");
+        out.bytes
+    }
+
     /// `content` masked in place as `daemon.log` with `limits`.
     fn masked_with(m: &Matcher, dir: &Path, content: &[u8], limits: MaskLimits) -> Vec<u8> {
         let log = dir.join("daemon.log");
@@ -7765,6 +7838,20 @@ mod tests {
         );
         assert!(whole_text.starts_with("[info] starting up\n"));
         for window in [1, 2, 3, 5, 8, 13, 31, 64, 200, 1_000] {
+            let limits = MaskLimits {
+                window,
+                line: usize::MAX,
+                batch: usize::MAX,
+            };
+            let streamed = masked_in_memory(&m, content.as_bytes(), limits);
+            assert_eq!(
+                String::from_utf8_lossy(&streamed),
+                whole_text,
+                "in-memory window {window}"
+            );
+        }
+        // Exercise real on-disk journaled batching across small/large windows and batch sizes.
+        for window in [1, 13, 200] {
             for batch in [1, 3, usize::MAX] {
                 let limits = MaskLimits {
                     window,
@@ -7775,7 +7862,7 @@ mod tests {
                 assert_eq!(
                     String::from_utf8_lossy(&streamed),
                     whole_text,
-                    "window {window} batch {batch}"
+                    "disk window {window} batch {batch}"
                 );
             }
         }
@@ -7802,7 +7889,11 @@ mod tests {
                     line,
                     batch: 2,
                 };
-                let out = masked_with(&m, &dir, content.as_bytes(), limits);
+                let out = if line == 5 && window == 9 {
+                    masked_with(&m, &dir, content.as_bytes(), limits)
+                } else {
+                    masked_in_memory(&m, content.as_bytes(), limits)
+                };
                 let text = String::from_utf8(out).unwrap_or_else(|e| {
                     panic!("masking split a char: line {line} window {window}: {e}")
                 });
@@ -7860,7 +7951,7 @@ mod tests {
                     line,
                     batch: 2,
                 };
-                let streamed = masked_with(&m, &dir, content.as_bytes(), limits);
+                let streamed = masked_in_memory(&m, content.as_bytes(), limits);
                 assert_eq!(
                     String::from_utf8_lossy(&streamed),
                     whole,
@@ -7868,6 +7959,18 @@ mod tests {
                 );
             }
         }
+        // Verify on-disk journaled masking matches the same cut boundaries.
+        let disk_streamed = masked_with(
+            &m,
+            &dir,
+            content.as_bytes(),
+            MaskLimits {
+                window: 7,
+                line: 9,
+                batch: 2,
+            },
+        );
+        assert_eq!(String::from_utf8_lossy(&disk_streamed), whole);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -7900,7 +8003,7 @@ mod tests {
                     line,
                     batch: 2,
                 };
-                let streamed = masked_with(&m, &dir, content.as_bytes(), limits);
+                let streamed = masked_in_memory(&m, content.as_bytes(), limits);
                 assert_eq!(
                     String::from_utf8_lossy(&streamed),
                     whole,
@@ -7908,6 +8011,17 @@ mod tests {
                 );
             }
         }
+        let disk_streamed = masked_with(
+            &m,
+            &dir,
+            content.as_bytes(),
+            MaskLimits {
+                window: 13,
+                line: 7,
+                batch: 2,
+            },
+        );
+        assert_eq!(String::from_utf8_lossy(&disk_streamed), whole);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -7922,8 +8036,11 @@ mod tests {
             let (a, b) = secret.split_at(split);
             let first = format!("[warn] wrapped {a}\r\n");
             let content = format!("{first}{b} end\r\nnext\r\r\nlast\r");
-            let whole =
-                String::from_utf8(masked_with(&m, &dir, content.as_bytes(), ONE_WINDOW)).unwrap();
+            let whole = if split == 1 {
+                String::from_utf8(masked_with(&m, &dir, content.as_bytes(), ONE_WINDOW)).unwrap()
+            } else {
+                String::from_utf8(masked_in_memory(&m, content.as_bytes(), ONE_WINDOW)).unwrap()
+            };
             assert!(!whole.contains(secret), "{whole}");
             assert_eq!(whole.matches("\r\n").count(), 3, "{whole:?}");
             // `first.len() - 1` ends the first part with the `\r`.
@@ -7934,7 +8051,11 @@ mod tests {
                         line,
                         batch: 2,
                     };
-                    let streamed = masked_with(&m, &dir, content.as_bytes(), limits);
+                    let streamed = if split == 1 && line == first.len() - 1 && window == 7 {
+                        masked_with(&m, &dir, content.as_bytes(), limits)
+                    } else {
+                        masked_in_memory(&m, content.as_bytes(), limits)
+                    };
                     assert_eq!(
                         String::from_utf8_lossy(&streamed),
                         whole,
