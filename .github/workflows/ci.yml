@@ -43,14 +43,16 @@ jobs:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
           persist-credentials: false
+      - uses: ./.github/actions/win-defender-exclude
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 24
           cache: npm
       - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable
-      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: src-tauri
+          prefix-key: v1-rust
           cache-bin: "false"
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       - run: npm ci
@@ -118,9 +120,10 @@ jobs:
           node-version: 24
           cache: npm
       - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable
-      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: src-tauri
+          prefix-key: v1-rust
           key: macos-payload
           cache-bin: "false"
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
@@ -183,11 +186,21 @@ jobs:
           packages: libwebkit2gtk-4.1-dev libsoup-3.0-dev build-essential curl wget file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev patchelf pkg-config libdbus-1-dev squashfs-tools
       - name: Give the runner headroom (the app crate links WebKitGTK)
         run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/share/swift 2>/dev/null || true
-          sudo fallocate -l 8G /mnt/ci-swap && sudo chmod 600 /mnt/ci-swap && sudo mkswap /mnt/ci-swap && sudo swapon /mnt/ci-swap || true
-      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+          if sudo fallocate -l 8G /mnt/ci-swap && sudo chmod 600 /mnt/ci-swap && sudo mkswap /mnt/ci-swap && sudo swapon /mnt/ci-swap; then
+            echo "enabled 8G swap on /mnt/ci-swap"
+          fi
+          free_gb=$(df -BG --output=avail / | tail -n 1 | tr -dc '0-9')
+          if [ "${free_gb:-0}" -lt 25 ]; then
+            sudo rm -rf /usr/share/dotnet /opt/ghc /usr/share/swift
+            free_gb=$(df -BG --output=avail / | tail -n 1 | tr -dc '0-9')
+          fi
+          if [ "${free_gb:-0}" -lt 20 ]; then
+            sudo rm -rf /usr/local/lib/android
+          fi
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: src-tauri
+          prefix-key: v1-rust
           key: linux-appimage
           cache-bin: "false"
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
@@ -266,43 +279,104 @@ jobs:
 
       - run: npm ci
 
-      - name: Release publication and payload fixtures
-        run: node --test .github/scripts/release-hygiene.test.mjs
+      # Run independent static checks in parallel so formatting, lint, locales,
+      # audit, and release hygiene fail fast without blocking macOS/Windows gates.
+      - name: Static checks (hygiene, audit, format, locales, lint)
+        shell: bash
+        run: |
+          set -uo pipefail
+          logdir="$(mktemp -d)"
+          labels=("Release publication and payload fixtures" "Production dependency audit" "Check formatting" "Check localization catalogs and source coverage" "Lint")
+          cmds=(
+            "node --test .github/scripts/release-hygiene.test.mjs"
+            "npm run audit:prod"
+            "npm run format:check"
+            "npm run check:locales"
+            "npm run lint"
+          )
+          pids=()
+          for i in "${!cmds[@]}"; do
+            bash -o pipefail -c "${cmds[$i]}" >"$logdir/$i.log" 2>&1 &
+            pids+=("$!")
+          done
+          failed=0
+          for i in "${!pids[@]}"; do
+            if wait "${pids[$i]}"; then
+              status=0
+            else
+              status=$?
+              failed=1
+            fi
+            echo "=== ${labels[$i]} (exit $status) ==="
+            cat "$logdir/$i.log"
+          done
+          rm -rf "$logdir"
+          exit "$failed"
 
-      - name: Production dependency audit
-        run: npm run audit:prod
-
-      # Enforce consistent formatting before anything else — fails fast on
-      # formatting-only issues so the contributor doesn't wait for a full build.
-      - name: Check formatting
-        run: npm run format:check
-
-      - name: Check localization catalogs and source coverage
-        run: npm run check:locales
-
-      - name: Lint
-        run: npm run lint
-
-      # Frontend type-check + build (`build` is `tsc && vite build`). Also produces
-      # dist/, which tauri-build expects when compiling the Rust crate below.
+      # Frontend type-check + build (`build` is `tsc && vite build`).
       - name: Frontend type-check + build
         run: npm run build
-
-      - name: Frontend tests
-        run: npm run test
 
       - name: Startup bundle budget
         run: npm run bench:bundle
 
+      - name: Frontend tests
+        run: npm run test -- --maxWorkers=4
+
+  frontend-smoke:
+    name: Frontend browser smoke
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - run: npm ci
+
+      - name: Resolve Playwright browser version
+        id: pw
+        run: echo "version=$(node -p 'require("./node_modules/@playwright/test/package.json").version')" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Playwright browsers
+        id: pw-cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ steps.pw.outputs.version }}
+
       - name: Install browser for offline UI smoke
         timeout-minutes: 5
-        run: npx playwright install --with-deps chromium
+        run: |
+          if [ "${{ steps.pw-cache.outputs.cache-hit }}" = "true" ]; then
+            npx playwright install-deps chromium
+          else
+            npx playwright install --with-deps chromium
+          fi
 
-      - name: Offline browser fixture smoke
-        run: npm run smoke:browser
-
-      - name: Localization fixture smoke
-        run: npm run smoke:localization
+      - name: Offline browser and localization fixture smoke
+        shell: bash
+        run: |
+          set -uo pipefail
+          logdir="$(mktemp -d)"
+          TOOLPORT_VITE_CACHE_DIR="$logdir/vite-browser" npm run smoke:browser >"$logdir/browser.log" 2>&1 &
+          p1=$!
+          TOOLPORT_VITE_CACHE_DIR="$logdir/vite-localization" npm run smoke:localization >"$logdir/localization.log" 2>&1 &
+          p2=$!
+          failed=0
+          if wait "$p1"; then s1=0; else s1=$?; failed=1; fi
+          if wait "$p2"; then s2=0; else s2=$?; failed=1; fi
+          echo "=== Offline browser fixture smoke (exit $s1) ==="
+          cat "$logdir/browser.log"
+          echo "=== Localization fixture smoke (exit $s2) ==="
+          cat "$logdir/localization.log"
+          rm -rf "$logdir"
+          exit "$failed"
 
       - name: Keep browser failure diagnostics
         if: failure()
@@ -336,9 +410,10 @@ jobs:
           packages: build-essential libssl-dev pkg-config libdbus-1-dev libgtk-4-dev libadwaita-1-dev xvfb xauth dbus-daemon xdotool
 
       - name: Cache Rust dependencies
-        uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: src-tauri
+          prefix-key: v1-rust
           key: ci-gtk
           cache-bin: "false"
           save-if: ${{ github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/next/2.0') }}
@@ -364,51 +439,81 @@ jobs:
           # Cargo target folder above its own test binary.
           cargo build --manifest-path src-tauri/Cargo.toml --no-default-features \
             --features gtk-desktop,test-support --bin mock-mcp-server
-          for case in \
-            catalog::tests::escape_closes_the_suggestions_and_then_clears_the_search \
-            teams::tests::member_review_native_shows_diff_labels_and_both_decisions \
-            teams::tests::member_review_native_keeps_remaining_decisions_open \
-            teams::tests::share_preview_explains_each_selection_and_its_route \
-            tests::editor_validation_clears_feedback_and_keeps_test_result_outside_scroll \
-            tests::a_refused_paste_leaves_the_form_and_shows_only_the_refusal \
-            tests::closed_server_editors_are_freed \
-            teams::tests::share_preview_widgets_show_allowlisted_definitions \
-            quiet_tooltips::tests::a_guarded_menu_silences_tooltips_before_it_is_presented \
-            quiet_tooltips::tests::dropdowns_split_buttons_and_popovers_silence_tooltips_while_open \
-            tests::pasted_rows_are_freed_when_the_dialog_closes \
-            tests::pasted_arguments_survive_the_gtk_box \
-            tests::server_rows_keep_their_name_and_status_text_in_a_narrow_window \
-            tests::server_status_chips_keep_whole_words_on_one_line_in_narrow_windows \
-            settings::tests::endpoint_action_style_tracks_status_and_live_language \
-            tests::client_access_menu_stays_on_one_line_in_every_language \
-            tests::a_connected_row_with_a_migration_fits_a_narrow_window_in_every_language \
-            tests::pasted_rows_offer_the_react_choices \
-            credential_dialog_tests::credentials_dialog_waits_for_values_and_stays_open_after_each_write \
-            credential_dialog_tests::authentication_dialog_confirms_removals_and_keeps_focus_and_caption \
-            credential_dialog_tests::a_locked_keyring_asks_once_per_click_and_unknown_is_not_absent \
-            credential_dialog_tests::a_reference_saved_from_add_updates_a_launch_input_row \
-            credential_dialog_tests::remove_client_credentials_shows_when_the_secret_is_unknown \
-            tests::connect_shows_reacts_restart_reminder \
-            details::tests::b5_credential_save_reprobes_unchanged_detail_without_refresh \
-            details::tests::code_mode_choice_saves_code_mode_and_shows_its_summary \
-            setup::tests::review_list_caps_at_parent_height_and_keeps_footer_visible \
-            setup::tests::import_review_shows_saved_names_and_marks_unsupported_for_review \
-            setup::tests::review_rows_show_markup_characters_as_text \
-            setup_import_share_tests::import_selection_count_tracks_zero_one_and_many \
-            setup_import_share_tests::setup_import_review_names_checks_follows_toggles_and_clears_progress \
-            setup_import_share_tests::client_import_review_clears_the_scan_line \
-            setup_import_share_tests::paste_import_starts_in_the_editor_and_needs_text \
-            setup_import_share_tests::share_actions_stay_pinned_and_need_a_server \
-            setup_import_share_tests::setup_file_dialogs_start_in_downloads_and_list_setups_first \
-            setup::tests::successful_review_shows_restart_and_only_done \
-            setup::tests::a_review_closed_while_connecting_only_refreshes \
+          # Resolve the compiled lib test binary once instead of re-invoking
+          # Cargo 38 times, and run isolated Xvfb+D-Bus processes in parallel
+          # with disjoint display numbers so xvfb-run never races on :99.
+          test_bin="$(cargo test --manifest-path src-tauri/Cargo.toml --no-default-features \
+            --features gtk-desktop --lib --no-run --message-format=json \
+            | python3 -c 'import json,sys; print(next(m["executable"] for l in sys.stdin if (m:=json.loads(l)).get("reason")=="compiler-artifact" and "lib" in m.get("target",{}).get("kind",[]) and m.get("profile",{}).get("test")))')"
+          cases=(
+            catalog::tests::escape_closes_the_suggestions_and_then_clears_the_search
+            teams::tests::member_review_native_shows_diff_labels_and_both_decisions
+            teams::tests::member_review_native_keeps_remaining_decisions_open
+            teams::tests::share_preview_explains_each_selection_and_its_route
+            tests::editor_validation_clears_feedback_and_keeps_test_result_outside_scroll
+            tests::a_refused_paste_leaves_the_form_and_shows_only_the_refusal
+            tests::closed_server_editors_are_freed
+            teams::tests::share_preview_widgets_show_allowlisted_definitions
+            quiet_tooltips::tests::a_guarded_menu_silences_tooltips_before_it_is_presented
+            quiet_tooltips::tests::dropdowns_split_buttons_and_popovers_silence_tooltips_while_open
+            tests::pasted_rows_are_freed_when_the_dialog_closes
+            tests::pasted_arguments_survive_the_gtk_box
+            tests::server_rows_keep_their_name_and_status_text_in_a_narrow_window
+            tests::server_status_chips_keep_whole_words_on_one_line_in_narrow_windows
+            settings::tests::endpoint_action_style_tracks_status_and_live_language
+            tests::client_access_menu_stays_on_one_line_in_every_language
+            tests::a_connected_row_with_a_migration_fits_a_narrow_window_in_every_language
+            tests::pasted_rows_offer_the_react_choices
+            credential_dialog_tests::credentials_dialog_waits_for_values_and_stays_open_after_each_write
+            credential_dialog_tests::authentication_dialog_confirms_removals_and_keeps_focus_and_caption
+            credential_dialog_tests::a_locked_keyring_asks_once_per_click_and_unknown_is_not_absent
+            credential_dialog_tests::a_reference_saved_from_add_updates_a_launch_input_row
+            credential_dialog_tests::remove_client_credentials_shows_when_the_secret_is_unknown
+            tests::connect_shows_reacts_restart_reminder
+            details::tests::b5_credential_save_reprobes_unchanged_detail_without_refresh
+            details::tests::code_mode_choice_saves_code_mode_and_shows_its_summary
+            setup::tests::review_list_caps_at_parent_height_and_keeps_footer_visible
+            setup::tests::import_review_shows_saved_names_and_marks_unsupported_for_review
+            setup::tests::review_rows_show_markup_characters_as_text
+            setup_import_share_tests::import_selection_count_tracks_zero_one_and_many
+            setup_import_share_tests::setup_import_review_names_checks_follows_toggles_and_clears_progress
+            setup_import_share_tests::client_import_review_clears_the_scan_line
+            setup_import_share_tests::paste_import_starts_in_the_editor_and_needs_text
+            setup_import_share_tests::share_actions_stay_pinned_and_need_a_server
+            setup_import_share_tests::setup_file_dialogs_start_in_downloads_and_list_setups_first
+            setup::tests::successful_review_shows_restart_and_only_done
+            setup::tests::a_review_closed_while_connecting_only_refreshes
             teams::tests::disconnect_warning_survives_subsequent_refreshes
-          do
-            xvfb-run -a dbus-run-session -- cargo test \
-              --manifest-path src-tauri/Cargo.toml --no-default-features \
-              --features gtk-desktop --lib "linux_native::$case" \
-              -- --exact --ignored
+          )
+          logdir="$(mktemp -d)"
+          pids=()
+          max_jobs=2
+          for i in "${!cases[@]}"; do
+            case_name="${cases[$i]}"
+            display_num=$((100 + i))
+            xvfb-run --server-num="$display_num" dbus-run-session -- \
+              "$test_bin" "linux_native::$case_name" --exact --ignored \
+              >"$logdir/$i.log" 2>&1 &
+            pids+=("$!")
+            while [ "$(jobs -rp | wc -l)" -ge "$max_jobs" ]; do
+              sleep 0.1
+            done
           done
+          failed=0
+          for i in "${!pids[@]}"; do
+            if wait "${pids[$i]}"; then
+              status=0
+            else
+              status=$?
+              failed=1
+            fi
+            cat "$logdir/$i.log"
+            if [ "$status" -ne 0 ]; then
+              echo "::error::GTK isolated test failed: linux_native::${cases[$i]} (exit $status)"
+            fi
+          done
+          rm -rf "$logdir"
+          exit "$failed"
 
   rustfmt:
     needs: changes
@@ -480,9 +585,10 @@ jobs:
           packages: build-essential libssl-dev pkg-config libdbus-1-dev ${{ matrix.packages }}
 
       - name: Cache Rust dependencies
-        uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: src-tauri
+          prefix-key: v1-rust
           key: ci-clippy-${{ matrix.shell }}
           cache-bin: "false"
           save-if: ${{ github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/next/2.0') }}
@@ -532,8 +638,17 @@ jobs:
 
       - name: Give the runner headroom (a cold build links WebKitGTK)
         run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/share/swift 2>/dev/null || true
-          sudo fallocate -l 8G /mnt/ci-swap && sudo chmod 600 /mnt/ci-swap && sudo mkswap /mnt/ci-swap && sudo swapon /mnt/ci-swap || true
+          if sudo fallocate -l 8G /mnt/ci-swap && sudo chmod 600 /mnt/ci-swap && sudo mkswap /mnt/ci-swap && sudo swapon /mnt/ci-swap; then
+            echo "enabled 8G swap on /mnt/ci-swap"
+          fi
+          free_gb=$(df -BG --output=avail / | tail -n 1 | tr -dc '0-9')
+          if [ "${free_gb:-0}" -lt 25 ]; then
+            sudo rm -rf /usr/share/dotnet /opt/ghc /usr/share/swift
+            free_gb=$(df -BG --output=avail / | tail -n 1 | tr -dc '0-9')
+          fi
+          if [ "${free_gb:-0}" -lt 20 ]; then
+            sudo rm -rf /usr/local/lib/android
+          fi
 
       - name: Install cargo-nextest
         uses: taiki-e/install-action@1e29709c0ec63babbe8f266397a465f29a825f91 # v2.87.31
@@ -541,9 +656,10 @@ jobs:
           tool: nextest@0.9.151
 
       - name: Cache Rust dependencies
-        uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: src-tauri
+          prefix-key: v1-rust
           key: ci-desktop
           cache-bin: "false"
           save-if: ${{ matrix.group == 'integration' && github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/next/2.0') }}
@@ -557,14 +673,6 @@ jobs:
       - name: Rust tests (${{ matrix.group }})
         # Notification fixtures register a mock endpoint on this private bus.
         run: dbus-run-session -- cargo nextest run --manifest-path src-tauri/Cargo.toml --profile ci --features test-support,search-static ${{ matrix.targets }}
-
-      - name: Build headless gateway for smoke tests
-        if: matrix.group == 'integration'
-        run: npm run build:gateway
-
-      - name: Headless gateway security smoke
-        if: matrix.group == 'integration'
-        run: npm run smoke:headless
 
   chaos:
     needs: changes
@@ -585,19 +693,21 @@ jobs:
           packages: build-essential libssl-dev pkg-config libdbus-1-dev
 
       - name: Cache Rust dependencies
-        uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: src-tauri
+          prefix-key: v1-rust
           key: ci-chaos
           cache-bin: "false"
           save-if: ${{ github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/next/2.0') }}
 
       # Run only the five chaos integration targets in this dedicated job.
       - name: Chaos suite
-        run: |
-          for test in chaos_concurrency chaos_env_allowlist chaos_faulty_servers chaos_process_kill chaos_registry; do
-            cargo test --manifest-path src-tauri/Cargo.toml --no-default-features --features test-support,search-static --test "$test"
-          done
+        run: >-
+          cargo test --manifest-path src-tauri/Cargo.toml --no-default-features
+          --features test-support,search-static
+          --test chaos_concurrency --test chaos_env_allowlist
+          --test chaos_faulty_servers --test chaos_process_kill --test chaos_registry
 
   cross-platform-rust:
     # Waits for the cheap Linux gates so a push that fails them never takes a
@@ -630,6 +740,9 @@ jobs:
         with:
           persist-credentials: false
 
+      - if: matrix.os == 'windows-latest'
+        uses: ./.github/actions/win-defender-exclude
+
       - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable
 
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
@@ -658,9 +771,10 @@ jobs:
           tool: nextest@0.9.151
 
       - name: Cache Rust dependencies
-        uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: src-tauri
+          prefix-key: v1-rust
           key: ci-headless
           cache-bin: "false"
           # Only one group per OS saves the shared dependency cache, after desktop checks.
@@ -684,11 +798,11 @@ jobs:
         run: powershell -ExecutionPolicy Bypass -File scripts/test-rust-windows.ps1 -NoDefaultFeatures -TestGroup ${{ matrix.group }} -Nextest
 
       - name: Build headless gateway for cross-platform smoke
-        if: matrix.os != 'ubuntu-22.04' && matrix.group != 'core'
+        if: matrix.group != 'core'
         run: cargo build --manifest-path src-tauri/Cargo.toml --bin toolport-gateway --bin mock-mcp-server --no-default-features --features test-support,search-static
 
-      - name: Headless gateway security smoke (macOS)
-        if: matrix.os == 'macos-latest' && matrix.group != 'core'
+      - name: Headless gateway security smoke (Unix)
+        if: matrix.os != 'windows-latest' && matrix.group != 'core'
         run: node scripts/smoke-headless.mjs
 
       # Report only: what starting the daemon on demand costs the first call.
@@ -704,15 +818,17 @@ jobs:
         run: powershell -ExecutionPolicy Bypass -File scripts/smoke-headless.ps1
 
       # Approval OS toasts use desktop-only APIs. Headless checks cannot compile
-      # the Windows/macOS notification branches.
-      # macOS (group all) already installed them for the signature checks.
-      - name: Install frontend dependencies for desktop approval checks
-        if: matrix.os == 'windows-latest' && matrix.group == 'integration'
-        run: npm ci
-
-      - name: Build frontend assets for desktop approval checks
+      # the Windows/macOS notification branches. tauri-build only checks that
+      # frontendDist (../dist) exists during cargo check --lib, so a placeholder
+      # avoids an extra npm ci + vite build here (frontend already built it).
+      - name: Stage placeholder frontendDist for desktop cargo check
         if: matrix.os != 'ubuntu-22.04' && matrix.group != 'core'
-        run: npm run build
+        shell: bash
+        run: |
+          mkdir -p dist
+          if [ ! -f dist/index.html ]; then
+            printf '<!doctype html><html><body></body></html>\n' > dist/index.html
+          fi
 
       - name: Compile desktop approval notifications (Windows and macOS)
         if: matrix.os != 'ubuntu-22.04' && matrix.group != 'core'
@@ -856,6 +972,7 @@ jobs:
     needs:
       - changes
       - frontend
+      - frontend-smoke
       - clippy
       - rustfmt
       - build-test

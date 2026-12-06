@@ -342,6 +342,10 @@ fn a_failed_probe_keeps_a_call_suspended_on_client_input() {
             Some(connect())
         })),
     );
+    // Keep the exact open -> half-open -> reopened -> half-open transition
+    // without sleeping out the 20s production cooldown twice.
+    let cooldown = Duration::from_millis(200);
+    router.set_breaker_cooldown("mock", cooldown);
     let meta = json!({ "io.modelcontextprotocol/protocolVersion": "2026-07-28" });
 
     let incomplete = router
@@ -366,7 +370,7 @@ fn a_failed_probe_keeps_a_call_suspended_on_client_input() {
             .route_call("mock__sleep", json!({ "ms": 2_000 }))
             .is_err());
     }
-    std::thread::sleep(Duration::from_secs(21));
+    std::thread::sleep(cooldown + Duration::from_millis(50));
     assert!(router
         .route_call("mock__sleep", json!({ "ms": 2_000 }))
         .is_err());
@@ -377,7 +381,7 @@ fn a_failed_probe_keeps_a_call_suspended_on_client_input() {
     );
 
     // The failed probe reopened the breaker; the client retries after it.
-    std::thread::sleep(Duration::from_secs(21));
+    std::thread::sleep(cooldown + Duration::from_millis(50));
 
     let retry = MrtrRequest {
         input_responses: Some(json!({

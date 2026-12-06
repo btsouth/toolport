@@ -29,6 +29,9 @@ const text = (language, key) => catalogs[language][key] ?? key;
 const errors = [];
 const server = await createServer({
   root,
+  ...(process.env.TOOLPORT_VITE_CACHE_DIR
+    ? { cacheDir: process.env.TOOLPORT_VITE_CACHE_DIR }
+    : {}),
   server: {
     host: "127.0.0.1",
     port: 0,

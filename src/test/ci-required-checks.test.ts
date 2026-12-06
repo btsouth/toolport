@@ -216,7 +216,7 @@ describe("CI required merge gate (SBS-874)", () => {
     const [, gate] = jobsWithCheckName(jobs, REQUIRED_CHECK_NAME)[0];
     expect(gate["continue-on-error"]).not.toBe(true);
     expect(needsOf(gate)).toEqual(
-      expect.arrayContaining(["changes", "frontend", ...GATED_JOB_IDS]),
+      expect.arrayContaining(["changes", "frontend", "frontend-smoke", ...GATED_JOB_IDS]),
     );
     const steps = (gate.steps ?? []).filter(
       (step) => step.run === "node .github/scripts/ci-policy.mjs gate",

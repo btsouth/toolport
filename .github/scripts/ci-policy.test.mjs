@@ -86,6 +86,7 @@ function results(selected, packages = "true", installers = "true", full = "true"
     [
       "changes",
       "frontend",
+      "frontend-smoke",
       "linux-packages",
       ...FULL_ONLY,
       "installer-script",
@@ -282,6 +283,7 @@ test("installers only run for packaging inputs on PRs and pushes", () => {
       "scripts/prepare-sidecar.mjs",
       "scripts/ci-apt-install.sh",
       ".github/actions/apt-install/action.yml",
+      ".github/actions/win-defender-exclude/action.yml",
       "scripts/patch-appimage.sh",
       "scripts/test-windows-installer.py",
       "scripts/test-nsis-hooks.sh",

@@ -80,9 +80,10 @@ jobs:
       # from release.yml's Linux rust-cache (empty matrix.target), which builds a
       # different feature set. cache-bin: false keeps ~/.cargo/bin (which rust-cache
       # caches by default) out of this cache; cargo-auditable is reinstalled each run.
-      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: src-tauri
+          prefix-key: v1-rust
           key: docker-gateway
           cache-bin: "false"
           save-if: ${{ github.ref == 'refs/heads/main' }}

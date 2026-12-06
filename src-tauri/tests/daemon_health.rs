@@ -227,12 +227,20 @@ impl Client {
         client_id
     }
 
-    fn spawn_prepared(dir: &Path, explicit: bool, client_id: String) -> Self {
+    fn spawn_prepared(
+        dir: &Path,
+        explicit: bool,
+        client_id: String,
+        extra_env: &[(&str, &str)],
+    ) -> Self {
         let mut command = gateway(dir);
         if explicit {
             command.arg("--stdio-adapter");
         } else {
             command.env("TOOLPORT_GATEWAY_TOPOLOGY", "daemon");
+        }
+        for (key, value) in extra_env {
+            command.env(key, value);
         }
         let mut child = command
             .env("ADAPTER_AMBIENT_CREDENTIAL", "from-client")
@@ -605,10 +613,16 @@ fn a_wedged_daemon_moves_clients_to_their_own_gateways() {
 
     // Complete discovery writes before a stopped daemon can own the registry
     // lock. Starting a client must not mutate fixture policy after SIGSTOP.
+    // Shorten the test-only silence threshold so three clients do not sleep
+    // through 15s production windows while exercising the exact same fallback path.
+    let fast_silence = [
+        ("TOOLPORT_TEST_PROBE_TIMEOUT_MS", "1000"),
+        ("TOOLPORT_TEST_SILENT_RETRY_MS", "3000"),
+    ];
     let attached_id = Client::prepare(&fixture.dir);
     let fresh_id = Client::prepare(&fixture.dir);
     let explicit_id = Client::prepare(&fixture.dir);
-    let mut attached = Client::spawn_prepared(&fixture.dir, false, attached_id);
+    let mut attached = Client::spawn_prepared(&fixture.dir, false, attached_id, &fast_silence);
     attached.initialize();
     attached.echo("before");
     let descriptor = fixture.wait_for_descriptor();
@@ -622,7 +636,7 @@ fn a_wedged_daemon_moves_clients_to_their_own_gateways() {
     // A new client in the default role falls back to its own in-process gateway
     // instead of failing to start.
     let started = Instant::now();
-    let mut fresh = Client::spawn_prepared(&fixture.dir, false, fresh_id);
+    let mut fresh = Client::spawn_prepared(&fixture.dir, false, fresh_id, &fast_silence);
     drop(registry_lock);
     fresh.initialize();
     assert!(
@@ -643,7 +657,7 @@ fn a_wedged_daemon_moves_clients_to_their_own_gateways() {
         .contains("using its own in-process gateway"));
 
     // An explicit adapter starts a private gateway instead.
-    let mut explicit = Client::spawn_prepared(&fixture.dir, true, explicit_id);
+    let mut explicit = Client::spawn_prepared(&fixture.dir, true, explicit_id, &fast_silence);
     explicit.initialize();
     assert!(explicit.echo("explicit").contains("explicit"));
     assert!(explicit.status().contains("private gateway"));

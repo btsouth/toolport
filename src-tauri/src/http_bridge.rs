@@ -110,6 +110,16 @@ pub fn restore_with_retries<H: Clone + Send + 'static>(
     attempt_once: fn(&H) -> Restore,
     attempt: u32,
 ) -> Restore {
+    restore_with_retries_every(handle, state_of, attempt_once, attempt, KEYRING_POLL)
+}
+
+fn restore_with_retries_every<H: Clone + Send + 'static>(
+    handle: H,
+    state_of: fn(&H) -> &HttpBridgeState,
+    attempt_once: fn(&H) -> Restore,
+    attempt: u32,
+    poll: Duration,
+) -> Restore {
     let outcome = attempt_once(&handle);
     let next = match &outcome {
         Restore::Held => Some(attempt),
@@ -130,15 +140,16 @@ pub fn restore_with_retries<H: Clone + Send + 'static>(
     };
     if let Some(next) = next {
         let waiting = handle.clone();
-        restore_after_unlock(
+        restore_after_unlock_every(
             move || waiting_for_keyring(state_of(&waiting)),
             move || {
                 if let Restore::Failed(error) =
-                    restore_with_retries(handle, state_of, attempt_once, next)
+                    restore_with_retries_every(handle, state_of, attempt_once, next, poll)
                 {
                     eprintln!("toolport: could not restore the saved HTTP endpoint: {error}");
                 }
             },
+            poll,
         );
     }
     outcome
@@ -158,10 +169,18 @@ pub fn restore_after_unlock(
     still_waiting: impl Fn() -> bool + Send + 'static,
     restore: impl FnOnce() + Send + 'static,
 ) {
+    restore_after_unlock_every(still_waiting, restore, KEYRING_POLL);
+}
+
+fn restore_after_unlock_every(
+    still_waiting: impl Fn() -> bool + Send + 'static,
+    restore: impl FnOnce() + Send + 'static,
+    poll: Duration,
+) {
     let spawned = std::thread::Builder::new()
         .name("toolport-bridge-unlock".into())
         .spawn(move || loop {
-            std::thread::sleep(KEYRING_POLL);
+            std::thread::sleep(poll);
             if !still_waiting() {
                 return;
             }
@@ -454,17 +473,24 @@ mod tests {
     #[test]
     fn a_restore_that_keeps_failing_gives_up() {
         crate::secrets::tests::with_isolated_vault(|| {
+            let poll = std::time::Duration::from_millis(30);
             let fixture = Fixture(std::sync::Arc::new((
                 super::HttpBridgeState::default(),
                 std::sync::atomic::AtomicU32::new(0),
                 u32::MAX,
             )));
-            super::restore_with_retries(fixture.clone(), fixture_state, fixture_attempt, 1);
-            let deadline =
-                std::time::Instant::now() + super::KEYRING_POLL * (super::RESTORE_ATTEMPTS + 2);
+            super::restore_with_retries_every(
+                fixture.clone(),
+                fixture_state,
+                fixture_attempt,
+                1,
+                poll,
+            );
+            let deadline = std::time::Instant::now()
+                + std::time::Duration::from_secs(5).max(poll * (super::RESTORE_ATTEMPTS + 2));
             while super::waiting_for_keyring(&fixture.0 .0) {
                 assert!(std::time::Instant::now() < deadline, "kept waiting");
-                std::thread::sleep(std::time::Duration::from_millis(50));
+                std::thread::sleep(std::time::Duration::from_millis(10));
             }
             assert_eq!(
                 fixture.0 .1.load(std::sync::atomic::Ordering::SeqCst),
@@ -479,20 +505,22 @@ mod tests {
     #[test]
     fn turning_off_a_held_endpoint_ends_its_wait_for_an_unlock() {
         crate::secrets::tests::with_isolated_vault(|| {
+            let poll = std::time::Duration::from_millis(30);
             let state = std::sync::Arc::new(super::HttpBridgeState::default());
             let (restored, restores) = std::sync::mpsc::channel();
             let prompts = crate::secrets::locked_store::prompts_during(|| {
                 assert!(super::hold_for_keyring(&state));
                 let waiting = state.clone();
-                super::restore_after_unlock(
+                super::restore_after_unlock_every(
                     move || super::waiting_for_keyring(&waiting),
                     move || restored.send(()).unwrap(),
+                    poll,
                 );
                 super::stop(&state).unwrap();
             });
             assert!(prompts.is_empty(), "{prompts:?}");
             assert!(!super::status(&state).keyring_locked);
-            let late = restores.recv_timeout(super::KEYRING_POLL * 2);
+            let late = restores.recv_timeout(poll * 4);
             assert!(late.is_err(), "restored after it was turned off");
         });
     }
@@ -502,6 +530,7 @@ mod tests {
     #[test]
     fn a_held_endpoint_shows_locked_and_restores_on_the_first_unlock() {
         crate::secrets::tests::with_isolated_vault(|| {
+            let poll = std::time::Duration::from_millis(30);
             let state = std::sync::Arc::new(super::HttpBridgeState::default());
             let (restored, restores) = std::sync::mpsc::channel();
             let prompts = crate::secrets::locked_store::prompts_during(|| {
@@ -509,18 +538,19 @@ mod tests {
                 let status = super::status(&state);
                 assert!(status.keyring_locked && !status.running, "{status:?}");
                 let waiting = state.clone();
-                super::restore_after_unlock(
+                super::restore_after_unlock_every(
                     move || super::waiting_for_keyring(&waiting),
                     move || restored.send(()).unwrap(),
+                    poll,
                 );
-                // Still locked a full poll later: nothing restored.
-                let early = restores.recv_timeout(super::KEYRING_POLL * 2);
+                // Still locked across multiple polls: nothing restored.
+                let early = restores.recv_timeout(poll * 4);
                 assert!(early.is_err(), "restored while the keyring was locked");
             });
             assert!(prompts.is_empty(), "{prompts:?}");
             // Unlocked: the next poll restores it.
             restores
-                .recv_timeout(super::KEYRING_POLL * 3)
+                .recv_timeout(std::time::Duration::from_secs(5))
                 .expect("restored after the unlock");
 
             assert!(

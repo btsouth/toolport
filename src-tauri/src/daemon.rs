@@ -66,6 +66,45 @@ const READY_POLL: Duration = Duration::from_millis(50);
 /// A default, not a user setting, in the first release.
 pub const DAEMON_IDLE_GRACE: Duration = Duration::from_secs(300);
 
+/// Test-only hook for shortening the silent-daemon probe budget in subprocess
+/// integration fixtures without weakening the production default.
+fn effective_probe_timeout() -> Duration {
+    #[cfg(feature = "test-support")]
+    if let Some(ms) = std::env::var("TOOLPORT_TEST_PROBE_TIMEOUT_MS")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+    {
+        return Duration::from_millis(ms.max(1));
+    }
+    PROBE_TIMEOUT
+}
+
+/// Test-only hook for shortening [`SILENT_RETRY_TIMEOUT`] in subprocess
+/// integration fixtures without weakening the production default.
+pub(crate) fn effective_silent_retry_timeout() -> Duration {
+    #[cfg(feature = "test-support")]
+    if let Some(ms) = std::env::var("TOOLPORT_TEST_SILENT_RETRY_MS")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+    {
+        return Duration::from_millis(ms.max(1));
+    }
+    SILENT_RETRY_TIMEOUT
+}
+
+/// Test-only hook for shortening [`BINARY_CHECK_INTERVAL`] in subprocess
+/// integration fixtures without weakening the production default.
+fn effective_binary_check_interval() -> Duration {
+    #[cfg(feature = "test-support")]
+    if let Some(ms) = std::env::var("TOOLPORT_TEST_BINARY_CHECK_INTERVAL_MS")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+    {
+        return Duration::from_millis(ms.max(1));
+    }
+    BINARY_CHECK_INTERVAL
+}
+
 /// The idle grace in effect: [`DAEMON_IDLE_GRACE`] unless a test shortens it.
 /// A daemon inherits the environment of the adapter that spawned it, so both
 /// sides read the same value. Never zero: the watchdog polls at a fraction of it.
@@ -565,6 +604,7 @@ pub struct BinaryWatch {
     streak: u32,
     last: Option<Instant>,
     gone: bool,
+    check_interval: Duration,
 }
 
 impl BinaryWatch {
@@ -574,7 +614,7 @@ impl BinaryWatch {
         let identity = launch
             .as_deref()
             .and_then(|path| ExecutableIdentity::of(path).ok());
-        Self::new(launch, identity)
+        Self::new_with_interval(launch, identity, effective_binary_check_interval())
     }
 
     /// Watch `path`, as if the process had started from it.
@@ -583,12 +623,21 @@ impl BinaryWatch {
     }
 
     fn new(launch: Option<PathBuf>, identity: Option<ExecutableIdentity>) -> Self {
+        Self::new_with_interval(launch, identity, BINARY_CHECK_INTERVAL)
+    }
+
+    fn new_with_interval(
+        launch: Option<PathBuf>,
+        identity: Option<ExecutableIdentity>,
+        check_interval: Duration,
+    ) -> Self {
         Self {
             launch,
             identity,
             streak: 0,
             last: None,
             gone: false,
+            check_interval,
         }
     }
 
@@ -605,7 +654,7 @@ impl BinaryWatch {
     pub fn poll(&mut self, now: Instant) -> bool {
         let due = self
             .last
-            .is_none_or(|last| now.saturating_duration_since(last) >= BINARY_CHECK_INTERVAL);
+            .is_none_or(|last| now.saturating_duration_since(last) >= self.check_interval);
         if self.gone || !due {
             return self.gone;
         }
@@ -857,7 +906,7 @@ fn classify_probe_error(error: crate::http_client::Error) -> ProbeFailure {
 pub(crate) fn attempt_identity_probe(
     descriptor: &DaemonDescriptor,
 ) -> Result<DaemonIdentity, ProbeFailure> {
-    identity_probe_with_timeout(descriptor, PROBE_TIMEOUT)
+    identity_probe_with_timeout(descriptor, effective_probe_timeout())
 }
 
 pub(crate) fn identity_probe_with_timeout(
@@ -974,6 +1023,8 @@ impl From<String> for EnsureError {
 pub struct Rendezvous {
     data_dir: PathBuf,
     compat: CompatKey,
+    probe_timeout: Duration,
+    silent_retry_timeout: Duration,
 }
 
 /// Cancellation shared by recovery stages, with an optional per-stage deadline.
@@ -1034,7 +1085,20 @@ impl Rendezvous {
         Self {
             data_dir: data_dir.into(),
             compat,
+            probe_timeout: effective_probe_timeout(),
+            silent_retry_timeout: effective_silent_retry_timeout(),
         }
+    }
+
+    #[cfg(test)]
+    fn with_silent_timeouts(
+        mut self,
+        probe_timeout: Duration,
+        silent_retry_timeout: Duration,
+    ) -> Self {
+        self.probe_timeout = probe_timeout;
+        self.silent_retry_timeout = silent_retry_timeout;
+        self
     }
 
     pub fn descriptor_path(&self) -> PathBuf {
@@ -1209,8 +1273,8 @@ impl Rendezvous {
     ) -> Result<Probe, String> {
         let attempt = |descriptor: &DaemonDescriptor| {
             let timeout = match budget {
-                Some(budget) => budget.remaining()?.min(PROBE_TIMEOUT),
-                None => PROBE_TIMEOUT,
+                Some(budget) => budget.remaining()?.min(self.probe_timeout),
+                None => self.probe_timeout,
             };
             Ok::<_, String>(identity_probe_with_deadlines(
                 descriptor,
@@ -1253,7 +1317,7 @@ impl Rendezvous {
         budget: Option<&RecoveryBudget<'_>>,
         known: Option<&DaemonDescriptor>,
     ) -> Result<Probe, String> {
-        let deadline = Instant::now() + SILENT_RETRY_TIMEOUT;
+        let deadline = Instant::now() + self.silent_retry_timeout;
         // Only a startup's first connection is traced, not each retry or recovery.
         let mut startup = budget.is_none();
         loop {
@@ -1675,13 +1739,17 @@ mod tests {
         write_descriptor(&descriptor_path(&env.dir, &key), &descriptor).unwrap();
         let cancelled = std::sync::atomic::AtomicBool::new(false);
         let control = RecoveryBudget::cancellable(&cancelled);
+        let retry_timeout = Duration::from_millis(450);
+        let probe_timeout = Duration::from_millis(150);
         let started = Instant::now();
-        let result = Rendezvous::new(&env.dir, key).ensure_with_budget(
-            || panic!("must not spawn beside a silent daemon"),
-            Some(&control),
-        );
+        let result = Rendezvous::new(&env.dir, key)
+            .with_silent_timeouts(probe_timeout, retry_timeout)
+            .ensure_with_budget(
+                || panic!("must not spawn beside a silent daemon"),
+                Some(&control),
+            );
         assert_eq!(result.unwrap_err(), EnsureError::Unresponsive(descriptor));
-        assert!(started.elapsed() >= SILENT_RETRY_TIMEOUT);
+        assert!(started.elapsed() >= retry_timeout);
     }
 
     #[test]
@@ -2147,7 +2215,8 @@ mod tests {
         let counter = Arc::clone(&spawns);
         let closure_dir = dir.clone();
         let closure_compat = compat.clone();
-        let rendezvous = Rendezvous::new(&dir, compat.clone());
+        let rendezvous = Rendezvous::new(&dir, compat.clone())
+            .with_silent_timeouts(Duration::from_millis(150), Duration::from_millis(450));
         let started = Instant::now();
         let error = rendezvous
             .ensure(move || {

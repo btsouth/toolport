@@ -130,8 +130,8 @@ cp scripts/test-linux-packages.sh "$tmp/test.sh"
 cp scripts/test-package-removal.sh "$tmp/roundtrip.sh"
 cp scripts/package-removal-fixture.py "$tmp/fixture.py"
 chmod 755 "$tmp"
-for mode in ubuntu debian fedora; do
-  if [ "$selected" != all ] && [ "$selected" != "$mode" ]; then continue; fi
+run_mode() {
+  local mode=$1 image alias_image
   case "$mode" in
     ubuntu) image=ubuntu:24.04 ;;
     debian) image=debian:13 ;;
@@ -148,6 +148,35 @@ for mode in ubuntu debian fedora; do
     docker image rm "$alias_image" >/dev/null
   else
     docker image rm "$alias_image" >/dev/null 2>&1 || true
+    return 1
+  fi
+}
+
+if [ "$selected" != all ]; then
+  run_mode "$selected"
+else
+  # Each distro mounts $tmp read-only and owns a unique container and alias image.
+  # Run all three in parallel and replay each complete log in deterministic order.
+  modes=(ubuntu debian fedora)
+  pids=()
+  for mode in "${modes[@]}"; do
+    run_mode "$mode" >"$tmp/log-$mode.txt" 2>&1 &
+    pids+=("$!")
+  done
+  failed=0
+  for i in "${!modes[@]}"; do
+    mode="${modes[$i]}"
+    pid="${pids[$i]}"
+    if wait "$pid"; then
+      status=0
+    else
+      status=$?
+      failed=1
+    fi
+    echo "=== $mode package install test (exit $status) ==="
+    cat "$tmp/log-$mode.txt"
+  done
+  if [ "$failed" -ne 0 ]; then
     exit 1
   fi
-done
+fi

@@ -31,7 +31,7 @@ function assertSafeGatewayCache(job: WorkflowJob): void {
   const rustCache = steps.filter((step) => step.uses?.startsWith("Swatinem/rust-cache@"));
   expect(rustCache).toHaveLength(1);
   expect(rustCache[0].uses).toBe(
-    "Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32",
+    "Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0",
   );
   expect(rustCache[0].with?.workspaces).toBe("src-tauri");
   expect(rustCache[0].with?.key).toBe("docker-gateway");
