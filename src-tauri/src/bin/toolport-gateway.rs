@@ -18884,7 +18884,9 @@ fn process_request_wire_inner(
                     )
                     .1;
                     // A value learned since `full` was built changes the
-                    // rebuild's redaction, and so its hash.
+                    // rebuild's redaction, and so its hash. The generation is
+                    // read after the rebuild on purpose: it only grows, so if
+                    // it still equals `full`'s, both builds used that one.
                     debug_assert!(
                         rebuilt.hash == full.hash
                             || full.key.redaction != conduit_lib::secret_redact::generation()
@@ -47066,11 +47068,13 @@ mod tests {
         fn new(tools: Vec<Value>, extra: impl FnOnce(&mut Router)) -> Self {
             let list_calls = Arc::new(AtomicUsize::new(0));
             let failing = Arc::new(AtomicBool::new(false));
+            // "stopped" is for `add_stopped_server`; unused otherwise.
             let mut live = Registry {
-                servers: vec![stub_server("one", "One")],
+                servers: vec![stub_server("one", "One"), stub_server("stopped", "Stopped")],
                 ..Default::default()
             };
             live.servers[0].enabled = true;
+            live.servers[1].enabled = true;
             let mut router = router_with_registry_policy(&live);
             router.add(
                 DownstreamServer::connect(
