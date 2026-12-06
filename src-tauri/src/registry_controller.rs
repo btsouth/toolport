@@ -72,12 +72,23 @@ fn auth_lock_path(server_id: &str) -> Result<std::path::PathBuf, String> {
 }
 
 fn read_auth_lock(path: &Path) -> Result<Option<AuthLockSnapshot>, String> {
-    let metadata = match std::fs::metadata(path) {
-        Ok(metadata) => metadata,
+    use std::io::Read as _;
+
+    // One handle for both the timestamp and the contents: the owner can release
+    // (remove) the lock at any moment, and a removed lock is simply free.
+    let mut file = match std::fs::File::open(path) {
+        Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(format!("could not stat auth mutation lock file: {error}")),
+        // Windows refuses to open a file whose deletion is pending.
+        #[cfg(windows)]
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => return Ok(None),
+        Err(error) => return Err(format!("could not open auth mutation lock file: {error}")),
     };
-    let contents = std::fs::read_to_string(path)
+    let metadata = file
+        .metadata()
+        .map_err(|error| format!("could not stat auth mutation lock file: {error}"))?;
+    let mut contents = String::new();
+    file.read_to_string(&mut contents)
         .map_err(|error| format!("could not read auth mutation lock file: {error}"))?;
     Ok(Some(AuthLockSnapshot {
         modified: metadata
@@ -129,11 +140,20 @@ fn try_acquire_auth_lock(path: &Path) -> Result<Option<AuthMutationLock>, String
             if current.instance_key() != observed.instance_key() {
                 return Ok(None);
             }
-            let mut file = std::fs::OpenOptions::new()
+            let mut file = match std::fs::OpenOptions::new()
                 .write(true)
                 .truncate(true)
                 .open(path)
-                .map_err(|error| format!("could not rewrite auth mutation lock file: {error}"))?;
+            {
+                Ok(file) => file,
+                // Released after the expiry check; the next attempt can create it.
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(error) => {
+                    return Err(format!(
+                        "could not rewrite auth mutation lock file: {error}"
+                    ))
+                }
+            };
             use std::io::Write as _;
             file.write_all(contents.as_bytes())
                 .map_err(|error| format!("could not write auth mutation lock file: {error}"))?;
@@ -9774,6 +9794,43 @@ API_KEY = "synthetic-first-origin"
             .expect("lock reacquisition should not fail")
             .expect("lock should be available after release");
         drop(second);
+        cleanup(&path);
+    }
+
+    #[test]
+    fn reading_an_auth_lock_while_its_owner_releases_it_is_not_an_error() {
+        let path = test_path("auth-mutation-lock-race").with_extension("lock");
+        cleanup(&path);
+        assert!(read_auth_lock(&path).unwrap().is_none());
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let churn = {
+            let (path, stop) = (path.clone(), stop.clone());
+            std::thread::spawn(move || {
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    if let Ok(Some(lock)) = try_acquire_auth_lock(&path) {
+                        drop(lock);
+                    }
+                }
+            })
+        };
+        // Read until both states have been seen many times, so the result does not
+        // depend on how soon the churn thread gets scheduled.
+        let (mut held, mut free) = (0, 0);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while (held < 10_000 || free < 10_000) && std::time::Instant::now() < deadline {
+            match read_auth_lock(&path) {
+                Ok(Some(_)) => held += 1,
+                Ok(None) => free += 1,
+                Err(error) => {
+                    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                    churn.join().unwrap();
+                    panic!("read raced a release: {error}");
+                }
+            }
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        churn.join().unwrap();
+        assert!(held > 0, "the churn thread never held the lock");
         cleanup(&path);
     }
 
