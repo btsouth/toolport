@@ -114,7 +114,17 @@ done
 tmp=$(mktemp -d)
 # Names are task-owned and unique so cleanup cannot affect parallel work.
 prefix=toolport-p4-pkg-$$
+pids=()
 cleanup() {
+  if [ "${#pids[@]}" -gt 0 ]; then
+    for pid in "${pids[@]}"; do
+      pkill -P "$pid" >/dev/null 2>&1 || true
+      kill "$pid" >/dev/null 2>&1 || true
+    done
+    for pid in "${pids[@]}"; do
+      wait "$pid" >/dev/null 2>&1 || true
+    done
+  fi
   for mode in ubuntu debian fedora; do
     docker rm -f "$prefix-$mode" >/dev/null 2>&1 || true
     docker image rm "$prefix-$mode:latest" >/dev/null 2>&1 || true
@@ -122,6 +132,8 @@ cleanup() {
   rm -rf "$tmp"
 }
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 cp "$deb" "$tmp/new.deb"
 cp "$rpm" "$tmp/new.rpm"
 cp "$old_deb" "$tmp/old.deb"
@@ -176,6 +188,7 @@ else
     echo "=== $mode package install test (exit $status) ==="
     cat "$tmp/log-$mode.txt"
   done
+  pids=()
   if [ "$failed" -ne 0 ]; then
     exit 1
   fi
