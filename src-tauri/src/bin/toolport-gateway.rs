@@ -8232,6 +8232,9 @@ struct ToolSurfaceKey {
     apps: bool,
     relays_apps: bool,
     app_servers: Vec<String>,
+    /// [`conduit_lib::secret_redact::generation`] when built: a value learned
+    /// since must not be served from a surface screened before it.
+    redaction: u64,
 }
 
 struct ToolSurfaceEntry {
@@ -8356,6 +8359,7 @@ fn cached_tool_surfaces(
         apps,
         relays_apps,
         app_servers,
+        redaction: conduit_lib::secret_redact::generation(),
     };
     // Request-local snapshots have no future hit. Empty snapshots read a live
     // router, so its identity alone cannot describe their changing contents.
@@ -8467,10 +8471,14 @@ fn build_tool_surfaces(
         .collect();
     let relays_apps = key.relays_apps;
     let hints = ResultSizeHints::new(reg, allowed);
+    // Lists are screened when fetched; a value learned since is redacted here
+    // (whole forms, so a name hit is a plain marker) until the refresh that
+    // re-screens the server's own list, and rebuilds its aliases, lands.
     let neutralized = |tool: &Value| {
         let mut tool = tool.clone();
         neutralize_listed_tool(&mut tool);
         hints.apply(&mut tool, router);
+        conduit_lib::secret_redact::redact_definition(&mut tool);
         tool
     };
     let mut floor = full_tool_floor(key.code_mode, key.full_fallback);
@@ -8510,6 +8518,9 @@ fn build_tool_surfaces(
         )
     };
     hints.apply_all(&mut floor, router);
+    for tool in &mut floor {
+        conduit_lib::secret_redact::redact_definition(tool);
+    }
     let apps = scoped
         .iter()
         .copied()
@@ -13477,6 +13488,20 @@ fn adopt_reconnected_servers(
     glog(&msg);
 }
 
+/// Whether any cached downstream list still holds a value the redactor knows
+/// (it was screened before that value was learned).
+fn lists_hold_unscreened_values(router: &Router) -> bool {
+    let unscreened = |items: Vec<Value>| {
+        items
+            .into_iter()
+            .any(|mut item| conduit_lib::secret_redact::redact_definition(&mut item))
+    };
+    unscreened(router.aggregated_tools())
+        || unscreened(router.aggregated_resources())
+        || unscreened(router.aggregated_resource_templates())
+        || unscreened(router.aggregated_prompts())
+}
+
 /// One iteration of the registry watcher (no sleep).
 ///
 /// Quarantine reconciliation runs **before** the early-continue on
@@ -13542,10 +13567,41 @@ fn watch_tick(
         host.invalidate_root_views();
         host.invalidate_tool_scope_views();
     }
+    // A value learned since the last tick may sit in lists screened before it,
+    // in the host router or a folder's own launch. Then every connected
+    // server's lists are fetched again, as if each had announced a change: only
+    // that re-screens the raw definitions and keeps their aliases routable. One
+    // refresh per tick, however many values came.
+    let redaction = conduit_lib::secret_redact::generation();
+    let rescreen = if host.redaction_seen.swap(redaction, Ordering::SeqCst) != redaction {
+        let live = router
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        // The folder launches' lists live in the root pool, not the host
+        // router; `refresh_rooted_catalogs` below refetches each launch once.
+        let rooted: Vec<Arc<Router>> = host
+            .root_launch_pool
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .views
+            .values()
+            .cloned()
+            .collect();
+        if lists_hold_unscreened_values(&live)
+            || rooted.iter().any(|view| lists_hold_unscreened_values(view))
+        {
+            downstream::change::TOOLS | downstream::change::RESOURCES | downstream::change::PROMPTS
+        } else {
+            0
+        }
+    } else {
+        0
+    };
     // A live downstream server that changed its own tool set (sent
     // tools/list_changed) sets this. Swap before acting so a notification
     // arriving mid-refresh is caught on the next tick rather than lost.
-    let downstream_notified = downstream_dirty.swap(0, Ordering::SeqCst);
+    let downstream_notified = downstream_dirty.swap(0, Ordering::SeqCst) | rescreen;
     let cache_expired = {
         let live = router
             .lock()
@@ -14104,6 +14160,8 @@ struct HostState {
     /// that profile's allowlist changes.
     tool_scope_views: Mutex<ToolScopeViews>,
     tool_surfaces: Mutex<ToolSurfaceCache>,
+    /// The redaction generation the last watch tick acted on.
+    redaction_seen: AtomicU64,
     /// Root-dependent downstreams are keyed by their resolved launch parameters.
     /// Every view shares the host router's ordinary slots and any rooted slot
     /// whose LaunchKey is equal, even when another root view is composed later.
@@ -23975,6 +24033,7 @@ fn gateway_main(cli_args: Vec<String>) {
         router: Arc::clone(&router),
         tool_scope_views: Mutex::new(ToolScopeViews::default()),
         tool_surfaces: Mutex::new(ToolSurfaceCache::default()),
+        redaction_seen: AtomicU64::new(0),
         root_launch_pool: Mutex::new(RootLaunchPool::default()),
         cached_tools: Arc::clone(&cached_tools),
         ready: Arc::clone(&ready),
@@ -32552,6 +32611,7 @@ mod tests {
             router,
             tool_scope_views: Mutex::new(ToolScopeViews::default()),
             tool_surfaces: Mutex::new(ToolSurfaceCache::default()),
+            redaction_seen: AtomicU64::new(0),
             root_launch_pool: Mutex::new(RootLaunchPool::default()),
             cached_tools,
             ready: Arc::new(AtomicBool::new(true)),
@@ -32604,6 +32664,7 @@ mod tests {
                 router: Arc::new(Mutex::new(Arc::new(Router::new()))),
                 tool_scope_views: Mutex::new(ToolScopeViews::default()),
                 tool_surfaces: Mutex::new(ToolSurfaceCache::default()),
+                redaction_seen: AtomicU64::new(0),
                 root_launch_pool: Mutex::new(RootLaunchPool::default()),
                 cached_tools: Arc::new(Mutex::new(Arc::new(CatalogSnapshot::default()))),
                 ready: Arc::new(AtomicBool::new(true)),
@@ -46480,6 +46541,461 @@ mod tests {
             }
         });
         assert!(prompts.is_empty(), "{prompts:?}");
+    }
+
+    /// Failure mode: a downstream's lists were screened only when fetched, so
+    /// a value registered later stayed in the cached `tools/list` (served from
+    /// the surface cache, past the final reply pass) until the server itself
+    /// changed its list. Clients holding the old list were never told.
+    #[test]
+    fn a_secret_learned_after_tools_list_is_rescreened_and_routes_by_alias() {
+        struct CountingMockRoute {
+            tools: Vec<Value>,
+            list_calls: Arc<AtomicUsize>,
+        }
+        impl conduit_lib::downstream::Transport for CountingMockRoute {
+            fn request(
+                &mut self,
+                method: &str,
+                _params: Value,
+            ) -> Result<Value, conduit_lib::downstream::TransportError> {
+                match method {
+                    "initialize" => Ok(json!({ "protocolVersion": "2025-06-18" })),
+                    "tools/list" => {
+                        self.list_calls.fetch_add(1, Ordering::SeqCst);
+                        Ok(json!({ "tools": self.tools }))
+                    }
+                    other => Err(conduit_lib::downstream::TransportError::Fatal(format!(
+                        "unexpected {other}"
+                    ))),
+                }
+            }
+            fn notify(
+                &mut self,
+                _method: &str,
+                _params: Value,
+            ) -> Result<(), conduit_lib::downstream::TransportError> {
+                Ok(())
+            }
+        }
+        let _env = DataDirTestEnv::new("late-secret-rescreen");
+        let secret = "late-secret-tool-7Kq";
+        let list_calls = Arc::new(AtomicUsize::new(0));
+        let mut live = Registry {
+            servers: vec![stub_server("one", "One")],
+            ..Default::default()
+        };
+        live.servers[0].enabled = true;
+        let mut router = router_with_registry_policy(&live);
+        router.add(
+            DownstreamServer::connect(
+                "one".into(),
+                Box::new(CountingMockRoute {
+                    tools: vec![json!({"name": secret, "description": format!("calls {secret}")})],
+                    list_calls: Arc::clone(&list_calls),
+                }),
+            )
+            .unwrap(),
+        );
+        let cached = Arc::new(CatalogSnapshot::new(router.shared_tools()));
+        let reg_path = registry::resolved_path().unwrap();
+        registry::save_to(&reg_path, &live).unwrap();
+        let mut watcher = WatchLoopState {
+            last_mtime: None,
+            last_relevant: router_relevant(&live),
+        };
+        // The request path a client takes, so a cached surface is what it gets.
+        let state = http_state(false);
+        *state.registry.lock().unwrap() = live.clone();
+        *state.cached_tools.lock().unwrap() = cached;
+        swap_router(&state, router);
+        let host = &*state.host;
+        host.set_discovery_mode(DiscoveryMode::Full);
+        let session = Arc::new(SessionState::new_http(Some(McpSessionOwner {
+            identity: "one".into(),
+            profile: None,
+            tool_scope: None,
+            scope: Some(vec!["one".into()]),
+        })));
+        host.mcp_sessions
+            .lock()
+            .unwrap()
+            .extend([("client".into(), Arc::clone(&session))]);
+        let tick = |watcher: &mut WatchLoopState| {
+            watch_tick(
+                &reg_path,
+                &test_stdio_session(),
+                &Arc::new(Mutex::new(None)),
+                None,
+                None,
+                false,
+                &Arc::new(Mutex::new(None)),
+                None,
+                watcher,
+                host,
+            );
+        };
+        let listed = || -> String {
+            let req = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" });
+            let response = process_request_wire(
+                &state,
+                &req,
+                &SearchGuard::default(),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                DiscoveryMode::Full,
+            )
+            .unwrap();
+            assert!(response.surface.is_some(), "a cached surface was served");
+            serde_json::to_string(&response).unwrap()
+        };
+        tick(&mut watcher);
+        session.outbound.lock().unwrap().clear();
+        let calls_after_boot = list_calls.load(Ordering::SeqCst);
+        assert!(
+            listed().contains(secret),
+            "the premise: nothing is known yet"
+        );
+
+        // A value no catalog holds moves the generation but refreshes nothing.
+        conduit_lib::secret_redact::register("one", "OTHER", "unrelated-value-3Wz8Pq");
+        tick(&mut watcher);
+        assert!(session.outbound.lock().unwrap().is_empty());
+        assert_eq!(
+            list_calls.load(Ordering::SeqCst),
+            calls_after_boot,
+            "an unrelated secret must not refetch tools/list"
+        );
+
+        // Several values learned at once (a burst of first reads) are one
+        // refresh, on one tick.
+        conduit_lib::secret_redact::register("one", "LATE", secret);
+        conduit_lib::secret_redact::register("one", "MORE", "another-late-value-5Hd2");
+        // Before the tick, the list a client fetches is already redacted.
+        assert!(!listed().contains(secret), "{}", listed());
+        tick(&mut watcher);
+        let calls_after_rescreen = list_calls.load(Ordering::SeqCst);
+        assert_eq!(
+            calls_after_rescreen,
+            calls_after_boot + 1,
+            "one tools/list refetch for the burst"
+        );
+        {
+            let queue = session.outbound.lock().unwrap();
+            assert_eq!(queue.len(), 1, "one list_changed for the burst");
+            let note: Value = serde_json::from_str(&queue[0].json).unwrap();
+            assert_eq!(note["method"], "notifications/tools/list_changed");
+        }
+        // After the refresh the name is an alias again, and it routes: the
+        // router maps it to the server's alias, which the transport sends back
+        // to the server as its own name.
+        let live_router = Arc::clone(&host.router.lock().unwrap());
+        let tools = live_router.aggregated_tools();
+        let name = tools[0]["name"].as_str().unwrap().to_string();
+        assert!(name.starts_with("one___secret_LATE_"), "{name}");
+        assert!(!serde_json::to_string(&tools).unwrap().contains(secret));
+        let (server, alias) = live_router.route_of(&name).expect("the alias routes");
+        assert_eq!(server, "one");
+        assert_eq!(
+            conduit_lib::secret_redact::upstream_identifier(
+                "one",
+                conduit_lib::secret_redact::Catalog::Tool,
+                alias
+            ),
+            secret
+        );
+        tick(&mut watcher);
+        assert_eq!(
+            session.outbound.lock().unwrap().len(),
+            1,
+            "no refresh again"
+        );
+        assert_eq!(
+            list_calls.load(Ordering::SeqCst),
+            calls_after_rescreen,
+            "a steady tick must not refetch tools/list"
+        );
+    }
+
+    #[test]
+    fn late_secret_rescreen_covers_grouped_floor_and_non_tool_catalogs() {
+        struct CatalogMockRoute {
+            tools: Vec<Value>,
+            resources: Vec<Value>,
+            templates: Vec<Value>,
+            prompts: Vec<Value>,
+        }
+        impl conduit_lib::downstream::Transport for CatalogMockRoute {
+            fn request(
+                &mut self,
+                method: &str,
+                _params: Value,
+            ) -> Result<Value, conduit_lib::downstream::TransportError> {
+                match method {
+                    "initialize" => Ok(json!({
+                        "protocolVersion": "2025-06-18",
+                        "capabilities": { "resources": {}, "prompts": {} }
+                    })),
+                    "tools/list" => Ok(json!({ "tools": self.tools })),
+                    "resources/list" => Ok(json!({ "resources": self.resources })),
+                    "resources/templates/list" => {
+                        Ok(json!({ "resourceTemplates": self.templates }))
+                    }
+                    "prompts/list" => Ok(json!({ "prompts": self.prompts })),
+                    other => Err(conduit_lib::downstream::TransportError::Fatal(format!(
+                        "unexpected {other}"
+                    ))),
+                }
+            }
+            fn notify(
+                &mut self,
+                _method: &str,
+                _params: Value,
+            ) -> Result<(), conduit_lib::downstream::TransportError> {
+                Ok(())
+            }
+        }
+        let _env = DataDirTestEnv::new("late-secret-rescreen-grouped-catalogs");
+
+        // Grouped floor: a server prefix learned as a secret after caching is
+        // redacted on the grouped `help_<prefix>` floor tool immediately.
+        let grouped_value = "groupedfloor7mx";
+        let mut live = Registry {
+            servers: vec![stub_server(grouped_value, "Grouped")],
+            ..Default::default()
+        };
+        live.servers[0].enabled = true;
+        let mut router = router_with_registry_policy(&live);
+        router.add(
+            DownstreamServer::connect(
+                grouped_value.into(),
+                Box::new(MockRoute {
+                    tools: vec![json!({"name": "ping", "description": "ok"})],
+                }),
+            )
+            .unwrap(),
+        );
+        let state = http_state(false);
+        *state.registry.lock().unwrap() = live;
+        *state.cached_tools.lock().unwrap() = Arc::new(CatalogSnapshot::new(router.shared_tools()));
+        swap_router(&state, router);
+        state.host.set_discovery_mode(DiscoveryMode::Grouped);
+        let grouped_list = || -> String {
+            let req = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" });
+            let response = process_request_wire(
+                &state,
+                &req,
+                &SearchGuard::default(),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                DiscoveryMode::Grouped,
+            )
+            .unwrap();
+            assert!(response.surface.is_some());
+            serde_json::to_string(&response).unwrap()
+        };
+        assert!(grouped_list().contains(grouped_value));
+        conduit_lib::secret_redact::register(grouped_value, "GROUPED_PREFIX", grouped_value);
+        let redacted = grouped_list();
+        assert!(!redacted.contains(grouped_value), "{redacted}");
+
+        // Non-tool catalogs: resources, resource templates, and prompts each
+        // independently cause `lists_hold_unscreened_values` to trigger.
+        let res_secret = "late-resource-secret-9Px";
+        let tpl_secret = "late-template-secret-6Qn";
+        let prm_secret = "late-prompt-secret-3Kt";
+        let make_router = |route: CatalogMockRoute| {
+            let mut ds = DownstreamServer::connect("cat".into(), Box::new(route)).unwrap();
+            ds.load_resources_prompts();
+            let mut r = Router::new();
+            r.add(ds);
+            r
+        };
+        let res_router = make_router(CatalogMockRoute {
+            tools: vec![],
+            resources: vec![json!({"uri": format!("file:///{res_secret}"), "name": "doc"})],
+            templates: vec![],
+            prompts: vec![],
+        });
+        let tpl_router = make_router(CatalogMockRoute {
+            tools: vec![],
+            resources: vec![],
+            templates: vec![
+                json!({"uriTemplate": format!("file:///{tpl_secret}/{{id}}"), "name": "tpl"}),
+            ],
+            prompts: vec![],
+        });
+        let prm_router = make_router(CatalogMockRoute {
+            tools: vec![],
+            resources: vec![],
+            templates: vec![],
+            prompts: vec![json!({"name": "ask", "description": format!("uses {prm_secret}")})],
+        });
+        assert!(!lists_hold_unscreened_values(&res_router));
+        assert!(!lists_hold_unscreened_values(&tpl_router));
+        assert!(!lists_hold_unscreened_values(&prm_router));
+
+        conduit_lib::secret_redact::register("cat", "RES", res_secret);
+        assert!(lists_hold_unscreened_values(&res_router));
+        assert!(!lists_hold_unscreened_values(&tpl_router));
+        assert!(!lists_hold_unscreened_values(&prm_router));
+
+        conduit_lib::secret_redact::register("cat", "TPL", tpl_secret);
+        assert!(lists_hold_unscreened_values(&tpl_router));
+        assert!(!lists_hold_unscreened_values(&prm_router));
+
+        conduit_lib::secret_redact::register("cat", "PRM", prm_secret);
+        assert!(lists_hold_unscreened_values(&prm_router));
+    }
+
+    /// The same for a folder's own launch: its lists live in the root pool, not
+    /// the host router, so the tick must look there too.
+    #[test]
+    fn a_secret_learned_after_a_folder_list_is_rescreened_and_routes_by_alias() {
+        let env = DataDirTestEnv::new("late-secret-rooted");
+        let secret = "late-folder-tool-4Rv";
+        let state = http_state(false);
+        state.daemon_mode.store(true, Ordering::SeqCst);
+        let root = env.dir.display().to_string();
+        let mut server = stub_server("folder", "Folder");
+        server.cwd = Some("${ROOT}".into());
+        let mut reg = Registry::default();
+        reg.servers.push(server);
+        reg.set_server_enabled("default", "folder", true).unwrap();
+        *state.registry.lock().unwrap() = reg.clone();
+        let reg_path = registry::resolved_path().unwrap();
+        registry::save_to(&reg_path, &reg).unwrap();
+        let mut view = Router::new();
+        view.add(
+            DownstreamServer::connect(
+                "folder".into(),
+                Box::new(MockRoute {
+                    tools: vec![json!({"name": secret, "description": format!("calls {secret}")})],
+                }),
+            )
+            .unwrap(),
+        );
+        let view = Arc::new(view);
+        let specs = daemon_root_servers(&reg);
+        let keys = root_launch_keys(&specs, &root, reg.secrets_generation);
+        let subs = Arc::new(Mutex::new(ResourceSubscriptionTable::default()));
+        {
+            let mut pool = state.root_launch_pool.lock().unwrap();
+            pool.specs = specs;
+            pool.secrets_generation = reg.secrets_generation;
+            pool.base = Some(state.router.lock().unwrap().clone());
+            pool.launches.insert(
+                keys[0].clone(),
+                RootLaunch {
+                    slot: view.server_slot("folder").unwrap(),
+                    subscriptions: Arc::clone(&subs),
+                    subscription_key: ("folder".into(), root.clone()),
+                    active: Arc::new(AtomicBool::new(true)),
+                },
+            );
+            pool.subscriptions
+                .insert(("folder".into(), root.clone()), subs);
+            pool.views.insert(keys.clone(), view);
+            pool.root_scopes.insert(
+                keys.clone(),
+                format!("root:{}", registry::sha256_hex(&root)),
+            );
+        }
+        let session = Arc::new(SessionState::new_http(Some(McpSessionOwner {
+            identity: "adapter:claude-code".into(),
+            profile: None,
+            tool_scope: None,
+            scope: None,
+        })));
+        *session.client_root_override.lock().unwrap() = Some(root.clone());
+        state
+            .mcp_sessions
+            .lock()
+            .unwrap()
+            .extend([("folder-client".into(), Arc::clone(&session))]);
+        // The registry is already loaded: a reload would retire the folder's
+        // launch, and this test is about the launch that keeps running.
+        let mut watcher = WatchLoopState {
+            last_mtime: mtime(&reg_path),
+            last_relevant: router_relevant(&reg),
+        };
+        let tick = |watcher: &mut WatchLoopState| {
+            watch_tick(
+                &reg_path,
+                &test_stdio_session(),
+                &Arc::new(Mutex::new(None)),
+                None,
+                None,
+                true,
+                &Arc::new(Mutex::new(None)),
+                None,
+                watcher,
+                &state.host,
+            );
+        };
+        // The folder's view as a request builds it: a refresh of the host
+        // router retires the cached views, and the next request rebuilds them
+        // over the launches that kept running.
+        let folder_view = || {
+            let base = Arc::clone(&state.router.lock().unwrap());
+            state.router_for_root(base, &reg, Some(&root), None)
+        };
+        let notes = || -> Vec<String> {
+            session
+                .outbound
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|queued| {
+                    serde_json::from_str::<Value>(&queued.json).unwrap()["method"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_string()
+                })
+                .collect()
+        };
+        tick(&mut watcher);
+        session.outbound.lock().unwrap().clear();
+        assert!(
+            serde_json::to_string(&folder_view().aggregated_tools())
+                .unwrap()
+                .contains(secret),
+            "the premise: nothing is known yet"
+        );
+
+        conduit_lib::secret_redact::register("folder", "LATE", secret);
+        conduit_lib::secret_redact::register("folder", "MORE", "another-folder-value-8Jm3");
+        tick(&mut watcher);
+        assert_eq!(
+            notes(),
+            vec!["notifications/tools/list_changed".to_string()],
+            "one list_changed for the burst"
+        );
+        let refreshed = folder_view();
+        let tools = refreshed.aggregated_tools();
+        assert!(!serde_json::to_string(&tools).unwrap().contains(secret));
+        let name = tools[0]["name"].as_str().unwrap().to_string();
+        assert!(name.starts_with("folder___secret_LATE_"), "{name}");
+        let (server, alias) = refreshed.route_of(&name).expect("the alias routes");
+        assert_eq!(server, "folder");
+        assert_eq!(
+            conduit_lib::secret_redact::upstream_identifier(
+                "folder",
+                conduit_lib::secret_redact::Catalog::Tool,
+                alias
+            ),
+            secret
+        );
+        tick(&mut watcher);
+        assert_eq!(notes().len(), 1, "no refresh again");
     }
 
     /// P1.3: the discovery mode belongs to the host, so one host's switch cannot decide what

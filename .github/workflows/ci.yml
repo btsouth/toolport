@@ -716,10 +716,10 @@ jobs:
           --test chaos_faulty_servers --test chaos_process_kill --test chaos_registry
 
   cross-platform-rust:
-    # Waits for the cheap Linux gates so a push that fails them never takes a
-    # macOS or Windows runner. The matrix comes from ci-policy.mjs headlessMatrix:
-    # drafts get the two Linux entries only.
-    needs: [changes, frontend, clippy, rustfmt]
+    # Start as soon as check selection finishes so the macOS/Windows test leg is
+    # not delayed behind frontend/clippy. Those checks still gate merge-gate.
+    # The matrix comes from ci-policy.mjs headlessMatrix: drafts get Linux only.
+    needs: [changes]
     if: needs.changes.outputs.rust == 'true'
     name: Headless Rust tests (${{ matrix.os }}, ${{ matrix.group }})
     # Hang backstops, not targets. Linux and Windows run core and integration
@@ -754,6 +754,7 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 24
+          cache: npm
 
       # The signature tests compile their output with the repository's tsc and
       # fail in CI when it is missing.
