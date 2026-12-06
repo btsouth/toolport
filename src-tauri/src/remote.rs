@@ -2318,7 +2318,8 @@ mod tests {
     #[test]
     fn legacy_headers_do_not_skip_client_credentials_state_validation() {
         secrets::tests::with_isolated_vault(|| {
-            let mut server = remote_server("https://example.com/mcp", None);
+            let endpoint = RotatingEndpoint::new();
+            let mut server = remote_server(&endpoint.url, None);
             server.env = serde_json::from_value(serde_json::json!([
                 {"key":"__http_auth__", "secret":true, "value":"leftover-inline"}
             ]))
@@ -2334,6 +2335,11 @@ mod tests {
             secrets::set_secret(&server.id, "API_HEADER", "header-fixture").unwrap();
             let result = secrets::tests::with_failed_read(CC_STATE_KEY, || connect_remote(&server));
             assert!(result.err().unwrap().contains("client-credentials state"));
+            let error = connect_remote(&server)
+                .err()
+                .expect("client secret is missing");
+            assert!(error.contains("no client secret is vaulted"), "{error}");
+            assert_eq!(endpoint.count(), 0);
         });
     }
     #[test]
