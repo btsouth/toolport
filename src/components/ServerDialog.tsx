@@ -405,7 +405,7 @@ export function ServerDialog({
     (key.toLowerCase() === "authorization" || key === "__http_auth__");
   // The bearer slot's own name is internal. A saved one is shown by what it is.
   const savedBearerSlot = (row: (typeof envRows)[number]) =>
-    editing && row.stored && row.key === "__http_auth__";
+    editing && row.storedAs === "__http_auth__" && row.key === "__http_auth__";
   const rowName = (row: (typeof envRows)[number]) =>
     savedBearerSlot(row) ? t("Bearer token") : row.key;
 
@@ -1118,8 +1118,9 @@ export function ServerDialog({
               <div key={i} className="flex flex-wrap items-center gap-2">
                 <Input
                   placeholder={t("ENV_NAME")}
-                  className="font-mono"
-                  value={row.key}
+                  className={savedBearerSlot(row) ? undefined : "font-mono"}
+                  value={rowName(row)}
+                  readOnly={savedBearerSlot(row)}
                   onChange={(e) => setEnvRow(i, "key", e.target.value)}
                 />
                 {row.secret !== false && (

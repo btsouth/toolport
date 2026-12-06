@@ -180,6 +180,7 @@ describe("ServerDialog", () => {
     render(<ServerDialog autoOpen editId="demo" initial={initial} onSaved={onSaved} />);
     const name = screen.getByPlaceholderText("ENV_NAME");
     expect(name).toHaveValue("Bearer token");
+    expect(name).toHaveAttribute("readonly");
     expect(name).not.toHaveClass("font-mono");
     expect(screen.queryByDisplayValue("__http_auth__")).toBeNull();
     expect(screen.getByLabelText("Keep Bearer token in keychain")).toBeChecked();
@@ -188,7 +189,26 @@ describe("ServerDialog", () => {
     await waitFor(() => expect(onSaved).toHaveBeenCalledWith(registry));
     expect(api.updateServer).toHaveBeenCalledTimes(1);
     expect(api.updateServer.mock.calls[0][0].env).toEqual([]);
+    expect(api.updateServer.mock.calls[0][1].storedRows).toEqual([]);
     expect(api.setSecret).not.toHaveBeenCalled();
+  });
+
+  it("leaves a typed bearer slot name editable", async () => {
+    const user = userEvent.setup();
+    const initial: ServerEntry = {
+      ...savedRegistry("demo").servers[0],
+      transport: "http",
+      command: null,
+      url: "https://example.com/mcp",
+      env: [],
+    };
+    render(<ServerDialog autoOpen editId="demo" initial={initial} onSaved={vi.fn()} />);
+    await user.click(screen.getByRole("button", { name: "Bearer token" }));
+    const name = screen.getByPlaceholderText("ENV_NAME");
+    await user.clear(name);
+    await user.type(name, "__http_auth__");
+    expect(name).toHaveValue("__http_auth__");
+    expect(name).not.toHaveAttribute("readonly");
   });
 
   it("adds a new bearer to a remote edit without calling setSecret after saving", async () => {

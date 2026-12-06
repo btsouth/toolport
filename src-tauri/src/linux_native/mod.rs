@@ -17653,6 +17653,16 @@ impl PastedEnvSection {
         // (or the password manager reference) on its own line, then its choices.
         key.set_hexpand(true);
         let name_line = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        // The bearer slot's own name is internal. A saved one is shown by what
+        // it is, and keeps its name.
+        if stored.is_some_and(|row| row.key == crate::secrets::HTTP_AUTH_KEY) {
+            let label = gtk::Label::new(None);
+            l10n::bind_label(&label, crate::i18n::msg("Bearer token"));
+            label.set_hexpand(true);
+            label.set_xalign(0.0);
+            name_line.append(&label);
+            key.set_visible(false);
+        }
         name_line.append(&key);
         name_line.append(&source);
         let choices_line = gtk::Box::new(gtk::Orientation::Horizontal, 8);
@@ -23587,20 +23597,32 @@ mod tests {
                 .map(|l| l.label().to_string())
                 .collect::<Vec<_>>();
             assert!(!labels.iter().any(|l| l == bearer), "{labels:?}");
-            let remove = all
+            // The slot's name stays in its row, hidden behind the label.
+            let name = all
+                .iter()
+                .filter_map(|w| w.downcast_ref::<gtk::Entry>())
+                .find(|e| e.text() == bearer)
+                .unwrap()
+                .clone();
+            assert!(!gtk::prelude::WidgetExt::is_visible(&name));
+            let row_label = name.prev_sibling().and_downcast::<gtk::Label>().unwrap();
+            assert_eq!(row_label.label(), "Bearer token");
+            assert!(row_label.is_visible());
+            let mut in_row = Vec::new();
+            widgets(&name.parent().unwrap().parent().unwrap(), &mut in_row);
+            let remove = in_row
                 .iter()
                 .filter_map(|w| w.downcast_ref::<gtk::Button>())
                 .find(|b| b.tooltip_text().as_deref() == Some("Remove this value"))
                 .unwrap()
                 .clone();
-            let row_label = remove.prev_sibling().and_downcast::<gtk::Label>().unwrap();
-            assert_eq!(row_label.label(), "Bearer token");
             assert!(!row_label.has_css_class("monospace"));
             let legacy = all
                 .iter()
-                .filter_map(|w| w.downcast_ref::<gtk::Label>())
-                .find(|l| l.label() == "LEGACY_TOKEN")
+                .filter_map(|w| w.downcast_ref::<gtk::Entry>())
+                .find(|e| e.text() == "LEGACY_TOKEN")
                 .unwrap();
+            assert!(gtk::prelude::WidgetExt::is_visible(legacy));
             assert!(legacy.has_css_class("monospace"));
             let save = all
                 .iter()

@@ -1528,7 +1528,18 @@ fn connect_remote_with_mode(
             )
         });
     }
-    let url = if cleared.is_some_and(|keys| keys.contains(secrets::IMPORTED_URL_KEY)) {
+    // An editor probe carries an edited credential URL itself
+    // (`registry_controller::probe_edited_url`), as Save would store it.
+    let edited_url = cleared.and_then(|_| {
+        server
+            .env
+            .iter()
+            .find(|row| row.key == secrets::IMPORTED_URL_KEY)
+            .and_then(|row| row.value.clone())
+    });
+    let url = if edited_url.is_some() {
+        edited_url
+    } else if cleared.is_some_and(|keys| keys.contains(secrets::IMPORTED_URL_KEY)) {
         None
     } else {
         secrets::get_vault_secret_result(&server.id, secrets::IMPORTED_URL_KEY)

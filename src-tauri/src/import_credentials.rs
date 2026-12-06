@@ -464,6 +464,14 @@ impl Import {
         })
     }
 
+    /// The value this import stores under `key`, if it has one.
+    pub(crate) fn value(&self, key: &str) -> Option<&str> {
+        self.values
+            .iter()
+            .find(|(name, _)| name == key)
+            .and_then(|(_, value)| value.as_deref())
+    }
+
     pub(crate) fn review_credentials(&self) -> Vec<(String, bool, bool, bool)> {
         self.values
             .iter()
