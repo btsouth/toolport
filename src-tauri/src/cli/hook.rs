@@ -1,4 +1,4 @@
-//! `toolport hook`: an opt-in SessionStart check for Claude Code and Codex.
+//! `toolport hook`: opt-in drift checks and shell protection for Claude Code and Codex.
 //!
 //! `check` prints nothing when the machine is healthy and one line when something broke,
 //! so an agent session only hears about Toolport when it matters. It always exits 0: a
@@ -94,18 +94,38 @@ fn runs_this_cli(path: &Path) -> bool {
 /// upgrades), else this binary. A copy npx unpacked into its cache can vanish, so that
 /// case goes through npx.
 pub fn hook_command() -> (String, Option<String>) {
-    if let Some(p) = std::env::var_os("PATH").and_then(|path| cli_on_path(&path)) {
-        return (format!("\"{}\" hook check", p.display()), None);
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        if !is_ephemeral(&exe) {
-            return (format!("\"{}\" hook check", exe.display()), None);
-        }
+    if let Some(path) = cli_path() {
+        return (format!("\"{}\" hook check", path.display()), None);
     }
     (
         "npx --yes @toolport/cli hook check".into(),
         Some("The hook runs through npx, which adds a moment to each session start. Install it once with 'npm install -g @toolport/cli' to make it instant.".into()),
     )
+}
+
+fn cli_path() -> Option<PathBuf> {
+    std::env::var_os("PATH")
+        .and_then(|path| cli_on_path(&path))
+        .or_else(|| std::env::current_exe().ok().filter(|p| !is_ephemeral(p)))
+}
+
+pub(super) fn cli_launcher() -> (String, bool) {
+    let path = cli_path().and_then(|path| std::path::absolute(path).ok());
+    match path {
+        Some(path) => {
+            let text = path.to_string_lossy();
+            #[cfg(unix)]
+            let text: String = text
+                .chars()
+                .flat_map(|c| {
+                    let escape = matches!(c, '\\' | '"' | '$' | '`');
+                    escape.then_some('\\').into_iter().chain(Some(c))
+                })
+                .collect();
+            (format!("\"{text}\""), false)
+        }
+        None => ("npx --yes @toolport/cli".into(), true),
+    }
 }
 
 /// A copy unpacked into an ephemeral package-runner cache (npx, pnpm dlx, bunx, yarn dlx),
@@ -137,6 +157,40 @@ fn cli_on_path(path: &std::ffi::OsStr) -> Option<PathBuf> {
         .find(|p| !is_ephemeral(p) && runs_this_cli(p))
 }
 
+pub fn is_shell_guard_ours(command: &str) -> bool {
+    command.contains("hook shell-guard") && command.to_ascii_lowercase().contains("toolport")
+}
+
+#[derive(Clone, Copy)]
+enum Hook {
+    SessionStart,
+    ShellGuard,
+}
+
+impl Hook {
+    fn event(self) -> &'static str {
+        match self {
+            Self::SessionStart => EVENT,
+            Self::ShellGuard => "PreToolUse",
+        }
+    }
+
+    fn owns(self, command: &str) -> bool {
+        match self {
+            Self::SessionStart => is_ours(command),
+            Self::ShellGuard => is_shell_guard_ours(command),
+        }
+    }
+
+    fn matcher(self, agent: Agent) -> Option<&'static str> {
+        match (self, agent) {
+            (Self::ShellGuard, _) => Some("Bash"),
+            (Self::SessionStart, Agent::ClaudeCode) => Some("startup"),
+            (Self::SessionStart, Agent::Codex) => None,
+        }
+    }
+}
+
 fn parse(text: &str) -> Result<CstRootNode, String> {
     let text = if text.trim().is_empty() { "{}" } else { text };
     CstRootNode::parse(text, &ParseOptions::default()).map_err(|e| format!("isn't valid JSON: {e}"))
@@ -148,11 +202,15 @@ fn string_of(node: Option<jsonc_parser::cst::CstNode>) -> Option<String> {
 
 /// Whether the settings text already runs Toolport's check at session start.
 pub fn installed_in(text: &str) -> bool {
+    has_hook(text, Hook::SessionStart)
+}
+
+fn has_hook(text: &str, hook: Hook) -> bool {
     let Ok(root) = parse(text) else { return false };
     let Some(groups) = root
         .object_value()
         .and_then(|o| o.object_value("hooks"))
-        .and_then(|h| h.array_value(EVENT))
+        .and_then(|h| h.array_value(hook.event()))
     else {
         return false;
     };
@@ -164,7 +222,7 @@ pub fn installed_in(text: &str) -> bool {
                     e.as_object()
                         .and_then(|e| e.get("command"))
                         .and_then(|p| string_of(p.value()))
-                        .is_some_and(|c| is_ours(&c))
+                        .is_some_and(|c| hook.owns(&c))
                 })
             })
     })
@@ -172,12 +230,27 @@ pub fn installed_in(text: &str) -> bool {
 
 /// Add Toolport's entry. Leaves every other key, hook and comment as it was.
 pub fn add_hook(text: &str, agent: Agent, command: &str) -> Result<String, String> {
+    add(text, agent, command, Hook::SessionStart)
+}
+
+fn add(text: &str, agent: Agent, command: &str, hook: Hook) -> Result<String, String> {
     let root = parse(text)?;
     let obj = root
         .object_value()
         .ok_or("isn't a JSON object at the top level")?;
-    let hooks = obj.object_value_or_set("hooks");
-    let groups = hooks.array_value_or_set(EVENT);
+    let hooks = if matches!(hook, Hook::ShellGuard) {
+        obj.object_value_or_create("hooks")
+            .ok_or("has a non-object hooks setting")?
+    } else {
+        obj.object_value_or_set("hooks")
+    };
+    let groups = if matches!(hook, Hook::ShellGuard) {
+        hooks
+            .array_value_or_create(hook.event())
+            .ok_or("has a non-array PreToolUse setting")?
+    } else {
+        hooks.array_value_or_set(hook.event())
+    };
     let mut group = vec![(
         "hooks".to_string(),
         CstInputValue::Array(vec![CstInputValue::Object(vec![
@@ -186,11 +259,8 @@ pub fn add_hook(text: &str, agent: Agent, command: &str) -> Result<String, Strin
             ("timeout".into(), CstInputValue::Number("10".into())),
         ])]),
     )];
-    if agent == Agent::ClaudeCode {
-        group.insert(
-            0,
-            ("matcher".into(), CstInputValue::String("startup".into())),
-        );
+    if let Some(matcher) = hook.matcher(agent) {
+        group.insert(0, ("matcher".into(), CstInputValue::String(matcher.into())));
     }
     groups.append(CstInputValue::Object(group));
     Ok(root.to_string())
@@ -199,6 +269,10 @@ pub fn add_hook(text: &str, agent: Agent, command: &str) -> Result<String, Strin
 /// Remove only Toolport's entries, then any group, event list or `hooks` object that this
 /// removal emptied. Returns the new text and how many entries went.
 pub fn remove_hook(text: &str) -> Result<(String, usize), String> {
+    remove(text, Hook::SessionStart)
+}
+
+fn remove(text: &str, hook: Hook) -> Result<(String, usize), String> {
     let root = parse(text)?;
     let Some(obj) = root.object_value() else {
         return Ok((text.to_string(), 0));
@@ -208,6 +282,14 @@ pub fn remove_hook(text: &str) -> Result<(String, usize), String> {
     };
     let mut removed = 0;
     for prop in hooks.properties() {
+        if matches!(hook, Hook::ShellGuard)
+            && !prop
+                .name()
+                .and_then(|n| n.decoded_value().ok())
+                .is_some_and(|n| n == hook.event())
+        {
+            continue;
+        }
         let Some(groups) = prop.value().and_then(|v| v.as_array()) else {
             continue;
         };
@@ -223,7 +305,7 @@ pub fn remove_hook(text: &str) -> Result<(String, usize), String> {
                     .as_object()
                     .and_then(|e| e.get("command"))
                     .and_then(|p| string_of(p.value()))
-                    .is_some_and(|c| is_ours(&c));
+                    .is_some_and(|c| hook.owns(&c));
                 if ours {
                     entry.remove();
                     removed += 1;
@@ -340,17 +422,17 @@ impl Planned {
     }
 }
 
-fn plan_target(agent: Agent, path: PathBuf, install: bool, cmd: &str) -> Planned {
+fn plan_target(agent: Agent, path: PathBuf, install: bool, cmd: &str, hook: Hook) -> Planned {
     let shown = format::home_relative(&path);
     let change = read_settings(&path).and_then(|text| {
         if install {
-            if installed_in(&text) {
+            if has_hook(&text, hook) {
                 Ok(None)
             } else {
-                add_hook(&text, agent, cmd).map(Some)
+                add(&text, agent, cmd, hook).map(Some)
             }
         } else {
-            remove_hook(&text).map(|(new, n)| (n > 0).then_some(new))
+            remove(&text, hook).map(|(new, n)| (n > 0).then_some(new))
         }
     });
     let codex_config = (install && agent == Agent::Codex)
@@ -523,10 +605,24 @@ fn parse_agent(value: Option<&str>) -> Result<Option<Agent>, CliError> {
     }
 }
 
+fn install_notes(hook: Hook, install: bool, launcher_note: Option<String>) -> Vec<String> {
+    let shell_note = (install && matches!(hook, Hook::ShellGuard)).then_some(
+        "Secret-egress blocking applies across permission modes in Claude Code and Codex. Output spilling applies only to allowlisted read, build, and test commands in Claude Code's bypassPermissions mode.",
+    );
+    launcher_note
+        .into_iter()
+        .chain(shell_note.map(str::to_owned))
+        .collect()
+}
+
 pub fn command(ctx: &Ctx, args: &Args) -> Result<i32, CliError> {
     let action = args.positionals[0].as_str();
     let agent = parse_agent(args.value("agent"))?;
+    let shell_guard = args.has("shell-guard");
     match action {
+        "shell-guard" => Ok(super::shell_guard::hook(agent)),
+        "shell-run" => super::shell_guard::shell_run(args.value("cmd-b64")),
+        "stats" => super::shell_guard::stats(ctx, args.value("days")),
         "check" => {
             // Never fail or block the session that runs this.
             let project = ctx.project_str();
@@ -548,13 +644,37 @@ pub fn command(ctx: &Ctx, args: &Args) -> Result<i32, CliError> {
                 }));
             }
             let install = action == "install";
-            let (cmd, cmd_note) = hook_command();
-            let mut notes: Vec<String> = cmd_note.into_iter().collect();
+            let hook = if shell_guard {
+                Hook::ShellGuard
+            } else {
+                Hook::SessionStart
+            };
+            let (cmd, cmd_note) = if shell_guard {
+                let (launcher, npx) = cli_launcher();
+                (
+                    format!("{launcher} hook shell-guard"),
+                    npx.then(|| "The hook runs through npx. Install it once with 'npm install -g @toolport/cli' to avoid the extra startup time.".into()),
+                )
+            } else {
+                hook_command()
+            };
+            let mut notes = install_notes(hook, install, cmd_note);
 
             // Plan every file first, so nothing is written before the whole change is shown.
             let planned: Vec<Planned> = targets
                 .into_iter()
-                .map(|(a, path)| plan_target(a, path, install, &cmd))
+                .map(|(a, path)| {
+                    let cmd = if shell_guard {
+                        let flag = match a {
+                            Agent::ClaudeCode => "claude-code",
+                            Agent::Codex => "codex",
+                        };
+                        format!("{cmd} --agent {flag}")
+                    } else {
+                        cmd.clone()
+                    };
+                    plan_target(a, path, install, &cmd, hook)
+                })
                 .collect();
             let pending = planned.iter().filter(|p| p.pending()).count();
             let dry_run = args.has("dry-run");
@@ -563,7 +683,9 @@ pub fn command(ctx: &Ctx, args: &Args) -> Result<i32, CliError> {
                 if !ctx.interactive || ctx.json {
                     return Err(CliError::new(format!(
                         "this {} {}",
-                        if install {
+                        if install && shell_guard {
+                            "adds a shell guard hook to"
+                        } else if install {
                             "adds a session start hook to"
                         } else {
                             "removes the hook from"
@@ -592,7 +714,14 @@ pub fn command(ctx: &Ctx, args: &Args) -> Result<i32, CliError> {
                 if install {
                     text.push_str(&format!(
                         "  {}\n",
-                        s.dim(&format!("runs '{cmd}' at session start"))
+                        s.dim(&format!(
+                            "runs '{cmd}' {}",
+                            if shell_guard {
+                                "before Bash calls"
+                            } else {
+                                "at session start"
+                            }
+                        ))
                     ));
                 }
                 eprint!("{text}");
@@ -612,7 +741,7 @@ pub fn command(ctx: &Ctx, args: &Args) -> Result<i32, CliError> {
                 let a = p.agent;
                 results.push((a, apply_target(p, install, dry_run, &mut notes)));
             }
-            if !dry_run {
+            if !dry_run && !shell_guard {
                 remove_plain_backups();
             }
             let failed = results.iter().any(|(_, r)| r.is_err());
@@ -647,7 +776,7 @@ pub fn command(ctx: &Ctx, args: &Args) -> Result<i32, CliError> {
                 for n in &notes {
                     text.push_str(&format!("  {}\n", s.dim(n)));
                 }
-                if install && !failed {
+                if install && !failed && !shell_guard {
                     text.push_str(&format!(
                         "  {}\n",
                         s.dim(&format!(
@@ -661,7 +790,10 @@ pub fn command(ctx: &Ctx, args: &Args) -> Result<i32, CliError> {
                         "  {}\n",
                         s.hint(&format!(
                             "run {} to apply",
-                            s.cmd(&format!("toolport hook {action} --yes"))
+                            s.cmd(&format!(
+                                "toolport hook {action}{} --yes",
+                                if shell_guard { " --shell-guard" } else { "" }
+                            ))
                         ))
                     ));
                 }
@@ -670,7 +802,7 @@ pub fn command(ctx: &Ctx, args: &Args) -> Result<i32, CliError> {
             Ok(if failed { super::EXIT_ERROR } else { EXIT_OK })
         }
         other => Err(CliError::new(format!("unknown hook action '{other}'"))
-            .hint("use install, uninstall or check")),
+            .hint("use install, uninstall, check, shell-guard, shell-run or stats")),
     }
 }
 
@@ -711,6 +843,67 @@ mod tests {
     }
 
     #[test]
+    fn shell_guard_install_and_remove_only_touch_pre_tool_use() {
+        let original = r#"{
+  // preserve this settings comment
+  "hooks": {
+    "SessionStart": [{"hooks": [{"command": "toolport hook check"}]}],
+    "PreToolUse": [
+      // preserve this policy
+      {"matcher": "Edit", "hooks": [{"type": "command", "command": "echo keep"}]}
+    ],
+    "PostToolUse": [{"hooks": [{"command": "toolport hook shell-guard"}]}]
+  }
+}"#;
+        assert!(installed_in(original));
+        assert!(!has_hook(original, Hook::ShellGuard));
+        for agent in [Agent::ClaudeCode, Agent::Codex] {
+            let cmd = "\"/opt/toolport\" hook shell-guard --agent claude-code";
+            let added = add(original, agent, cmd, Hook::ShellGuard).unwrap();
+            assert!(added.contains("// preserve this settings comment"));
+            assert!(added.contains("// preserve this policy"));
+            assert!(has_hook(&added, Hook::ShellGuard));
+            assert!(installed_in(&added));
+            let parsed: serde_json::Value = json5::from_str(&added).unwrap();
+            assert_eq!(parsed["hooks"]["PreToolUse"][1]["matcher"], "Bash");
+            assert_eq!(parsed["hooks"]["PreToolUse"][1]["hooks"][0]["timeout"], 10);
+            assert_eq!(parsed["hooks"]["PreToolUse"][1]["hooks"][0]["command"], cmd);
+            assert_eq!(remove_hook(&added).unwrap().1, 1);
+            assert!(has_hook(&remove_hook(&added).unwrap().0, Hook::ShellGuard));
+
+            let (removed, n) = remove(&added, Hook::ShellGuard).unwrap();
+            assert_eq!(n, 1);
+            assert_eq!(removed, original);
+            let (same, n) = remove(&removed, Hook::ShellGuard).unwrap();
+            assert_eq!((same.as_str(), n), (original, 0));
+        }
+
+        let guard = add(
+            "{}",
+            Agent::Codex,
+            "toolport hook shell-guard",
+            Hook::ShellGuard,
+        )
+        .unwrap();
+        assert!(!installed_in(&guard));
+        let (removed, count) = remove(&guard, Hook::ShellGuard).unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(
+            json5::from_str::<serde_json::Value>(&removed).unwrap(),
+            serde_json::json!({})
+        );
+        for invalid in [r#"{"hooks":true}"#, r#"{"hooks":{"PreToolUse":true}}"#] {
+            assert!(add(
+                invalid,
+                Agent::Codex,
+                "toolport hook shell-guard",
+                Hook::ShellGuard
+            )
+            .is_err());
+        }
+    }
+
+    #[test]
     fn uninstall_prunes_only_what_it_emptied() {
         let added = add_hook("{}", Agent::Codex, "\"/opt/toolport\" hook check").unwrap();
         let v: serde_json::Value = json5::from_str(&added).unwrap();
@@ -735,6 +928,26 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn shell_guard_install_notes_explain_both_agents_and_the_permission_gate() {
+        let notes = install_notes(Hook::ShellGuard, true, Some("npx notice".into()));
+        assert_eq!(notes.len(), 2);
+        assert_eq!(notes[0], "npx notice");
+        assert!(notes[1].contains("across permission modes in Claude Code and Codex"));
+        assert!(notes[1].contains("allowlisted read, build, and test commands"));
+        assert!(notes[1].contains("Claude Code's bypassPermissions mode"));
+        assert!(install_notes(Hook::ShellGuard, false, None).is_empty());
+        assert!(install_notes(Hook::SessionStart, true, None).is_empty());
+    }
+
+    #[test]
+    fn session_check_keeps_the_resolved_cli_launcher() {
+        let path = cli_path().unwrap();
+        let (command, note) = hook_command();
+        assert_eq!(command, format!("\"{}\" hook check", path.display()));
+        assert!(note.is_none());
     }
 
     #[test]
@@ -792,7 +1005,7 @@ mod tests {
         )
         .unwrap();
 
-        let plan = plan_target(Agent::Codex, hooks.clone(), true, cmd);
+        let plan = plan_target(Agent::Codex, hooks.clone(), true, cmd, Hook::SessionStart);
         assert!(matches!(plan.change, Ok(None)));
         assert!(plan.pending(), "hooks are still off, so there is work left");
         let mut notes = Vec::new();
@@ -802,7 +1015,7 @@ mod tests {
             .unwrap()
             .contains("hooks = false"));
 
-        let plan = plan_target(Agent::Codex, hooks.clone(), true, cmd);
+        let plan = plan_target(Agent::Codex, hooks.clone(), true, cmd, Hook::SessionStart);
         let done = apply_target(plan, true, false, &mut notes).unwrap();
         assert!(
             done.contains("already installed") && done.contains("turned on [features] hooks"),
@@ -822,7 +1035,7 @@ mod tests {
         );
 
         // Now everything is in place: nothing left to do, and it says so.
-        let plan = plan_target(Agent::Codex, hooks.clone(), true, cmd);
+        let plan = plan_target(Agent::Codex, hooks.clone(), true, cmd, Hook::SessionStart);
         assert!(!plan.pending());
         let again = apply_target(plan, true, false, &mut notes).unwrap();
         assert!(
