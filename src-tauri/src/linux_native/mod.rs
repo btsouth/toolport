@@ -16110,15 +16110,6 @@ fn open_server_editor_prefilled(
     feedback.set_margin_start(10);
     feedback.set_margin_end(10);
     footer.append(&feedback);
-    let remote_error = gtk::Label::builder()
-        .wrap(true)
-        .xalign(0.0)
-        .visible(false)
-        .margin_start(10)
-        .margin_end(10)
-        .css_classes(["toolport-feedback", "error"])
-        .build();
-    footer.append(&remote_error);
     let buttons = dialog_footer(&[&test, &cancel, &save]);
     buttons.remove_css_class("toolport-dialog-footer");
     footer.append(&buttons);
@@ -16162,6 +16153,8 @@ fn open_server_editor_prefilled(
     let busy = std::rc::Rc::new(std::cell::Cell::new(false));
     let validate: std::rc::Rc<dyn Fn()> = {
         let busy = busy.clone();
+        let feedback = feedback.clone();
+        let showing_refusal = std::cell::Cell::new(false);
         let (name, command, url, transport, timeout, save, test) = (
             name.clone(),
             command.clone(),
@@ -16224,8 +16217,15 @@ fn open_server_editor_prefilled(
                     )
                 })
                 .flatten();
-            remote_error.set_label(refusal.as_deref().unwrap_or_default());
-            remote_error.set_visible(refusal.is_some());
+            let showed_refusal = showing_refusal.replace(refusal.is_some());
+            if let Some(refusal) = &refusal {
+                feedback.set_label(refusal);
+                feedback.remove_css_class("success");
+                feedback.add_css_class("error");
+                feedback.set_visible(true);
+            } else if showed_refusal {
+                feedback.set_visible(false);
+            }
             save.set_sensitive(valid && refusal.is_none() && !busy.get());
             test.set_sensitive(valid && refusal.is_none() && !busy.get());
         })
@@ -16473,18 +16473,19 @@ fn open_server_editor_prefilled(
                         }
                     }
                 }
-                Ok::<_, String>(crate::server_runtime::probe_one_bounded(&entry))
+                Ok::<_, String>(crate::server_runtime::probe_editor_bounded(&entry))
             })
             .await;
             busy.set(false);
-            validate();
             // Like React, a result for settings edited since is discarded.
             if generation.get() != started
                 || plain_env.as_ref().map(collect_plain_env) != env_at_start
             {
                 feedback.set_visible(false);
+                validate();
                 return;
             }
+            validate();
             feedback.set_visible(true);
             // The result replaces whatever showed meanwhile, such as a paste
             // refusal, so only connection edits make it stale again.
@@ -17796,7 +17797,14 @@ fn plain_env_section(
     section.append(&list);
     let rows: PlainEnvRows = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
     for saved in values {
-        add_plain_env_row(&list, &rows, Some(saved.clone()), personal, &edited);
+        add_plain_env_row(
+            &list,
+            &rows,
+            Some(saved.clone()),
+            personal,
+            &transport,
+            &edited,
+        );
     }
     let add = l10n::button("Add value");
     add.add_css_class("toolport-secondary-action");
@@ -17805,11 +17813,18 @@ fn plain_env_section(
     let rows_for_add = rows.clone();
     let transport = transport.downgrade();
     add.connect_clicked(move |_| {
-        let key = add_plain_env_row(&list_for_add, &rows_for_add, None, personal, &edited);
-        if transport
-            .upgrade()
-            .is_some_and(|transport| transport.selected() != 0)
-        {
+        let Some(transport) = transport.upgrade() else {
+            return;
+        };
+        let key = add_plain_env_row(
+            &list_for_add,
+            &rows_for_add,
+            None,
+            personal,
+            &transport,
+            &edited,
+        );
+        if transport.selected() != 0 {
             key.set_text("Authorization");
         }
         key.grab_focus();
@@ -17824,6 +17839,7 @@ fn add_plain_env_row(
     rows: &PlainEnvRows,
     saved: Option<state::PlainEnvView>,
     personal: bool,
+    transport: &gtk::DropDown,
     edited: &LateAction,
 ) -> gtk::Entry {
     let row = gtk::Box::new(gtk::Orientation::Vertical, 4);
@@ -17845,15 +17861,29 @@ fn add_plain_env_row(
         widget
     };
     let visibility = {
-        let value = value.downgrade();
-        move |key: &gtk::Entry| {
-            if let Some(value) = value.upgrade() {
-                value.set_visibility(!key.text().trim().eq_ignore_ascii_case("authorization"));
+        let (key, value, transport) = (key.downgrade(), value.downgrade(), transport.downgrade());
+        move || {
+            if let (Some(key), Some(value), Some(transport)) =
+                (key.upgrade(), value.upgrade(), transport.upgrade())
+            {
+                let name = key.text();
+                let bearer = name.trim().eq_ignore_ascii_case("authorization")
+                    || name.trim() == crate::secrets::HTTP_AUTH_KEY;
+                value.set_visibility(transport.selected() == 0 || !bearer);
             }
         }
     };
-    visibility(&key);
-    key.connect_changed(visibility);
+    visibility();
+    let visibility_for_key = visibility.clone();
+    key.connect_changed(move |_| visibility_for_key());
+    let handler = transport.connect_selected_notify(move |_| visibility());
+    let transport = transport.downgrade();
+    let handler = std::cell::Cell::new(Some(handler));
+    row.connect_destroy(move |_| {
+        if let (Some(transport), Some(handler)) = (transport.upgrade(), handler.take()) {
+            transport.disconnect(handler);
+        }
+    });
     let remove = gtk::Button::builder()
         .icon_name("user-trash-symbolic")
         .tooltip_text(crate::i18n::tr("Remove this value"))

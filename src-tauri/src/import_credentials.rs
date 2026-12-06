@@ -240,28 +240,61 @@ fn switch_value(value: &str) -> bool {
 /// Vault changes are prepared before registry/config locks and undone on every error.
 #[derive(Default)]
 pub(crate) struct VaultWrites {
-    receipts: Vec<(String, String, Option<String>, String)>,
+    receipts: Vec<VaultReceipt>,
 }
+struct VaultReceipt {
+    id: String,
+    key: String,
+    previous: Option<String>,
+    written: Option<String>,
+}
+
 impl VaultWrites {
-    fn write(&mut self, id: &str, key: &str, value: &str) -> Result<(), String> {
+    pub(crate) fn write(&mut self, id: &str, key: &str, value: &str) -> Result<(), String> {
         let previous = secrets::get_vault_secret_result(id, key).map_err(|_| VAULT_FAILURE)?;
-        self.receipts
-            .push((id.into(), key.into(), previous, value.into()));
+        self.receipts.push(VaultReceipt {
+            id: id.into(),
+            key: key.into(),
+            previous,
+            written: Some(value.into()),
+        });
         secrets::set_secret(id, key, value).map_err(|_| VAULT_FAILURE.to_string())?;
         crate::clients::backup_storage::register(id, key, value);
+        Ok(())
+    }
+    /// Clear a slot the edited registry still declares under a new row
+    /// identity. The old value must not become that row's credential.
+    pub(crate) fn clear(&mut self, id: &str, key: &str) -> Result<(), String> {
+        let previous = secrets::get_vault_secret_result(id, key).map_err(|_| VAULT_FAILURE)?;
+        if previous.is_some() {
+            self.receipts.push(VaultReceipt {
+                id: id.into(),
+                key: key.into(),
+                previous,
+                written: None,
+            });
+            secrets::delete_secret(id, key).map_err(|_| VAULT_FAILURE.to_string())?;
+        }
         Ok(())
     }
     pub(crate) fn keep(&mut self) {
         self.receipts.clear();
     }
     pub(crate) fn keep_servers(&mut self, retained: &std::collections::BTreeSet<String>) {
-        self.receipts.retain(|(id, _, _, _)| !retained.contains(id));
+        self.receipts
+            .retain(|receipt| !retained.contains(&receipt.id));
     }
     fn rollback(&mut self) -> Result<(), String> {
         let mut failed = false;
-        for (id, key, previous, written) in self.receipts.drain(..).rev() {
+        for VaultReceipt {
+            id,
+            key,
+            previous,
+            written,
+        } in self.receipts.drain(..).rev()
+        {
             match secrets::get_vault_secret_result(&id, &key) {
-                Ok(current) if current.as_deref() == Some(&written) => {
+                Ok(current) if current == written => {
                     let result = match previous {
                         Some(value) => secrets::set_secret(&id, &key, &value),
                         None => secrets::delete_secret(&id, &key),
@@ -994,6 +1027,20 @@ mod tests {
 
     fn entry(remote: bool) -> ServerEntry {
         serde_json::from_value(json!({"id":"imported","name":"Synthetic","transport":if remote {"http"} else {"stdio"},"command":if remote {None} else {Some("mock")},"args":[],"url":if remote {Some("https://example.invalid/mcp?token=synthetic-url-secret")} else {None},"env":[{"key":if remote {"Authorization"} else {"PAT"},"secret":true}]})).unwrap()
+    }
+
+    #[test]
+    fn imported_bearer_variable_rejects_invalid_names() {
+        for name in ["TOKEN=OTHER", "TOKEN\0OTHER"] {
+            let result = Import::prepare(entry(true), Some(&json!({"bearerTokenEnvVar":name})));
+            let Err(error) = result else {
+                panic!("an invalid bearer variable name was accepted");
+            };
+            assert_eq!(
+                error,
+                "An imported credential has an invalid name. Fix its native config and review again."
+            );
+        }
     }
 
     #[test]

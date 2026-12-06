@@ -34,7 +34,7 @@ use crate::remote;
 use crate::savings;
 use crate::searchtrace;
 use crate::secrets;
-use crate::server_runtime::{probe_one, ProbeResult};
+use crate::server_runtime::ProbeResult;
 use crate::teams;
 use crate::vendors;
 
@@ -163,7 +163,7 @@ async fn test_server(mut entry: ServerEntry) -> Result<ProbeResult, String> {
         let saved = crate::registry_controller::read_registry_exact_or_default()?;
         let before = saved.servers.iter().find(|server| server.id == entry.id);
         crate::registry_controller::validate_editor_probe(before, &mut entry)?;
-        Ok(probe_one(&entry))
+        Ok(crate::server_runtime::probe_one_with_mode(&entry, true))
     })
     .await
     .map_err(|e| e.to_string())?

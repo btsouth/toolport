@@ -19483,6 +19483,18 @@ mcpServers:
     }
 
     #[test]
+    fn single_remote_snippet_rejects_unsupported_environment() {
+        let json =
+            r#"{"mcpServers":{"remote":{"url":"https://example.com/mcp","env":{"REGION":"eu"}}}}"#;
+        assert_eq!(
+            parse_snippet(json).unwrap_err(),
+            claude_add::PasteError::EnvOnRemote.message()
+        );
+        let json = r#"{"mcpServers":{"local":{"command":"npx","env":{"REGION":"eu"}}}}"#;
+        assert_eq!(parse_snippet(json).unwrap()[0].env[0].key, "REGION");
+    }
+
+    #[test]
     fn parse_http_server_snippet() {
         // Windsurf/Antigravity use `serverUrl` for remote servers.
         let json = r#"{"mcpServers":{"supabase":{"serverUrl":"https://mcp.supabase.com/mcp"}}}"#;

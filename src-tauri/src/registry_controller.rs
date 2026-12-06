@@ -1424,28 +1424,70 @@ where
     W: FnOnce(&mut dyn FnMut(&mut Registry) -> Result<(), String>) -> Result<Registry, String>,
 {
     let changed = || "This server changed while saving. Review it and save again.".to_string();
-    let token = edit(&mut read_registry_exact_or_default()?)?;
+    let before = read_registry_exact_or_default()?;
+    let mut prepared = before.clone();
+    let token = edit(&mut prepared)?;
     let Some(token) = token else {
         return write(&mut |registry| match edit(registry)? {
             None => Ok(()),
             Some(_) => Err(changed()),
         });
     };
+    let legacy_keys = |before: &Registry, after: &Registry| {
+        let previous = before.servers.iter().find(|server| server.id == server_id);
+        let next = after.servers.iter().find(|server| server.id == server_id);
+        previous
+            .zip(next)
+            .into_iter()
+            .flat_map(|(previous, next)| {
+                previous.env.iter().filter(move |row| {
+                    row.secret
+                        && !row.unknown_fields.contains_key("source")
+                        && legacy_authorization_row(previous, row)
+                        && !next.env.iter().any(|after| after.key == row.key)
+                        && !crate::import_credentials::header_row(
+                            next.unknown_fields.get("headerKeys"),
+                            &row.key,
+                        )
+                        && !next
+                            .launch
+                            .iter()
+                            .flat_map(|launch| &launch.inputs)
+                            .any(|input| input.key == row.key)
+                })
+            })
+            .map(|row| row.key.clone())
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let removed = legacy_keys(&before, &prepared);
     store_credential(
         server_id,
         crate::secrets::HTTP_AUTH_KEY,
         &token,
         true,
         |_, _| {
-            write(&mut |registry| {
-                if edit(registry)?.as_deref() != Some(token.as_str()) {
-                    return Err(changed());
+            crate::import_credentials::transaction(|writes| {
+                for key in &removed {
+                    writes.clear(server_id, key)?;
                 }
-                registry.secrets_generation = registry.secrets_generation.wrapping_add(1);
-                Ok(())
+                write(&mut |registry| {
+                    let before = registry.clone();
+                    if edit(registry)?.as_deref() != Some(token.as_str())
+                        || legacy_keys(&before, registry) != removed
+                    {
+                        return Err(changed());
+                    }
+                    registry.secrets_generation = registry.secrets_generation.wrapping_add(1);
+                    Ok(())
+                })
             })
         },
     )
+}
+
+fn legacy_authorization_row(server: &ServerEntry, row: &registry::EnvVar) -> bool {
+    row.key.eq_ignore_ascii_case("authorization")
+        && !crate::import_credentials::header_row(server.unknown_fields.get("headerKeys"), &row.key)
 }
 
 fn finish_editor_entry(
@@ -1462,7 +1504,6 @@ fn finish_editor_entry(
         let headers = entry.unknown_fields.get("headerKeys");
         entry.env.retain(|row| {
             !row.key.eq_ignore_ascii_case("authorization")
-                || !row.unknown_fields.contains_key("source")
                 || crate::import_credentials::header_row(headers, &row.key)
         });
         if let Some(slot) = entry.env.iter_mut().find(|row| row.key == key) {
@@ -7813,13 +7854,184 @@ API_KEY = "synthetic-first-origin"
     }
 
     #[test]
+    fn remote_edit_save_and_gtk_probe_refuse_new_environment() {
+        crate::secrets::tests::with_isolated_vault(|| {
+            let config = fields("remote", "http");
+            let (_, id) = add_reviewed_entry(entry_from_fields(config.clone()).unwrap()).unwrap();
+            let env = vec![PlainEnvEdit {
+                key: "NEW_REMOTE_SETTING".into(),
+                value: "synthetic".into(),
+                local_only: None,
+            }];
+            let before = registry::load().unwrap();
+            let message = remote_env_refusal("NEW_REMOTE_SETTING");
+            assert_eq!(
+                update_server_fields_and_env(&id, config.clone(), Some(env.clone())).unwrap_err(),
+                message
+            );
+            assert_eq!(
+                server_entry_for_probe(Some(&id), config, Some(env), &[], &[]).unwrap_err(),
+                message
+            );
+            assert_eq!(registry::load().unwrap().servers, before.servers);
+        });
+    }
+
+    #[test]
+    fn remote_credential_entry_points_refuse_new_environment() {
+        crate::secrets::tests::with_isolated_vault(|| {
+            let config = fields("remote", "http");
+            let (_, id) = add_reviewed_entry(entry_from_fields(config.clone()).unwrap()).unwrap();
+            let mut draft = registry::load().unwrap();
+            let before = draft.servers.clone();
+            let key = "UNDECLARED_TOKEN";
+            let message = remote_env_refusal(key);
+            assert_eq!(
+                set_server_secret(&id, key, "synthetic").unwrap_err(),
+                message
+            );
+            assert_eq!(
+                apply_secret_declaration(&mut draft, &id, key).unwrap_err(),
+                message
+            );
+            assert_eq!(
+                apply_secret_reference(&mut draft, &id, key, "op://Private/Service/token")
+                    .unwrap_err(),
+                message
+            );
+            let Err(error) = add_snippet_server_choices(
+                config,
+                vec![(key.into(), Some("synthetic".into()))],
+                &Default::default(),
+            ) else {
+                panic!("unrelated remote credential was accepted");
+            };
+            assert_eq!(error, message);
+            assert_eq!(draft.servers, before);
+            assert_eq!(registry::load().unwrap().servers, before);
+            assert_eq!(crate::secrets::get_secret_result(&id, key).unwrap(), None);
+        });
+    }
+
+    #[test]
+    fn bearer_slot_validates_only_remote_credentials_and_edits() {
+        use crate::secrets::{get_secret_result, HTTP_AUTH_KEY};
+        crate::secrets::tests::with_isolated_vault(|| {
+            let invalid = "Basic synthetic";
+            let local = entry_from_fields(fields("local", "stdio")).unwrap();
+            let remote = entry_from_fields(fields("remote", "http")).unwrap();
+            let (_, (local, remote)) = registry::update(|registry| {
+                Ok((registry.add_server(local), registry.add_server(remote)))
+            })
+            .unwrap();
+            set_server_secret(&local, HTTP_AUTH_KEY, invalid).unwrap();
+            assert_eq!(
+                get_secret_result(&local, HTTP_AUTH_KEY).unwrap().as_deref(),
+                Some(invalid)
+            );
+            assert_eq!(
+                set_server_secret(&remote, HTTP_AUTH_KEY, invalid).unwrap_err(),
+                validated_bearer(invalid).unwrap_err()
+            );
+            let patch = vec![PlainEnvEdit {
+                key: "Authorization".into(),
+                value: invalid.into(),
+                local_only: None,
+            }];
+            let saved = update_server_fields_and_env(&local, fields("local", "stdio"), Some(patch))
+                .unwrap();
+            let local = saved.servers.iter().find(|s| s.id == local).unwrap();
+            assert!(local.env.iter().any(|row| row.key == "Authorization"
+                && row.value.as_deref() == Some(invalid)
+                && !row.secret));
+            assert_eq!(get_secret_result(&remote, HTTP_AUTH_KEY).unwrap(), None);
+        });
+    }
+
+    #[test]
+    fn remote_edit_refuses_two_bearer_rows() {
+        let mut registry = Registry::default();
+        let mut draft = entry_from_fields(fields("remote", "http")).unwrap();
+        draft.id = registry.add_server(draft.clone());
+        draft.env = serde_json::from_value(serde_json::json!([
+            {"key":"Authorization", "value":"first"},
+            {"key":"__http_auth__", "value":"second"}
+        ]))
+        .unwrap();
+        let before = registry.servers.clone();
+        let error = apply_update_entry(&mut registry, draft).unwrap_err();
+        assert!(error.contains("Use each variable name once"), "{error}");
+        assert_eq!(registry.servers, before);
+    }
+
+    #[test]
+    fn typed_bearer_replaces_the_canonical_password_manager_reference() {
+        let mut registry = Registry::default();
+        let mut draft = entry_from_fields(fields("remote", "http")).unwrap();
+        draft.env = serde_json::from_value(serde_json::json!([
+            {"key":"__http_auth__", "secret":true, "source":{"ref":"op://Private/Service/token"}}
+        ]))
+        .unwrap();
+        draft.id = registry.add_server(draft.clone());
+        draft.env.push(
+            serde_json::from_value(serde_json::json!({
+                "key":"Authorization", "value":"Bearer replacement"
+            }))
+            .unwrap(),
+        );
+        assert_eq!(
+            apply_update_entry(&mut registry, draft).unwrap().as_deref(),
+            Some("replacement")
+        );
+        let row = &registry.servers[0].env[0];
+        assert_eq!(row.key, crate::secrets::HTTP_AUTH_KEY);
+        assert_eq!(row.value, None);
+        assert!(row.secret);
+        assert!(!row.unknown_fields.contains_key("source"));
+    }
+
+    #[test]
+    fn team_bearer_edit_protects_both_the_submitted_and_final_definitions() {
+        for existing_key in [crate::secrets::HTTP_AUTH_KEY, "Authorization"] {
+            let mut registry = Registry::default();
+            let mut draft = entry_from_fields(fields("team-remote", "http")).unwrap();
+            draft.source = Some("team:fixture".into());
+            draft.env = serde_json::from_value(serde_json::json!([
+                {"key":existing_key, "secret":true}
+            ]))
+            .unwrap();
+            draft.id = registry.add_server(draft.clone());
+            let before = registry.servers.clone();
+            if existing_key == "Authorization" {
+                draft.env[0].value = Some("synthetic".into());
+            } else {
+                draft.env.push(
+                    serde_json::from_value(serde_json::json!({
+                        "key":"Authorization", "secret":true, "value":"synthetic"
+                    }))
+                    .unwrap(),
+                );
+            }
+            assert_eq!(
+                apply_update_entry(&mut registry, draft).unwrap_err(),
+                crate::i18n::lookup(TEAM_MANAGED)
+            );
+            assert_eq!(registry.servers, before);
+        }
+    }
+
+    #[test]
     fn remote_editors_vault_authorization_and_roll_back_a_failed_save() {
         use crate::secrets::{get_secret_result, set_secret, HTTP_AUTH_KEY};
         for path in ["react", "gtk"] {
             crate::secrets::tests::with_isolated_vault(|| {
-                let (_, id) =
-                    add_reviewed_entry(entry_from_fields(fields("remote", "http")).unwrap())
-                        .unwrap();
+                let mut stored = entry_from_fields(fields("remote", "http")).unwrap();
+                stored.env = serde_json::from_value(serde_json::json!([
+                    {"key":"Authorization", "secret":true}
+                ]))
+                .unwrap();
+                let (_, id) = registry::update(|registry| Ok(registry.add_server(stored))).unwrap();
+                set_secret(&id, "Authorization", "legacy-token").unwrap();
                 set_secret(&id, HTTP_AUTH_KEY, "previous-token").unwrap();
                 let editor = |registry: &mut Registry| {
                     if path == "gtk" {
@@ -7832,17 +8044,17 @@ API_KEY = "synthetic-first-origin"
                                 value: "Bearer replacement".into(),
                                 local_only: None,
                             }]),
-                            &[],
+                            &["Authorization".into()],
                         )
                     } else {
                         let mut entry = registry.servers[0].clone();
                         entry.name = "edited".into();
-                        entry.env.push(registry::EnvVar {
+                        entry.env[0] = registry::EnvVar {
                             key: "Authorization".into(),
                             value: Some("Bearer replacement".into()),
                             secret: true,
                             unknown_fields: Default::default(),
-                        });
+                        };
                         apply_update_entry(registry, entry)
                     }
                 };
@@ -7852,6 +8064,7 @@ API_KEY = "synthetic-first-origin"
                         get_secret_result(&id, HTTP_AUTH_KEY).unwrap().as_deref(),
                         Some("replacement")
                     );
+                    assert_eq!(get_secret_result(&id, "Authorization").unwrap(), None);
                     edit(&mut old.clone())?;
                     Err("injected registry write failure".into())
                 })
@@ -7870,6 +8083,10 @@ API_KEY = "synthetic-first-origin"
                 assert_eq!(
                     get_secret_result(&id, HTTP_AUTH_KEY).unwrap().as_deref(),
                     Some("previous-token")
+                );
+                assert_eq!(
+                    get_secret_result(&id, "Authorization").unwrap().as_deref(),
+                    Some("legacy-token")
                 );
                 assert_eq!(registry::load().unwrap().servers, old.servers);
                 let saved =
@@ -8012,7 +8229,7 @@ API_KEY = "synthetic-first-origin"
                 unknown_fields: Default::default(),
             });
             validate_editor_probe(Some(&saved), &mut probe).unwrap();
-            let result = crate::server_runtime::probe_one(&probe);
+            let result = crate::server_runtime::probe_one_with_mode(&probe, true);
             assert!(result.ok, "{:?}", result.error);
             let auth = endpoint.values("Authorization");
             assert!(!auth.is_empty());
