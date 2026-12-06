@@ -1905,9 +1905,11 @@ fn connect_remote_inner(
     // The editor supplies its unsaved token in the canonical slot for this
     // probe only. It never consults or refreshes the saved sign-in.
     let probe_token = server.env.iter().find_map(|row| {
-        (row.key == secrets::HTTP_AUTH_KEY && row.secret)
-            .then_some(row.value.as_deref())
-            .flatten()
+        (row.key == secrets::HTTP_AUTH_KEY
+            && row.secret
+            && !row.unknown_fields.contains_key("source"))
+        .then_some(row.value.as_deref())
+        .flatten()
     });
     // First connect for a headless server: mint a token now. Only this path has the
     // registry config (client id, method, scopes); every later reacquisition runs
