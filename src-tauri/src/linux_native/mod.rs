@@ -25433,7 +25433,7 @@ mod p10c_r1_presentation_tests {
                 format!("T3 Code thread {thread}")
             ))
         );
-        // Codex under T3 Code has no thread; unknown hosts get nothing extra.
+        // A session via T3 Code without a thread id shows no thread chip; unknown hosts get nothing extra.
         assert_eq!(host_thread_text(Some("t3-code"), None), None);
         assert_eq!(host_thread_text(Some("t3-code"), Some("bad id")), None);
         assert_eq!(

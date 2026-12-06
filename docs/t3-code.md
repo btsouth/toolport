@@ -160,10 +160,12 @@ not change. Activity and approval prompts add **via T3 Code**:
 - **Claude Code**: "Claude Code via T3 Code" and the T3 Code thread, shown as a
   short id. Hover it for the full id, or select it to copy the id. T3 Code passes
   the thread to Claude Code's MCP servers.
-- **Codex**: "Codex via T3 Code", without a thread. Codex passes MCP servers only a
-  few environment variables, and one Codex process serves many threads, so Toolport
-  goes by T3 Code having started Codex. Toolport knows T3 Code's process names on
-  Linux, macOS and Windows; this was tested on Linux.
+- **Codex**: "Codex via T3 Code" and the T3 Code thread when T3 Code passes
+  `T3CODE_THREAD_ID` to Codex's stdio MCP server config for that thread. When
+  `T3CODE_THREAD_ID` is absent (such as servers with a dot in their name, project-only
+  configs on unloaded-thread resumes, or older T3 Code builds), Toolport falls back to
+  "Codex via T3 Code" without a thread by checking that T3 Code started Codex. Toolport
+  knows T3 Code's process names on Linux, macOS and Windows; this was tested on Linux.
 - **OpenCode** and **Antigravity**: "via T3 Code", the same way as Codex: T3 Code
   runs one `opencode serve` per OpenCode instance for all its threads, and starts
   Antigravity's `agy acp` itself. Antigravity also shows the thread when T3 Code
