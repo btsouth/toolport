@@ -258,15 +258,8 @@ fn secret_path(path: &str) -> bool {
     );
     match name {
         ".env.example" | ".env.sample" | ".env.template" | ".env.dist" => false,
-        ".env"
-        | ".netrc"
-        | ".npmrc"
-        | ".pypirc"
-        | ".git-credentials"
-        | "credentials.json"
-        | ".ssh"
-        | ".aws"
-        | ".gnupg" => true,
+        ".env" | ".netrc" | ".npmrc" | ".pypirc" | ".git-credentials" | "credentials.json"
+        | ".ssh" | ".aws" | ".gnupg" => true,
         "credentials" => parent.last() == Some(&".aws"),
         "config" => parent.last() == Some(&".kube"),
         "config.json" => parent.last() == Some(&".docker"),
@@ -614,24 +607,22 @@ fn should_wrap_command(command: &str) -> bool {
         return false;
     };
     match (*name, rest) {
-        ("cargo", ["test" | "check" | "clippy" | "doc", flags @ ..]) => {
-            !flags.iter().any(|a| {
-                exact_long_option(
-                    a,
-                    &[
-                        "--fix",
-                        "--allow-dirty",
-                        "--allow-staged",
-                        "--allow-no-vcs",
-                        "--broken-code",
-                        "--open",
-                        "--out-dir",
-                        "--artifact-dir",
-                        "--target-dir",
-                    ],
-                ) || a.starts_with("-Z")
-            })
-        }
+        ("cargo", ["test" | "check" | "clippy" | "doc", flags @ ..]) => !flags.iter().any(|a| {
+            exact_long_option(
+                a,
+                &[
+                    "--fix",
+                    "--allow-dirty",
+                    "--allow-staged",
+                    "--allow-no-vcs",
+                    "--broken-code",
+                    "--open",
+                    "--out-dir",
+                    "--artifact-dir",
+                    "--target-dir",
+                ],
+            ) || a.starts_with("-Z")
+        }),
         ("npm" | "pnpm" | "yarn" | "bun", ["test", flags @ ..]) => !flags.iter().any(|a| {
             exact_long_option(
                 a,
