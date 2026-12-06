@@ -166,10 +166,10 @@ not change. Activity and approval prompts add **via T3 Code**:
   configs on unloaded-thread resumes, or older T3 Code builds), Toolport falls back to
   "Codex via T3 Code" without a thread by checking that T3 Code started Codex. Toolport
   knows T3 Code's process names on Linux, macOS and Windows; this was tested on Linux.
-- **OpenCode** and **Antigravity**: "via T3 Code", the same way as Codex: T3 Code
-  runs one `opencode serve` per OpenCode instance for all its threads, and starts
-  Antigravity's `agy acp` itself. Antigravity also shows the thread when T3 Code
-  passes it on.
+- **OpenCode** and **Antigravity**: "via T3 Code", the same way as Codex's fallback,
+  without a thread: T3 Code runs one `opencode serve` per OpenCode instance for all its
+  threads, and starts Antigravity's `agy acp` itself. Antigravity also shows the thread
+  when T3 Code passes it on.
 - **Pi, Kiro, Grok, fx and ACP Registry agents**: T3 Code gives these its thread
   variable too. When the provider passes it on to its MCP servers, Activity shows "via
   T3 Code" and the thread, as for Claude Code. Toolport checks that T3 Code started

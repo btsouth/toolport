@@ -24,7 +24,7 @@
 //!   npm's Node launcher, then T3 Code). That fallback says "via T3 Code" without a
 //!   thread; the `threadId` Codex sends in tool call `_meta` is Codex's own id, not
 //!   T3 Code's.
-//! * OpenCode is the same: T3 Code starts one `opencode serve` per instance, which serves
+//! * Like Codex's fallback: T3 Code starts one `opencode serve` per instance, which serves
 //!   every thread of it and starts MCP servers as its own children. Antigravity's `agy acp`
 //!   (installed as `agy` or `antigravity`) starts them as its children too; when T3 Code
 //!   passes it the thread, the first rule names it.
