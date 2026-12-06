@@ -5672,6 +5672,8 @@ pub(crate) mod tests {
             "toolport-append-create-mode-{}",
             std::process::id()
         ));
+        // A run that panicked here before may have left the file behind.
+        let _ = std::fs::remove_file(&path);
         // Inspect the inode before the public helper can tighten its mode.
         let file = private_append_nofollow_options()
             .create_new(true)
