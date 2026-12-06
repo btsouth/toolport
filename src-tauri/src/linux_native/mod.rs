@@ -23319,8 +23319,8 @@ mod tests {
         adw::init().unwrap();
         crate::secrets::tests::with_isolated_vault(|| {
             let bearer = crate::secrets::HTTP_AUTH_KEY;
-            let added = crate::registry_controller::add_server(
-                crate::registry_controller::ServerFields {
+            let added =
+                crate::registry_controller::add_server(crate::registry_controller::ServerFields {
                     name: "remote".into(),
                     transport: "http".into(),
                     command: None,
@@ -23332,12 +23332,22 @@ mod tests {
                     prefer_modern: None,
                     sync_local_only: false,
                     initialize_timeout_ms: None,
-                },
-            )
-            .unwrap();
+                })
+                .unwrap();
             let id = added.servers[0].id.clone();
             crate::registry_controller::set_server_secret(&id, "Authorization", "Bearer typed")
                 .unwrap();
+            // An older remote row keeps its own name.
+            crate::registry::update(|registry| {
+                registry.servers[0].env.push(crate::registry::EnvVar {
+                    key: "LEGACY_TOKEN".into(),
+                    value: None,
+                    secret: true,
+                    unknown_fields: Default::default(),
+                });
+                Ok(())
+            })
+            .unwrap();
             let saved = crate::registry::load().unwrap();
             assert_eq!(saved.servers[0].env[0].key, bearer);
             let view = state::RegistrySnapshot::from_registry(saved)
@@ -23349,8 +23359,7 @@ mod tests {
                 .build();
             app.register(gtk::gio::Cancellable::NONE).unwrap();
             let parent = adw::ApplicationWindow::builder().application(&app).build();
-            let (content, page, _) =
-                build_content(&app, crate::approval_broker::start_native());
+            let (content, page, _) = build_content(&app, crate::approval_broker::start_native());
             parent.set_content(Some(&content));
             parent.present();
             let editor =
@@ -23377,11 +23386,15 @@ mod tests {
                 .find(|b| b.tooltip_text().as_deref() == Some("Remove this value"))
                 .unwrap()
                 .clone();
-            let row_label = remove
-                .prev_sibling()
-                .and_downcast::<gtk::Label>()
-                .unwrap();
+            let row_label = remove.prev_sibling().and_downcast::<gtk::Label>().unwrap();
             assert_eq!(row_label.label(), "Bearer token");
+            assert!(!row_label.has_css_class("monospace"));
+            let legacy = all
+                .iter()
+                .filter_map(|w| w.downcast_ref::<gtk::Label>())
+                .find(|l| l.label() == "LEGACY_TOKEN")
+                .unwrap();
+            assert!(legacy.has_css_class("monospace"));
             let save = all
                 .iter()
                 .filter_map(|w| w.downcast_ref::<gtk::Button>())
@@ -23391,12 +23404,24 @@ mod tests {
             remove.emit_clicked();
             save.emit_clicked();
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-            while crate::registry::load().unwrap().servers[0].env.iter().any(|row| row.key == bearer)
+            while crate::registry::load().unwrap().servers[0]
+                .env
+                .iter()
+                .any(|row| row.key == bearer)
             {
-                assert!(std::time::Instant::now() < deadline, "the save did not finish");
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the save did not finish"
+                );
                 gtk::glib::MainContext::default().iteration(false);
             }
-            assert_eq!(crate::secrets::get_secret_result(&id, bearer).unwrap(), None);
+            assert_eq!(
+                crate::secrets::get_secret_result(&id, bearer).unwrap(),
+                None
+            );
+            let kept = crate::registry::load().unwrap().servers[0].env.clone();
+            assert_eq!(kept.len(), 1);
+            assert_eq!(kept[0].key, "LEGACY_TOKEN");
             drop(editor);
         });
     }

@@ -1488,7 +1488,9 @@ fn dropped_vault_keys(
         .iter()
         .filter(|row| keychain_env(row))
         .map(|row| row.key.clone())
-        .filter(|key| !declared_vault_key(next, key) && !shared_owner_declares(after, server_id, key))
+        .filter(|key| {
+            !declared_vault_key(next, key) && !shared_owner_declares(after, server_id, key)
+        })
         .collect();
     // A removed bearer also takes the sign-in that would mint a new one.
     if dropped.contains(crate::secrets::HTTP_AUTH_KEY) {
@@ -8663,9 +8665,17 @@ API_KEY = "synthetic-first-origin"
                     commit_edit_storing_token(&id, editor, |edit| Ok(registry::update(edit)?.0))
                         .unwrap();
                 assert!(after.servers[0].env.is_empty(), "{path}");
-                assert_eq!(get_secret_result(&id, HTTP_AUTH_KEY).unwrap(), None, "{path}");
+                assert_eq!(
+                    get_secret_result(&id, HTTP_AUTH_KEY).unwrap(),
+                    None,
+                    "{path}"
+                );
                 assert_eq!(get_secret_result(&id, sign_in).unwrap(), None, "{path}");
-                assert_eq!(crate::remote::current_credential(&id).unwrap(), None, "{path}");
+                assert_eq!(
+                    crate::remote::current_credential(&id).unwrap(),
+                    None,
+                    "{path}"
+                );
             });
         }
     }
@@ -8703,6 +8713,37 @@ API_KEY = "synthetic-first-origin"
         }
     }
 
+    /// A row removed in the same save that types a new bearer is cleared too.
+    #[test]
+    fn removing_a_row_while_typing_a_bearer_clears_its_value() {
+        use crate::secrets::{get_secret_result, HTTP_AUTH_KEY};
+        crate::secrets::tests::with_isolated_vault(|| {
+            let (_, id) = registry::update(|registry| {
+                Ok(registry.add_server(entry_from_fields(fields("local", "stdio")).unwrap()))
+            })
+            .unwrap();
+            set_server_secret(&id, "API_KEY", "stdio-secret").unwrap();
+            let after = update_server_fields_and_env_removing(
+                &id,
+                fields("local", "http"),
+                Some(vec![PlainEnvEdit {
+                    key: "Authorization".into(),
+                    value: "Bearer typed-token".into(),
+                    local_only: None,
+                }]),
+                &["API_KEY".into()],
+            )
+            .unwrap();
+            assert_eq!(after.servers[0].env.len(), 1);
+            assert_eq!(after.servers[0].env[0].key, HTTP_AUTH_KEY);
+            assert_eq!(
+                get_secret_result(&id, HTTP_AUTH_KEY).unwrap().as_deref(),
+                Some("typed-token")
+            );
+            assert_eq!(get_secret_result(&id, "API_KEY").unwrap(), None);
+        });
+    }
+
     /// A saved bearer-named keychain row is a stored secret, not a typed
     /// value: switching its server to remote carries it over as the bearer,
     /// in Save and in the editor's connection test.
@@ -8720,6 +8761,10 @@ API_KEY = "synthetic-first-origin"
             .unwrap();
             set_server_secret(&id, "Authorization", "Bearer typed-token").unwrap();
             save(&id, "stdio").unwrap();
+            // The token is already in the bearer slot: carrying it over keeps
+            // the server's sign-in.
+            let sign_in = crate::remote::OAUTH_STATE_KEY;
+            crate::secrets::set_secret(&id, sign_in, "{}").unwrap();
             let probe = server_entry_for_probe(Some(&id), fields("server", "http"), None, &[], &[])
                 .unwrap();
             assert_eq!(probe.env.len(), 1);
@@ -8732,6 +8777,10 @@ API_KEY = "synthetic-first-origin"
                 get_secret_result(&id, HTTP_AUTH_KEY).unwrap().as_deref(),
                 Some("typed-token")
             );
+            assert_eq!(
+                get_secret_result(&id, sign_in).unwrap().as_deref(),
+                Some("{}")
+            );
 
             // A local server's vaulted AUTHORIZATION row becomes the bearer.
             let (_, id) = registry::update(|registry| {
@@ -8739,8 +8788,8 @@ API_KEY = "synthetic-first-origin"
             })
             .unwrap();
             set_server_secret(&id, "AUTHORIZATION", "Bearer local-token").unwrap();
-            let probe = server_entry_for_probe(Some(&id), fields("local", "http"), None, &[], &[])
-                .unwrap();
+            let probe =
+                server_entry_for_probe(Some(&id), fields("local", "http"), None, &[], &[]).unwrap();
             assert_eq!(probe.env.len(), 1);
             assert_eq!(probe.env[0].key, HTTP_AUTH_KEY);
             assert_eq!(probe.env[0].value.as_deref(), Some("local-token"));
