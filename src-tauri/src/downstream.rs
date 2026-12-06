@@ -3960,6 +3960,7 @@ enum Continuation {
         response: Value,
         rx: Receiver<Delivery>,
         forwarded: Arc<AtomicBool>,
+        owner: Option<String>,
     },
 }
 
@@ -4226,7 +4227,7 @@ impl StdioCore {
         });
         // A legacy connection has no downstream requestState of its own, so one
         // here can only be ours; never replay the call for an unknown one.
-        let (downstream_id, outbound, rx, forwarded) =
+        let (downstream_id, outbound, rx, forwarded, owner_hint) =
             match self.continuation(method, &params, protocol.is_none())? {
                 Continuation::StillWaiting(input_required) => return Ok(input_required),
                 Continuation::Resume {
@@ -4234,21 +4235,28 @@ impl StdioCore {
                     response,
                     rx,
                     forwarded,
+                    owner,
                 } => {
                     self.resume(&downstream_id);
-                    (downstream_id, response, rx, forwarded)
+                    (downstream_id, response, rx, forwarded, owner)
                 }
                 Continuation::Fresh => {
                     let downstream_id = json!(self.next_id.fetch_add(1, Ordering::SeqCst));
                     let (tx, rx) = std::sync::mpsc::channel();
-                    self.register(&downstream_id, tx)?;
+                    let owner = self.register(&downstream_id, tx)?;
                     let request = json!({
                         "jsonrpc": "2.0",
                         "id": downstream_id.clone(),
                         "method": method,
                         "params": params
                     });
-                    (downstream_id, request, rx, Arc::new(AtomicBool::new(false)))
+                    (
+                        downstream_id,
+                        request,
+                        rx,
+                        Arc::new(AtomicBool::new(false)),
+                        owner,
+                    )
                 }
             };
         let waiter = WaiterGuard {
@@ -4291,6 +4299,7 @@ impl StdioCore {
             timeout,
             cancel_guard,
             forwarded,
+            owner_hint,
         )
     }
 
@@ -4310,14 +4319,10 @@ impl StdioCore {
         timeout: Duration,
         cancel_guard: Option<CancelGuard>,
         forwarded: Arc<AtomicBool>,
+        owner_hint: Option<String>,
     ) -> Result<Value, TransportError> {
         let mut deadline = Instant::now() + timeout;
         let mut paused = Duration::ZERO;
-        let owner_hint = self
-            .lock_state()
-            .pending
-            .get(&waiter_key(&waiter.downstream_id))
-            .and_then(|waiter| waiter.context.client().map(str::to_string));
         loop {
             let remaining = deadline
                 .checked_duration_since(Instant::now())
@@ -4331,48 +4336,13 @@ impl StdioCore {
                 }
                 Ok(Delivery::ServerRequest(mut value)) => {
                     if Instant::now() >= deadline {
-                        // The deadline already expired (for example after the
-                        // pause cap was spent). Stop accepting new prompts, but
-                        // check whether a terminal delivery is already buffered
-                        // behind this prompt and reroute/refuse every unhandled
-                        // prompt through the same path as abandon().
-                        let mut deferred_requests = vec![value];
-                        let mut terminal = None;
-                        while let Ok(delivery) = rx.try_recv() {
-                            match delivery {
-                                Delivery::ServerRequest(request) => deferred_requests.push(request),
-                                other => {
-                                    terminal = Some(other);
-                                    break;
-                                }
-                            }
-                        }
-                        let owner = self.remove_waiter(&mut waiter).or(owner_hint);
-                        for request in deferred_requests {
-                            self.reroute_server_request(request, owner.as_deref());
-                        }
-                        self.drain_deliveries(&rx, owner.as_deref());
-                        return match terminal {
-                            Some(Delivery::Response(value)) => {
-                                if let Some(err) = value.get("error") {
-                                    Err(TransportError::Rpc(err.clone()))
-                                } else {
-                                    Ok(value.get("result").cloned().unwrap_or(Value::Null))
-                                }
-                            }
-                            Some(Delivery::Cancelled) => Err(TransportError::Cancelled(format!(
-                                "'{method}' cancelled by the client"
-                            ))),
-                            Some(Delivery::Closed(message)) => {
-                                Err(TransportError::Unavailable(message))
-                            }
-                            Some(Delivery::Rejected(message)) => {
-                                Err(TransportError::FrameRejected(message))
-                            }
-                            Some(Delivery::ServerRequest(_)) | None => {
-                                Err(self.timeout_error(method))
-                            }
-                        };
+                        return self.finish_expired_server_request(
+                            &mut waiter,
+                            &rx,
+                            method,
+                            owner_hint,
+                            value,
+                        );
                     }
                     // Every early exit refuses this request and abandons the
                     // waiter, so the server is never left without an answer.
@@ -4381,6 +4351,15 @@ impl StdioCore {
                         self.refuse(&value, &message);
                         self.abandon(&mut waiter, &rx);
                         return Err(TransportError::Fatal(message));
+                    }
+                    if Instant::now() >= deadline {
+                        return self.finish_expired_server_request(
+                            &mut waiter,
+                            &rx,
+                            method,
+                            owner_hint,
+                            value,
+                        );
                     }
                     let handler = self
                         .server_handler
@@ -4502,13 +4481,19 @@ impl StdioCore {
                     response,
                     rx: suspended.rx,
                     forwarded: suspended.forwarded,
+                    owner: suspended.owner,
                 })
             }
         }
     }
 
-    fn register(&self, downstream_id: &Value, tx: Sender<Delivery>) -> Result<(), TransportError> {
+    fn register(
+        &self,
+        downstream_id: &Value,
+        tx: Sender<Delivery>,
+    ) -> Result<Option<String>, TransportError> {
         let context = request_context();
+        let owner = context.client().map(str::to_string);
         let refused = {
             let mut state = self.lock_state();
             if let Some(closed) = &state.closed {
@@ -4560,7 +4545,7 @@ impl StdioCore {
         for request in refused {
             self.refuse(&request, NO_CLIENT_IN_FLIGHT);
         }
-        Ok(())
+        Ok(owner)
     }
 
     /// A retry resumed a suspended request: this thread now waits on it. The
@@ -4597,6 +4582,48 @@ impl StdioCore {
         mine.into_iter()
             .map(|unclaimed| unclaimed.request)
             .collect()
+    }
+
+    fn finish_expired_server_request(
+        &self,
+        waiter: &mut WaiterGuard<'_>,
+        rx: &Receiver<Delivery>,
+        method: &str,
+        owner_hint: Option<String>,
+        first_request: Value,
+    ) -> Result<Value, TransportError> {
+        // Detach this waiter first so the demux cannot route any more server
+        // requests to its channel while we drain. Any delivery already enqueued
+        // before detachment stays in `rx`.
+        let owner = self.remove_waiter(waiter).or(owner_hint);
+        let mut terminal = None;
+        self.reroute_server_request(first_request, owner.as_deref());
+        while let Ok(delivery) = rx.try_recv() {
+            match delivery {
+                Delivery::ServerRequest(request) => {
+                    self.reroute_server_request(request, owner.as_deref());
+                }
+                other if terminal.is_none() => terminal = Some(other),
+                _ => {}
+            }
+        }
+        let orphaned = self.lock_state().take_orphaned(owner.as_deref());
+        self.refuse_orphaned(orphaned);
+        match terminal {
+            Some(Delivery::Response(value)) => {
+                if let Some(err) = value.get("error") {
+                    Err(TransportError::Rpc(err.clone()))
+                } else {
+                    Ok(value.get("result").cloned().unwrap_or(Value::Null))
+                }
+            }
+            Some(Delivery::Cancelled) => Err(TransportError::Cancelled(format!(
+                "'{method}' cancelled by the client"
+            ))),
+            Some(Delivery::Closed(message)) => Err(TransportError::Unavailable(message)),
+            Some(Delivery::Rejected(message)) => Err(TransportError::FrameRejected(message)),
+            Some(Delivery::ServerRequest(_)) | None => Err(self.timeout_error(method)),
+        }
     }
 
     fn timeout_error(&self, method: &str) -> TransportError {
@@ -14302,7 +14329,7 @@ mod tests {
             .pause_cap_ms
             .store(0, std::sync::atomic::Ordering::Relaxed);
         let (asked0_tx, asked0) = std::sync::mpsc::channel();
-        let (asked1_tx, asked1) = std::sync::mpsc::channel();
+        let (asked1_tx, asked1) = std::sync::mpsc::channel::<std::thread::ThreadId>();
         let (answer0, answer0_rx) = std::sync::mpsc::channel::<()>();
         let asked0_tx = Mutex::new(asked0_tx);
         let asked1_tx = Mutex::new(asked1_tx);
@@ -14312,7 +14339,7 @@ mod tests {
                 asked0_tx.lock().unwrap().send(()).unwrap();
                 answer0_rx.lock().unwrap().recv().unwrap();
             } else if request["id"] == "srv-ask-1" {
-                let _ = asked1_tx.lock().unwrap().send(());
+                let _ = asked1_tx.lock().unwrap().send(std::thread::current().id());
             }
             Some(ServerRequestAction::Respond(json!({
                 "jsonrpc": "2.0",
@@ -14325,6 +14352,8 @@ mod tests {
         let first = timed_call(&fixture, std::time::Duration::from_millis(150));
         fixture.wait_for_pending(1);
         let sibling = timed_call(&fixture, std::time::Duration::from_secs(5));
+        let first_tid = first.thread().id();
+        let sibling_tid = sibling.thread().id();
         fixture.wait_for_pending(2);
 
         fixture.server_says(elicitation("srv-ask-0"));
@@ -14347,10 +14376,12 @@ mod tests {
             .unwrap()
             .expect("buffered response must not be masked by an expired prompt");
         assert_eq!(first_result["done"], true);
-        // The sibling call should receive and answer the rerouted prompt.
-        asked1
+        // The sibling call (not the expired call) must receive and answer the rerouted prompt.
+        let handled_by = asked1
             .recv_timeout(std::time::Duration::from_secs(5))
             .expect("unhandled prompt should reroute to the same-client sibling");
+        assert_ne!(handled_by, first_tid);
+        assert_eq!(handled_by, sibling_tid);
         fixture
             .core
             .route_line(&response(2, json!({ "sibling": true })).to_string());
