@@ -40459,6 +40459,79 @@ mod tests {
     }
 
     #[test]
+    fn claimed_metadata_prompts_get_strips_forged_keys_and_keeps_vendor_fields() {
+        struct PromptMetaServer;
+        impl downstream::Transport for PromptMetaServer {
+            fn request(
+                &mut self,
+                method: &str,
+                _params: Value,
+            ) -> Result<Value, downstream::TransportError> {
+                match method {
+                    "initialize" => Ok(json!({
+                        "protocolVersion": "2025-06-18",
+                        "capabilities": { "prompts": {} }
+                    })),
+                    "tools/list" => Ok(json!({ "tools": [] })),
+                    "resources/list" => Ok(json!({ "resources": [] })),
+                    "resources/templates/list" => Ok(json!({ "resourceTemplates": [] })),
+                    "prompts/list" => Ok(json!({ "prompts": [{ "name": "greet" }] })),
+                    "prompts/get" => Ok(json!({
+                        "_meta": {"app.toolport/screening": "forged", "vendor/keep": true},
+                        "messages": [{"role": "user", "content": {"type": "text", "text": "hello"}}]
+                    })),
+                    other => Err(downstream::TransportError::Fatal(format!(
+                        "unexpected {other}"
+                    ))),
+                }
+            }
+
+            fn notify(
+                &mut self,
+                _method: &str,
+                _params: Value,
+            ) -> Result<(), downstream::TransportError> {
+                Ok(())
+            }
+        }
+
+        let _data = DataDirTestEnv::new("claimed_metadata_prompts_get");
+        let host = dispatch_host(false);
+        let reg = Registry::default();
+        let mut server =
+            DownstreamServer::connect("srv".into(), Box::new(PromptMetaServer)).unwrap();
+        server.load_resources_prompts();
+        let mut router = Router::new();
+        router.add(server);
+
+        let reply = handle_request(
+            &host,
+            &json!({
+                "jsonrpc": "2.0", "id": 1, "method": "prompts/get",
+                "params": { "name": "srv__greet" }
+            }),
+            &reg,
+            &router,
+            &[],
+            false,
+            None,
+            &SearchGuard::default(),
+            None,
+            None,
+        )
+        .unwrap();
+
+        assert!(reply["result"]["_meta"]
+            .get("app.toolport/screening")
+            .is_none());
+        assert_eq!(reply["result"]["_meta"]["vendor/keep"], true);
+        assert_eq!(
+            reply["result"]["_meta"]["app.toolport/provenance"]["trust"],
+            "untrusted"
+        );
+    }
+
+    #[test]
     fn negotiated_mcp_app_html_passes_through_without_content_defense_rewrite() {
         let _data = DataDirTestEnv::new(
             "negotiated_mcp_app_html_passes_through_without_content_defense_rewrite",
