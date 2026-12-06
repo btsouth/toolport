@@ -607,7 +607,7 @@ fn parse_agent(value: Option<&str>) -> Result<Option<Agent>, CliError> {
 
 fn install_notes(hook: Hook, install: bool, launcher_note: Option<String>) -> Vec<String> {
     let shell_note = (install && matches!(hook, Hook::ShellGuard)).then_some(
-        "Secret-egress blocking applies across permission modes in Claude Code and Codex. Output spilling applies only to allowlisted read, lint, and test commands in Claude Code's bypassPermissions mode on Linux and macOS.",
+        "Secret-egress blocking applies across permission modes in Claude Code and Codex. Output spilling applies only to allowlisted read, lint, and test commands in Claude Code's bypassPermissions mode on Linux and macOS. Commands pass through unchanged when Claude Code settings contain Bash deny or ask rules or a settings file cannot be read.",
     );
     launcher_note
         .into_iter()
@@ -938,6 +938,7 @@ mod tests {
         assert!(notes[1].contains("across permission modes in Claude Code and Codex"));
         assert!(notes[1].contains("allowlisted read, lint, and test commands"));
         assert!(notes[1].contains("Claude Code's bypassPermissions mode on Linux and macOS"));
+        assert!(notes[1].contains("Bash deny or ask rules"));
         assert!(install_notes(Hook::ShellGuard, false, None).is_empty());
         assert!(install_notes(Hook::SessionStart, true, None).is_empty());
     }

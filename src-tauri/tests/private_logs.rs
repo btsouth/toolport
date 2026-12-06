@@ -165,6 +165,40 @@ fn open_append_private_tightens_a_file_that_is_already_world_readable() {
 }
 
 #[cfg(unix)]
+#[test]
+fn open_append_private_nofollow_rejects_symlinks_and_non_regular_files() {
+    use std::os::unix::fs::symlink;
+
+    let dir = temp_dir("nofollow");
+    let target = dir.join("target.log");
+    std::fs::write(&target, "keep this").unwrap();
+    let link = dir.join("link.log");
+    symlink(&target, &link).unwrap();
+    let link_error = conduit_lib::registry::open_append_private_nofollow(&link).unwrap_err();
+    assert_eq!(link_error.raw_os_error(), Some(libc::ELOOP));
+    assert_eq!(std::fs::read_to_string(target).unwrap(), "keep this");
+
+    let fifo = dir.join("fifo");
+    assert!(std::process::Command::new("mkfifo")
+        .args(["-m", "600"])
+        .arg(&fifo)
+        .status()
+        .unwrap()
+        .success());
+    // Hold the read end open so opening the write end succeeds. The helper
+    // must reject the descriptor after open, based on the file type.
+    let reader = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&fifo)
+        .unwrap();
+    let fifo_error = conduit_lib::registry::open_append_private_nofollow(&fifo).unwrap_err();
+    assert_eq!(fifo_error.to_string(), "path is not a regular file");
+    drop(reader);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
 fn temp_dir(label: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("toolport-sbs868-{label}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);

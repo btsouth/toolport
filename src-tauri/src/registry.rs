@@ -170,9 +170,7 @@ pub fn open_append_private(path: &Path) -> std::io::Result<std::fs::File> {
     Ok(file)
 }
 
-/// Variant of [`open_append_private`] that refuses symlinks (`O_NOFOLLOW`) and
-/// non-regular files before tightening existing permissions.
-pub fn open_append_private_nofollow(path: &Path) -> std::io::Result<std::fs::File> {
+fn private_append_nofollow_options() -> std::fs::OpenOptions {
     let mut options = std::fs::OpenOptions::new();
     options.create(true).append(true);
     #[cfg(unix)]
@@ -182,7 +180,13 @@ pub fn open_append_private_nofollow(path: &Path) -> std::io::Result<std::fs::Fil
             .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
-    let file = options.open(path)?;
+    options
+}
+
+/// Variant of [`open_append_private`] that refuses symlinks (`O_NOFOLLOW`) and
+/// non-regular files before tightening existing permissions.
+pub fn open_append_private_nofollow(path: &Path) -> std::io::Result<std::fs::File> {
+    let file = private_append_nofollow_options().open(path)?;
     let meta = file.metadata()?;
     if !meta.is_file() {
         return Err(std::io::Error::other("path is not a regular file"));
@@ -5658,6 +5662,25 @@ pub(crate) mod tests {
     use crate::approval::fingerprint_allow_key;
 
     static REGISTRY_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[cfg(unix)]
+    #[test]
+    fn open_append_private_nofollow_creates_private_before_tightening() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let path = std::env::temp_dir().join(format!(
+            "toolport-append-create-mode-{}",
+            std::process::id()
+        ));
+        // Inspect the inode before the public helper can tighten its mode.
+        let file = private_append_nofollow_options()
+            .create_new(true)
+            .open(&path)
+            .unwrap();
+        let mode = file.metadata().unwrap().permissions().mode() & 0o777;
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(mode & 0o177, 0, "created with mode {mode:o}");
+    }
 
     #[test]
     fn data_dir_resolution_requires_a_scratch_override() {
