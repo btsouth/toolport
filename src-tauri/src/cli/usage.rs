@@ -4615,6 +4615,7 @@ mod tests {
             error: None,
             claude_profile: None,
             t3_code: Vec::new(),
+            shared: None,
             location_removable: false,
             location_kept_by_t3_code: false,
         }

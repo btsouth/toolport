@@ -417,6 +417,13 @@ pub(super) fn client(client: &state::ClientView, page: &ClientPage) {
     let body = page_body(24);
     let info = gtk::Box::new(gtk::Orientation::Vertical, 8);
     info.append(&client_rows::status_badge(client));
+    let joined = client.shared().filter(|s| s.joined).map(|s| &s.with);
+    if let Some(carrier) = &joined {
+        let badge = formatted_message("Shared with {client}", &[("client", carrier)], &[]);
+        badge.remove_css_class("toolport-muted");
+        client_rows::style_badge(&badge, "info");
+        info.append(&badge);
+    }
     if let Some(detected) = &client.detected {
         info.append(&text(&detected.config_path, true));
     } else if let Some(profile) = &client.claude_profile {
@@ -440,7 +447,7 @@ pub(super) fn client(client: &state::ClientView, page: &ClientPage) {
             .unwrap_or(0) as u32,
     );
     bound_dropdown(&scope);
-    scope.set_sensitive(writable && !customized);
+    scope.set_sensitive(writable && !customized && joined.is_none());
     scope.update_property(&[gtk::accessible::Property::Label(&crate::i18n::tr("Access"))]);
     let selected_scope = Rc::new(RefCell::new(client.scope_id.clone()));
     let saved = selected_scope.clone();
@@ -454,7 +461,14 @@ pub(super) fn client(client: &state::ClientView, page: &ClientPage) {
     access_label.set_valign(gtk::Align::Center);
     actions.append(&access_label);
     actions.append(&scope);
-    if connected && !customized {
+    if let Some(carrier) = &joined {
+        actions.append(&formatted_message(
+            "Uses {client}'s access settings (they share one config file).",
+            &[("client", carrier)],
+            &[],
+        ));
+    }
+    if connected && !customized && joined.is_none() {
         let apply = l10n::button("Apply");
         apply.add_css_class("toolport-secondary-action");
         apply.set_sensitive(false);
@@ -483,28 +497,28 @@ pub(super) fn client(client: &state::ClientView, page: &ClientPage) {
         });
         actions.append(&apply);
     }
-    let action = l10n::button(if customized || client.legacy_bearer_argv {
+    let reset = joined.is_none() && (customized || client.legacy_bearer_argv);
+    let disconnect = connected || (customized && joined.is_some());
+    let action = l10n::button(if reset {
         client_reset_label(client)
-    } else if connected {
+    } else if disconnect {
         "Disconnect"
     } else {
         "Connect to Toolport"
     });
-    action.add_css_class(if connected {
+    action.add_css_class(if disconnect && !reset {
         "toolport-destructive"
     } else {
         "suggested-action"
     });
-    action.set_sensitive(
-        writable && (connected || customized || client.legacy_bearer_argv || client.app_present),
-    );
+    action.set_sensitive(writable && (disconnect || reset || client.app_present));
     let c = client.clone();
     let p = page.clone();
     let scope_for_connect = selected_scope.clone();
     action.connect_clicked(move |button| {
-        if customized || c.legacy_bearer_argv {
+        if reset {
             confirm_client_reset(&c, button.clone(), p.clone());
-        } else if connected {
+        } else if disconnect {
             confirm_client_disconnect(&c, button.clone(), p.clone());
         } else {
             let mut c = c.clone();
@@ -513,9 +527,7 @@ pub(super) fn client(client: &state::ClientView, page: &ClientPage) {
         }
     });
     actions.append(&action);
-    if (customized || client.legacy_bearer_argv)
-        && client.gateway_state != state::ClientGatewayState::Disconnected
-    {
+    if reset && client.gateway_state != state::ClientGatewayState::Disconnected {
         let disconnect = l10n::button("Disconnect");
         disconnect.add_css_class("toolport-destructive");
         disconnect.set_sensitive(writable);
@@ -671,11 +683,15 @@ fn discovery_picker(
         ],
     );
     mode.set_selected(discovery_picker_index(client.discovery_mode.as_deref()));
-    mode.set_sensitive(!client.config_error);
+    let joined = client.shared().is_some_and(|shared| shared.joined);
+    mode.set_sensitive(!client.config_error && !joined);
     mode.set_valign(gtk::Align::Start);
     mode.update_property(&[gtk::accessible::Property::Label(&crate::i18n::tr(
         "Discovery mode",
     ))]);
+    if joined {
+        return mode;
+    }
     let updating = Rc::new(std::cell::Cell::new(false));
     let persisted = Rc::new(std::cell::Cell::new(mode.selected()));
     let c = client.clone();
@@ -1513,6 +1529,320 @@ mod tests {
         app.register(gtk::gio::Cancellable::NONE).unwrap();
         app
     }
+
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn shared_client_details_track_carrier_access_and_translate_disconnect() {
+        crate::secrets::tests::with_isolated_vault(|| {
+            let _env = crate::clients::env_test_lock();
+            let home = crate::registry::conduit_dir().unwrap().join("home");
+            let _home = crate::clients::TestHome::set(&home);
+            let _xdg = crate::clients::EnvRestore::set("XDG_CONFIG_HOME", &home);
+            std::fs::create_dir_all(home.join("devin")).unwrap();
+            crate::i18n::set_language("en").unwrap();
+            let connect = crate::registry_controller::connect_client_stdio;
+            connect("windsurf", None, false).unwrap();
+            connect("devin-cli", None, false).unwrap();
+            let discovery = crate::registry_controller::set_client_discovery;
+            discovery("windsurf", Some("lazy")).unwrap();
+            discovery("devin-cli", Some("full")).unwrap();
+
+            let app = app();
+            let (_, servers, _) = build_content(&app, crate::approval_broker::start_native());
+            let page = ClientPage::new(&app, servers);
+            let window = adw::ApplicationWindow::builder()
+                .application(&app)
+                .content(&page.root)
+                .build();
+            let open = |id: &str| {
+                find_named(page.root.upcast_ref(), &format!("detail-open:{id}"))
+                    .unwrap()
+                    .downcast::<gtk::Button>()
+                    .unwrap()
+                    .emit_clicked();
+                page.details.stack.child_by_name("detail").unwrap()
+            };
+            let picker = |root: &gtk::Widget, index| {
+                widgets(root)
+                    .into_iter()
+                    .filter_map(|widget| widget.downcast::<gtk::DropDown>().ok())
+                    .nth(index)
+                    .unwrap()
+            };
+            let access = |root: &gtk::Widget| picker(root, 0);
+            let discovery_picker = |root: &gtk::Widget| picker(root, 1);
+            let button = |root: &gtk::Widget, label| {
+                widgets(root)
+                    .into_iter()
+                    .filter_map(|widget| widget.downcast::<gtk::Button>().ok())
+                    .find(|button| button.label().as_deref() == Some(label))
+            };
+            let message_dialog = || {
+                #[allow(deprecated)]
+                gtk::Window::list_toplevels()
+                    .into_iter()
+                    .filter_map(|window| window.downcast::<adw::MessageDialog>().ok())
+                    .find(|dialog| dialog.is_visible())
+                    .unwrap()
+            };
+            let disconnect = |detail: &gtk::Widget| {
+                assert_eq!(
+                    widgets(detail)
+                        .iter()
+                        .filter_map(|widget| widget.downcast_ref::<gtk::Button>())
+                        .filter(|button| button.label().as_deref() == Some("Disconnect"))
+                        .count(),
+                    1
+                );
+                let action = button(detail, "Disconnect").unwrap();
+                assert!(action.is_sensitive());
+                assert!(action.has_css_class("toolport-destructive"));
+                action.emit_clicked();
+                message_dialog()
+            };
+            let scan = || page.render(state::detect_client_views().unwrap());
+            scan();
+            window.present();
+            let detail = open("devin-cli");
+            let badge = widgets(&detail)
+                .into_iter()
+                .find_map(|widget| {
+                    widget
+                        .downcast::<gtk::Label>()
+                        .ok()
+                        .filter(|label| label.text() == "Shared with Devin Desktop (Cascade)")
+                })
+                .unwrap();
+            assert!(badge.has_css_class("toolport-badge"));
+            assert!(badge.has_css_class("info"));
+            assert!(!access(&detail).is_sensitive());
+            assert_eq!(access(&detail).selected(), 0);
+            assert!(!discovery_picker(&detail).is_sensitive());
+            assert_eq!(discovery_picker(&detail).selected(), 1);
+            let notify =
+                gtk::glib::subclass::SignalId::lookup("notify", gtk::DropDown::static_type())
+                    .unwrap();
+            let has_discovery_writer = |root: &gtk::Widget| {
+                gtk::glib::signal::signal_has_handler_pending(
+                    &discovery_picker(root),
+                    notify,
+                    Some(gtk::glib::Quark::from_str("selected")),
+                    false,
+                )
+            };
+            assert!(!has_discovery_writer(&detail));
+
+            let updated =
+                connect("windsurf", Some(crate::registry::ALL_ENABLED_ACCESS), false).unwrap();
+            discovery("windsurf", Some("grouped")).unwrap();
+            assert_eq!(
+                updated.registry.client_scopes.get("windsurf"),
+                Some(&updated.registry.all_access_id())
+            );
+            let snapshot = state::detect_client_views().unwrap();
+            let joined = snapshot
+                .clients
+                .iter()
+                .find(|c| c.id == "devin-cli")
+                .unwrap();
+            assert_eq!(
+                joined.scope_id.as_deref(),
+                Some(crate::registry::ALL_ENABLED_ACCESS),
+                "carrier scopes: {:?}, shared entry: {:?}",
+                updated.registry.client_scopes,
+                joined.detected.as_ref().and_then(|d| d.shared.as_ref())
+            );
+            for (id, editable) in [("windsurf", true), ("devin-cli", false)] {
+                let row_client = snapshot.clients.iter().find(|c| c.id == id).unwrap();
+                let row =
+                    client_rows::client_row(row_client, page.clone(), client_rows::RowStyle::Line);
+                let menus = widgets(row.upcast_ref())
+                    .into_iter()
+                    .filter_map(|widget| widget.downcast::<gtk::MenuButton>().ok())
+                    .collect::<Vec<_>>();
+                let [scope, actions] = menus.as_slice() else {
+                    panic!("expected an Access menu and an actions menu for {id}")
+                };
+                assert_eq!(scope.is_sensitive(), editable);
+                let grouped = widgets(actions.popover().unwrap().upcast_ref())
+                    .into_iter()
+                    .filter_map(|widget| widget.downcast::<gtk::Button>().ok())
+                    .find(|action| {
+                        action
+                            .child()
+                            .and_downcast::<gtk::Box>()
+                            .and_then(|row| row.first_child())
+                            .and_downcast::<gtk::Label>()
+                            .is_some_and(|label| label.text() == "Grouped search")
+                    })
+                    .unwrap();
+                assert_eq!(grouped.is_sensitive(), editable);
+                let mut legacy = row_client.clone();
+                legacy.legacy_bearer_argv = true;
+                let row =
+                    client_rows::client_row(&legacy, page.clone(), client_rows::RowStyle::Line);
+                assert_eq!(
+                    button(row.upcast_ref(), "Review migration to stdio").is_some(),
+                    editable,
+                );
+            }
+            page.render(snapshot);
+            let detail = page.details.stack.child_by_name("detail").unwrap();
+            assert!(!discovery_picker(&detail).is_sensitive());
+            assert_eq!(discovery_picker(&detail).selected(), 2);
+            let picker = access(&detail);
+            assert!(!picker.is_sensitive());
+            assert_eq!(
+                picker
+                    .selected_item()
+                    .and_downcast::<gtk::StringObject>()
+                    .unwrap()
+                    .string(),
+                "All enabled servers"
+            );
+            crate::registry::update(|registry| {
+                let scope = registry.default_access_id();
+                registry.set_client_scope("windsurf", Some(&scope));
+                Ok(())
+            })
+            .unwrap();
+            scan();
+            let detail = page.details.stack.child_by_name("detail").unwrap();
+            assert_eq!(access(&detail).selected(), 0);
+            let dialog = disconnect(&detail);
+            assert_eq!(
+                dialog.body(),
+                "This removes Devin Local / CLI from the shared Toolport connection. The config file and Devin Desktop (Cascade)'s setup stay as they are.",
+            );
+            dialog.response("cancel");
+
+            let detail = open("windsurf");
+            assert!(access(&detail).is_sensitive());
+            assert!(discovery_picker(&detail).is_sensitive());
+            assert_eq!(discovery_picker(&detail).selected(), 2);
+            assert!(has_discovery_writer(&detail));
+            let file = home.join("devin/mcp_config.json");
+            let mut root: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+            root["mcpServers"]["toolport"]["env"]["USER_ADDED"] = "keep me".into();
+            std::fs::write(&file, root.to_string()).unwrap();
+            let snapshot = state::detect_client_views().unwrap();
+            let customized = snapshot
+                .clients
+                .iter()
+                .find(|c| c.id == "windsurf")
+                .unwrap()
+                .gateway_state;
+            assert_eq!(customized, state::ClientGatewayState::Customized);
+            page.render(snapshot);
+            let joined = open("devin-cli");
+            assert!(button(&joined, "Reset to default").is_none());
+            let joined_dialog = disconnect(&joined);
+            assert!(joined_dialog
+                .body()
+                .contains("from the shared Toolport connection"));
+            joined_dialog.response("cancel");
+            let detail = open("windsurf");
+            let reset = button(&detail, "Reset to default").unwrap();
+            assert!(reset.is_sensitive());
+            assert!(reset.has_css_class("suggested-action"));
+            reset.emit_clicked();
+            let reset_dialog = message_dialog();
+            assert_eq!(
+                reset_dialog.heading().as_deref(),
+                Some("Reset Devin Desktop (Cascade) to the default Toolport gateway?"),
+            );
+            reset_dialog.response("cancel");
+            let dialog = disconnect(&detail);
+            let english = dialog.body();
+            assert!(
+                english.contains("Toolport stays in it for Devin Local / CLI"),
+                "{english}"
+            );
+            crate::i18n::set_language("fr").unwrap();
+            l10n::refresh_bindings();
+            let french = dialog.body();
+            assert_ne!(french, english);
+            assert!(
+                french.contains("Devin Local / CLI") && french.contains("Devin Desktop (Cascade)"),
+                "{french}"
+            );
+            dialog.response("cancel");
+            crate::i18n::set_language("en").unwrap();
+            l10n::refresh_bindings();
+
+            crate::registry_controller::disconnect_client("devin-cli").unwrap();
+            // The review worker has its own scratch client paths in unit tests.
+            // Check the refusal on this thread, where the shared fixture is set.
+            let refusal =
+                crate::registry_controller::preview_client_setup("devin-cli").unwrap_err();
+            assert!(refusal.contains("Disconnect or reconnect Devin Desktop (Cascade) first."));
+            scan();
+            let detail = open("devin-cli");
+            button(&detail, "Connect to Toolport")
+                .unwrap()
+                .emit_clicked();
+            let expired = Rc::new(std::cell::Cell::new(false));
+            let flag = expired.clone();
+            let timeout =
+                gtk::glib::timeout_add_local_once(std::time::Duration::from_secs(5), move || {
+                    flag.set(true)
+                });
+            let context = gtk::glib::MainContext::default();
+            let review = loop {
+                if let Some(review) = gtk::Window::list_toplevels()
+                    .into_iter()
+                    .filter_map(|widget| widget.downcast::<gtk::Window>().ok())
+                    .find(|dialog| {
+                        dialog.is_visible()
+                            && matches!(
+                                dialog.title().as_deref(),
+                                Some(
+                                    "Review and connect Devin Local / CLI"
+                                        | "Connect Devin Local / CLI"
+                                )
+                            )
+                    })
+                {
+                    break Some(review);
+                }
+                if expired.get() {
+                    break None;
+                }
+                context.iteration(true);
+            };
+            if !expired.get() {
+                timeout.remove();
+            }
+            let review = review.expect("Connect should open the setup review");
+            assert_eq!(std::fs::read_to_string(file).unwrap(), root.to_string());
+            review.close();
+
+            let mut unavailable = fixture_client("codex@work");
+            unavailable.app_present = false;
+            client(&unavailable, &page);
+            let detail = page.details.stack.child_by_name("detail").unwrap();
+            let connect = button(&detail, "Connect to Toolport").unwrap();
+            assert!(!connect.is_sensitive());
+            assert!(connect.has_css_class("suggested-action"));
+            assert!(button(&detail, "Disconnect").is_none());
+            unavailable.gateway_state = state::ClientGatewayState::Customized;
+            client(&unavailable, &page);
+            let detail = page.details.stack.child_by_name("detail").unwrap();
+            assert!(button(&detail, "Reset to default").unwrap().is_sensitive());
+            unavailable.gateway_state = state::ClientGatewayState::Connected;
+            client(&unavailable, &page);
+            let detail = page.details.stack.child_by_name("detail").unwrap();
+            assert!(button(&detail, "Disconnect").unwrap().is_sensitive());
+            unavailable.config_error = true;
+            client(&unavailable, &page);
+            let detail = page.details.stack.child_by_name("detail").unwrap();
+            assert!(!button(&detail, "Disconnect").unwrap().is_sensitive());
+            assert!(!discovery_picker(&detail).is_sensitive());
+            window.close();
+        });
+    }
+
     /// A T3 Code home T3 Code still lists shows Remove location disabled with why, in its
     /// row and in its details, instead of hiding it or failing after a click.
     #[test]
@@ -2721,6 +3051,7 @@ mod tests {
                         .then(|| "Synthetic unreadable config".into()),
                     claude_profile: None,
                     t3_code: Vec::new(),
+                    shared: None,
                 },
             ));
             if let Some(detected) = selected.detected.as_mut() {

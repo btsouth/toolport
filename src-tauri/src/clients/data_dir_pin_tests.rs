@@ -94,6 +94,7 @@ fn only_a_pin_this_toolport_wrote_is_rewritten() {
         url: None,
         updated_at: 0,
         codex_settings: Vec::new(),
+        config_path: None,
         unknown_fields: Default::default(),
     };
     let old = wrote("/old/Conduit");

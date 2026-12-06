@@ -174,6 +174,7 @@ pub(super) fn relocate(
     };
     let target = resolved_definition_path(&def)?;
     for (legacy, server) in stale_files(&def, &target, managed)? {
+        let _path = shared::lock(&target)?;
         // A Shared HTTP entry carries an endpoint, args and a bearer the stdio
         // repair cannot rebuild. It stays exactly as it is, whatever the new file
         // holds, until the user reconnects the client.
@@ -324,7 +325,15 @@ pub(super) fn relocate_all(
                     eprintln!("{msg}");
                     crate::gatewaylog::append(&msg);
                 }
-                if let Some(entry) = moved.managed {
+                let joined = if moved.managed.is_none() && !moved.cleaned.is_empty() {
+                    shared::join_relocated(id, managed).unwrap_or_else(|error| {
+                        outcome.failed.push((id.to_string(), error));
+                        None
+                    })
+                } else {
+                    None
+                };
+                if let Some(entry) = moved.managed.or(joined) {
                     outcome.repointed.push((id.to_string(), entry));
                 }
             }

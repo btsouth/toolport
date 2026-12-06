@@ -1665,8 +1665,10 @@ pub(super) fn connect_step(
         let id = client_id.clone();
         let flag = step.keyring_quiet.clone();
         let quiet = quiet_try(&flag, step.retried);
+        let preview_profile = profile.clone();
         let preview = gtk::gio::spawn_blocking(move || {
-            let review = crate::registry_controller::preview_step(&id, quiet);
+            let review =
+                crate::registry_controller::preview_step(&id, preview_profile.as_deref(), quiet);
             if let Err(error) = &review {
                 note_keyring(&flag, error);
             }
@@ -1686,6 +1688,10 @@ pub(super) fn connect_step(
                         ("value1", &preview.backup_dir.to_string()),
                     ],
                 );
+                let disclosure = match &preview.shared_notice {
+                    Some(shared) => format!("{shared}\n{disclosure}"),
+                    None => disclosure,
+                };
                 let notice = gateway_settings_notice(&client_name, &preview.gateway_settings);
                 // The step's first connect follows the batch's keyring flag; a Retry the
                 // user chooses may ask.
