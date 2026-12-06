@@ -1101,9 +1101,17 @@ fn serve_concurrent(cfg: Config, state: State) {
                 let resp = handle(&cfg, &mut state, &req, &mut pre);
                 (resp, state.grown && !was_grown)
             };
+            {
+                let mut out = out.lock().unwrap_or_else(|e| e.into_inner());
+                for note in &pre {
+                    let _ = writeln!(out, "{note}");
+                }
+                let _ = out.flush();
+            }
+            wait_for_progress_release(&pre);
             let mut out = out.lock().unwrap_or_else(|e| e.into_inner());
             let mut write_error = None;
-            for message in pre.iter().chain(resp.as_ref()) {
+            for message in resp.iter() {
                 if let Err(error) = writeln!(out, "{message}") {
                     write_error = Some(error.to_string());
                 }
@@ -1128,6 +1136,22 @@ fn serve_concurrent(cfg: Config, state: State) {
                 );
             }
         });
+    }
+}
+
+fn wait_for_progress_release(pre: &[Value]) {
+    if !pre
+        .iter()
+        .any(|note| note.get("method").and_then(Value::as_str) == Some("notifications/progress"))
+    {
+        return;
+    }
+    let Ok(addr) = std::env::var("MOCK_MCP_PROGRESS_RELEASE_ADDR") else {
+        return;
+    };
+    if let Ok(mut stream) = std::net::TcpStream::connect(addr) {
+        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(30)));
+        let _ = std::io::Read::read(&mut stream, &mut [0u8; 1]);
     }
 }
 
@@ -1264,6 +1288,7 @@ fn serve_stdio() {
                 }
             }
             let _ = out.flush();
+            wait_for_progress_release(&pre);
         }
         if let Some(resp) = resp {
             if writeln!(out, "{resp}").is_err() {

@@ -138,7 +138,7 @@ impl Gateway {
     /// that arrived first.
     fn wait(&mut self, id: u64) -> (Value, Vec<Value>) {
         let deadline = Instant::now() + Duration::from_secs(75);
-        let mut others = Vec::new();
+        let mut others: Vec<Value> = Vec::new();
         loop {
             let reply = self
                 .replies
@@ -664,36 +664,42 @@ fn hostile_listing_entries_are_withheld_in_block_mode() {
 /// A progress message is downstream text a host can show the model.
 #[test]
 fn hostile_progress_message_is_withheld_in_block_mode() {
+    let release = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let release_addr = release.local_addr().unwrap().to_string();
     let mut gateway = Gateway::start(
         |reg| {
             block_mode(reg);
             mock_env(reg, "MOCK_MCP_PROGRESS_TEXT", HOSTILE);
+            mock_env(reg, "MOCK_MCP_PROGRESS_RELEASE_ADDR", &release_addr);
         },
         0,
         None,
         false,
     );
-    let (reply, mut others) = gateway.request_collect(
+    let id = gateway.send(
         "tools/call",
         json!({ "name": "toolport_call_tool", "arguments": { "name": "s__progress_ping", "arguments": {} },
                 "_meta": { "progressToken": "p1" } }),
     );
-    assert!(reply["result"].is_object(), "{reply}");
-    // Stdio progress is written by its own hand-off thread (SOU-474), so it can
-    // reach the client just after the reply. Keep reading until it shows up.
-    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut others: Vec<Value> = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(75);
     while !others
         .iter()
         .any(|v| v["method"] == "notifications/progress")
     {
-        match gateway
+        let line = gateway
             .replies
             .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-        {
-            Ok(line) => others.push(line),
-            Err(_) => break,
+            .expect("gateway must relay notifications/progress while tools/call is open");
+        if line["id"] == id {
+            panic!("gateway replied before progress notification arrived: {line}");
         }
+        others.push(line);
     }
+    drop(release.accept().expect("release mock progress hold"));
+    let (reply, mut tail) = gateway.wait(id);
+    others.append(&mut tail);
+    assert!(reply["result"].is_object(), "{reply}");
     let notes: Vec<&Value> = others
         .iter()
         .filter(|v| v["method"] == "notifications/progress")
