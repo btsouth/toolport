@@ -9538,6 +9538,14 @@ API_KEY = "synthetic-first-origin"
             .insert("futureField".into(), serde_json::json!({"kept": true}));
         registry.servers.push(existing);
 
+        let before = registry.servers[0].clone();
+        let error =
+            apply_update_server_fields(&mut registry, "one", fields("Remote", "http")).unwrap_err();
+        assert!(error.contains("TOKEN"));
+        assert_eq!(registry.servers[0], before);
+
+        let bearer = crate::secrets::HTTP_AUTH_KEY;
+        registry.servers[0].env[0].key = bearer.into();
         apply_update_server_fields(&mut registry, "one", fields("Remote", "http")).unwrap();
         let updated = &registry.servers[0];
         assert_eq!(updated.name, "Remote");
@@ -9545,7 +9553,7 @@ API_KEY = "synthetic-first-origin"
         assert!(updated.command.is_none());
         assert!(updated.args.is_empty());
         assert!(updated.cwd.is_none());
-        assert_eq!(updated.env[0].key, "TOKEN");
+        assert_eq!(updated.env[0].key, bearer);
         assert_eq!(updated.disabled_tools, ["dangerous"]);
         assert_eq!(updated.unknown_fields["futureField"]["kept"], true);
     }
