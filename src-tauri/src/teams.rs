@@ -500,6 +500,11 @@ fn fetch_config_mode(
     match request.call().retain_status_body() {
         Ok(resp) => {
             let resp = require_no_redirect(resp)?;
+            let etag = resp
+                .headers()
+                .get("etag")
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_string);
             let v: Value = resp
                 .into_body()
                 .with_config()
@@ -513,11 +518,64 @@ fn fetch_config_mode(
             if !config.is_object() || !config.get("servers").map(Value::is_array).unwrap_or(false) {
                 return Err("team server returned a config without a server list".into());
             }
+            if personal {
+                *PERSONAL_ETAG
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                    etag.map(|etag| (format!("{}|{team_id}", base(server_url)), etag));
+            }
             Ok((version, config))
         }
         // Older self-hosted servers can have no config row until the first push. Version zero
         // is the optimistic-concurrency baseline used by current servers for that empty state.
         Err(crate::http_client::Error::Status(404, _)) => Ok((0, json!({ "servers": [] }))),
+        Err(e) => Err(stringify(e)),
+    }
+}
+
+/// The ETag of the last personal config this process fetched, keyed by service
+/// and account. The background wait asks the service to hold its request until
+/// the config no longer matches it.
+static PERSONAL_ETAG: std::sync::Mutex<Option<(String, String)>> = std::sync::Mutex::new(None);
+
+fn personal_etag(server_url: &str, team_id: &str) -> Option<String> {
+    let key = format!("{}|{team_id}", base(server_url));
+    PERSONAL_ETAG
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_ref()
+        .filter(|(k, _)| *k == key)
+        .map(|(_, etag)| etag.clone())
+}
+
+/// Long poll the personal config. The service holds the request until the config
+/// differs from `etag` or `wait_secs` pass, and runs the same device and account
+/// checks as a fetch. `Ok(true)` means the config changed, `Ok(false)` that it
+/// did not (or that the service has no config yet).
+fn wait_personal_config(
+    server_url: &str,
+    team_id: &str,
+    token: &str,
+    etag: Option<&str>,
+    wait_secs: u64,
+) -> Result<bool, String> {
+    require_secure_team_url(server_url)?;
+    let url = format!(
+        "{}/teams/{}/config?manage=1&wait={wait_secs}",
+        base(server_url),
+        team_id
+    );
+    let mut request = agent_with_timeout(server_url, wait_secs + 10)
+        .get(&url)
+        .set_header("authorization", &format!("Bearer {token}"))
+        .set_header("x-toolport-personal-sync", "1");
+    if let Some(etag) = etag {
+        request = request.set_header("if-none-match", etag);
+    }
+    match request.call().retain_status_body() {
+        Ok(resp) if resp.status().as_u16() == 304 => Ok(false),
+        Ok(resp) => require_no_redirect(resp).map(|_| true),
+        Err(crate::http_client::Error::Status(304 | 404, _)) => Ok(false),
         Err(e) => Err(stringify(e)),
     }
 }
@@ -1368,7 +1426,7 @@ pub enum SyncResult {
 }
 
 pub fn sync_now() -> Result<SyncResult, String> {
-    let result = sync_recorded(0);
+    let result = sync_recorded(0, true);
     crate::personal_sync::record_error(result.as_ref().err().map(String::as_str));
     result
 }
@@ -1378,7 +1436,7 @@ pub fn sync_now() -> Result<SyncResult, String> {
 /// edit enforces in about a second. The membership heartbeat still runs first each cycle,
 /// so removal and role changes are caught at least once per cycle. The caller loops.
 pub fn sync_wait(wait_secs: u64) -> Result<SyncResult, String> {
-    let result = sync_recorded(wait_secs);
+    let result = sync_recorded(wait_secs, true);
     crate::personal_sync::record_error(result.as_ref().err().map(String::as_str));
     result
 }
@@ -1398,12 +1456,244 @@ pub fn background_sync(wait_secs: u64) -> Option<Result<SyncResult, String>> {
 /// it is made without asking; one that failed because the keyring locked
 /// meanwhile is a skipped step, not an error.
 fn background_sync_step(wait_secs: u64) -> Option<Result<SyncResult, String>> {
-    let result = crate::secrets::without_prompts(|| sync_recorded(wait_secs));
+    background_step_with(&Pace::background(wait_secs))
+}
+
+fn background_step_with(pace: &Pace) -> Option<Result<SyncResult, String>> {
+    let result = crate::secrets::without_prompts(|| background_round(pace));
     if result.is_err() && crate::secrets::store_would_prompt() {
         return None;
     }
     crate::personal_sync::record_error(result.as_ref().err().map(String::as_str));
     Some(result)
+}
+
+/// How often an idle background sync repeats the membership, account status,
+/// activation and usage requests. They also run on the first sync of a
+/// connection, after any failed sync, and the activation and usage reports
+/// after a config change. The service reports a device it has not heard from in
+/// five minutes as out of contact, so this stays well under that.
+const BACKGROUND_EXTRAS_MS: i64 = 2 * 60 * 1000;
+
+/// Timing of one background step. Tests shorten it; the shells use
+/// [`Pace::background`].
+struct Pace {
+    /// How long the service may hold a long poll.
+    wait: std::time::Duration,
+    /// How often a personal wait checks this machine for a new edit.
+    tick: std::time::Duration,
+    extras_every_ms: i64,
+}
+
+impl Pace {
+    fn background(wait_secs: u64) -> Self {
+        Self {
+            wait: std::time::Duration::from_secs(wait_secs),
+            tick: std::time::Duration::from_millis(500),
+            extras_every_ms: BACKGROUND_EXTRAS_MS,
+        }
+    }
+    fn wait_secs(&self) -> u64 {
+        self.wait.as_secs()
+    }
+}
+
+/// What the background loop knows about the current connection between steps.
+#[derive(Default)]
+struct BackgroundState {
+    connection: (String, String, String),
+    extras_at: Option<i64>,
+    failed: bool,
+    /// Personal edits that were ready to publish when the last full sync began.
+    handed_off: BTreeMap<String, crate::personal_sync::Mutation>,
+}
+
+static BACKGROUND: std::sync::Mutex<Option<BackgroundState>> = std::sync::Mutex::new(None);
+
+fn connection_identity(conn: &TeamConnection) -> (String, String, String) {
+    (
+        conn.server_url.clone(),
+        conn.team_id.clone(),
+        conn.reporting_device_id.clone(),
+    )
+}
+
+fn with_background<T>(conn: &TeamConnection, f: impl FnOnce(&mut BackgroundState) -> T) -> T {
+    let mut guard = BACKGROUND
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let identity = connection_identity(conn);
+    if guard.as_ref().is_none_or(|s| s.connection != identity) {
+        *guard = Some(BackgroundState {
+            connection: identity,
+            ..Default::default()
+        });
+    }
+    f(guard.as_mut().expect("set above"))
+}
+
+/// Personal edits old enough to publish. A newer edit to the same server is a
+/// different mutation, so it counts as new even under a known id.
+fn ready_edits(reg: &Registry, now: i64) -> BTreeMap<String, crate::personal_sync::Mutation> {
+    crate::personal_sync::state(reg)
+        .map(|st| st.pending)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|(_, m)| now - m.at >= crate::personal_sync::PUBLISH_SETTLE_MS)
+        .collect()
+}
+
+enum Wake {
+    /// Nothing changed here or on the service during the wait.
+    Quiet,
+    /// Something changed, or the wait failed; run a full sync now.
+    Changed { failed: bool },
+}
+
+/// Watch for a local edit to publish while a long poll waits for a remote
+/// change. A personal sync has no long poll of its own, so without this the
+/// loop ran a full sync every few seconds. The long poll runs on its own
+/// thread so a local edit does not wait for it to return; an abandoned poll
+/// ends on its own when the service answers it.
+fn wait_for_personal_change(conn: &TeamConnection, token: &str, pace: &Pace) -> Wake {
+    let started = std::time::Instant::now();
+    let deadline = started + pace.wait;
+    let (tx, rx) = std::sync::mpsc::channel();
+    {
+        let (server_url, team_id, token) = (
+            conn.server_url.clone(),
+            conn.team_id.clone(),
+            token.to_string(),
+        );
+        let etag = personal_etag(&server_url, &team_id);
+        let wait_secs = pace.wait_secs().max(1);
+        std::thread::spawn(move || {
+            let _ = tx.send(wait_personal_config(
+                &server_url,
+                &team_id,
+                &token,
+                etag.as_deref(),
+                wait_secs,
+            ));
+        });
+    }
+    let registry_path = crate::registry::resolved_path();
+    let stamp = |path: &Option<std::path::PathBuf>| {
+        path.as_ref()
+            .and_then(|p| std::fs::metadata(p).ok())
+            .map(|m| (m.modified().ok(), m.len()))
+    };
+    let mut seen_stamp = None;
+    let mut edits = BTreeMap::new();
+    let mut polling = true;
+    loop {
+        let current = stamp(&registry_path);
+        if seen_stamp.as_ref() != Some(&current) {
+            seen_stamp = Some(current);
+            match crate::registry::load() {
+                Ok(reg)
+                    if crate::personal_sync::is_personal(&reg)
+                        && reg.team.as_ref().is_some_and(|t| {
+                            connection_identity(t) == connection_identity(conn)
+                        }) =>
+                {
+                    edits = crate::personal_sync::state(&reg)
+                        .map(|st| st.pending)
+                        .unwrap_or_default();
+                }
+                // Signed out, switched account or no longer personal.
+                _ => return Wake::Changed { failed: false },
+            }
+        }
+        let now = now_ms();
+        let handed_off = with_background(conn, |s| s.handed_off.clone());
+        if edits.iter().any(|(id, m)| {
+            now - m.at >= crate::personal_sync::PUBLISH_SETTLE_MS && handed_off.get(id) != Some(m)
+        }) {
+            return Wake::Changed { failed: false };
+        }
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if !polling && left.is_zero() {
+            return Wake::Quiet;
+        }
+        let tick = if polling {
+            pace.tick
+        } else {
+            pace.tick.min(left)
+        };
+        if polling {
+            match rx.recv_timeout(tick) {
+                Ok(Ok(true)) => return Wake::Changed { failed: false },
+                Ok(Err(_)) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    return Wake::Changed { failed: true }
+                }
+                // Unchanged. An older service answers at once instead of
+                // holding the request; keep watching for local edits until
+                // the wait would have ended.
+                Ok(Ok(false)) => polling = false,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            }
+        } else {
+            std::thread::sleep(tick);
+        }
+    }
+}
+
+/// One background step. A team member's sync waits on the service itself. A
+/// personal sync first waits here for a local edit or a remote change and runs
+/// the full sync only when there is one, or when its periodic checks are due.
+fn background_round(pace: &Pace) -> Result<SyncResult, String> {
+    let reg = crate::registry::load()?;
+    let conn = reg.team.clone().ok_or("not connected to a team")?;
+    let personal = crate::personal_sync::is_personal(&reg);
+    let now = now_ms();
+    let mut extras = with_background(&conn, |s| {
+        s.failed
+            || s.extras_at
+                .is_none_or(|at| now.saturating_sub(at) >= pace.extras_every_ms)
+    });
+    if personal && !extras {
+        let token =
+            load_token()?.ok_or("Sync sign-in is missing from this machine. Sign in again.")?;
+        match wait_for_personal_change(&conn, &token, pace) {
+            Wake::Quiet => {
+                crate::team_sync_status::record(&conn, Ok(()))?;
+                crate::personal_sync::note_synced(&conn)?;
+                return Ok(SyncResult::Ok {
+                    role: conn.role.clone(),
+                    role_changed: false,
+                    applied: None,
+                });
+            }
+            Wake::Changed { failed } => extras = failed,
+        }
+    }
+    if personal {
+        let fresh = crate::registry::load()?;
+        // Signed out or switched accounts while waiting: the next step starts over.
+        if !fresh
+            .team
+            .as_ref()
+            .is_some_and(|t| connection_identity(t) == connection_identity(&conn))
+        {
+            return Ok(SyncResult::Ok {
+                role: conn.role.clone(),
+                role_changed: false,
+                applied: None,
+            });
+        }
+        let ready = ready_edits(&fresh, now_ms());
+        with_background(&conn, |s| s.handed_off = ready);
+    }
+    let started = now_ms();
+    let result = sync_recorded(pace.wait_secs(), extras);
+    with_background(&conn, |s| {
+        s.failed = result.is_err();
+        if extras && result.is_ok() {
+            s.extras_at = Some(started);
+        }
+    });
+    result
 }
 
 /// Bounded retry pacing for native lifecycle owners; independent of window visibility.
@@ -1453,7 +1743,9 @@ pub fn retry_delay_seconds(failures: u32) -> u64 {
 
 static SYNC_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-fn sync_recorded(wait_secs: u64) -> Result<SyncResult, String> {
+/// `extras` runs the membership and account status checks and the activation
+/// and usage reports; a background step skips them between their intervals.
+fn sync_recorded(wait_secs: u64, extras: bool) -> Result<SyncResult, String> {
     let _sync = SYNC_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1469,7 +1761,7 @@ fn sync_recorded(wait_secs: u64) -> Result<SyncResult, String> {
         Ok(())
     })?;
     let conn = crate::registry::load()?.team;
-    let result = sync_inner(wait_secs);
+    let result = sync_inner(wait_secs, extras);
     if let Some(conn) = conn {
         // The status receipt is private local metadata. Keep the network failure
         // visible even if its receipt cannot be saved.
@@ -1490,13 +1782,40 @@ fn sync_recorded(wait_secs: u64) -> Result<SyncResult, String> {
     result
 }
 
-fn sync_inner(wait_secs: u64) -> Result<SyncResult, String> {
+fn sync_inner(wait_secs: u64, extras: bool) -> Result<SyncResult, String> {
     // Snapshot only what the network calls need; do NOT hold this copy to save later.
     let conn = {
         let reg = crate::registry::load()?;
         reg.team.clone().ok_or("not connected to a team")?
     };
     let token = load_token()?.ok_or("Sync sign-in is missing from this machine. Sign in again.")?;
+
+    // Between their intervals a background sync keeps the last known membership and
+    // account status. Removal, a revoked device and a lost active device still fail the
+    // config request itself, and the next sync after any failure runs these checks.
+    if !extras {
+        let fresh = crate::registry::load()?;
+        if !fresh.team.as_ref().is_some_and(|t| {
+            t.team_id == conn.team_id
+                && t.server_url == conn.server_url
+                && t.reporting_device_id == conn.reporting_device_id
+        }) {
+            return Ok(SyncResult::Ok {
+                role: conn.role.clone(),
+                role_changed: false,
+                applied: None,
+            });
+        }
+        return sync_config(
+            conn.role.clone(),
+            false,
+            &conn,
+            &token,
+            fresh,
+            wait_secs,
+            false,
+        );
+    }
 
     // Membership heartbeat first. This catches two things a config pull can't: removal
     // (a config pull would just error on the now-invalid token, indistinguishable from a
@@ -1563,18 +1882,47 @@ fn sync_inner(wait_secs: u64) -> Result<SyncResult, String> {
             return Err(status["reason"].as_str().unwrap_or("Sync is unavailable on this device. Open Your account to choose your active device.").into());
         }
     }
+    sync_config(role, role_changed, &conn, &token, fresh, wait_secs, true)
+}
+
+/// The config half of a sync, after membership and account status. `report`
+/// sends the activation and usage reports even when no config changed.
+fn sync_config(
+    role: String,
+    role_changed: bool,
+    conn: &TeamConnection,
+    token: &str,
+    fresh: Registry,
+    wait_secs: u64,
+    report: bool,
+) -> Result<SyncResult, String> {
+    let (team_name, account_linked) = fresh
+        .team
+        .as_ref()
+        .map(|t| (t.team_name.clone(), t.account_linked))
+        .unwrap_or_default();
     if crate::personal_sync::is_personal(&fresh) {
         let personal = fresh.team.as_ref().ok_or("Sign in to sync first")?;
-        let result = crate::personal_sync::sync(personal, &token)?;
-        report_activation(personal, &token)?;
-        report_usage(personal, &token)?;
+        let result = crate::personal_sync::sync(personal, token)?;
+        if report
+            || matches!(
+                result,
+                SyncResult::Ok {
+                    applied: Some(_),
+                    ..
+                }
+            )
+        {
+            report_activation(personal, token)?;
+            report_usage(personal, token)?;
+        }
         return Ok(result);
     }
 
     let pulled = pull_config(
         &conn.server_url,
         &conn.team_id,
-        &token,
+        token,
         conn.last_version,
         fresh.team.as_ref().and_then(|t| t.last_etag.as_deref()),
         wait_secs,
@@ -1583,7 +1931,7 @@ fn sync_inner(wait_secs: u64) -> Result<SyncResult, String> {
     let since = member_review(&crate::registry::load()?)?.accepted_version;
     let labels = match pulled.as_ref() {
         Some((version, _, _)) => {
-            fetch_change_labels(&conn, &token, since, *version).unwrap_or_default()
+            fetch_change_labels(conn, token, since, *version).unwrap_or_default()
         }
         None => vec![],
     };
@@ -1650,17 +1998,21 @@ fn sync_inner(wait_secs: u64) -> Result<SyncResult, String> {
     // Best-effort showback after the config work: report today's/yesterday's per-server
     // usage rollup to the team server. Network failures retry next cycle;
     // local state-save failures must be visible after the config was applied.
-    check_state(report_activation(&conn, &token));
-    check_state(report_usage(&conn, &token));
+    // These run on the periodic checks and whenever a new config landed, so the service
+    // learns the applied version promptly without a report on every long poll.
+    if report || applied.is_some() {
+        check_state(report_activation(conn, token));
+        check_state(report_usage(conn, token));
+    }
     // Report each installed client's instructions coverage (spec W5), every cycle, deduped so an
     // unchanged receipt isn't re-sent. Independent of the config change above, so a client
     // installed after the last edit is reflected as soon as it appears.
-    check_state(report_instructions_status(&conn, &token));
+    check_state(report_instructions_status(conn, token));
     // Report as-enforced screening-policy flags (SOU-339) so the org can prove cooperative
     // enforcement took effect on this machine. Deduped like the instructions receipt.
-    check_state(report_policy_status(&conn, &token));
+    check_state(report_policy_status(conn, token));
     // Opt-in per-call audit export (SOU-171): tool name/ts/duration/ok/argsHash only.
-    check_state(report_call_events(&conn, &token));
+    check_state(report_call_events(conn, token));
     if !state_errors.is_empty() {
         crate::daemon::add_status_note(
             "Team config applied, but some Teams state was not saved. Retry sync.",
@@ -11105,5 +11457,452 @@ mod secret_reference_sync_tests {
             .unknown_fields
             .insert("source".into(), json!({"ref":"op://v/other/key"}));
         assert_ne!(consent_fingerprint(&a), consent_fingerprint(&b));
+    }
+}
+
+/// Background sync cadence against a fixture service that counts requests.
+#[cfg(test)]
+mod background_pace_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Condvar, Mutex};
+    use std::time::{Duration, Instant};
+
+    const TEAM: &str = "solo";
+    const DEVICE: &str = "0123456789abcdef0123456789abcdef";
+
+    struct Service {
+        version: i64,
+        config: Value,
+        requests: Vec<String>,
+        device_ok: bool,
+        personal: bool,
+    }
+
+    struct Fixture {
+        url: String,
+        shared: Arc<(Mutex<Service>, Condvar)>,
+        stop: Arc<AtomicBool>,
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            self.shared.1.notify_all();
+        }
+    }
+
+    fn etag(version: i64) -> String {
+        format!("\"v{version}\"")
+    }
+
+    impl Fixture {
+        /// `hold` is how long the service parks a long poll before a 304.
+        fn start(personal: bool, hold: Duration) -> Self {
+            let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+            let url = format!("http://{}", server.server_addr());
+            let shared = Arc::new((
+                Mutex::new(Service {
+                    version: 1,
+                    config: json!({"servers":[]}),
+                    requests: Vec::new(),
+                    device_ok: true,
+                    personal,
+                }),
+                Condvar::new(),
+            ));
+            let stop = Arc::new(AtomicBool::new(false));
+            let (state, done) = (shared.clone(), stop.clone());
+            std::thread::spawn(move || {
+                while !done.load(Ordering::SeqCst) {
+                    if let Ok(Some(request)) = server.recv_timeout(Duration::from_millis(20)) {
+                        let (state, done) = (state.clone(), done.clone());
+                        std::thread::spawn(move || respond(request, &state, &done, hold));
+                    }
+                }
+            });
+            Self { url, shared, stop }
+        }
+
+        fn requests(&self) -> Vec<String> {
+            std::mem::take(&mut self.shared.0.lock().unwrap().requests)
+        }
+
+        fn change(&self, f: impl FnOnce(&mut Service)) {
+            f(&mut self.shared.0.lock().unwrap());
+            self.shared.1.notify_all();
+        }
+    }
+
+    fn respond(
+        mut request: tiny_http::Request,
+        shared: &(Mutex<Service>, Condvar),
+        stop: &AtomicBool,
+        hold: Duration,
+    ) {
+        let method = request.method().as_str().to_string();
+        let url = request.url().to_string();
+        let (path, query) = url.split_once('?').unwrap_or((url.as_str(), ""));
+        let path = path.to_string();
+        let waits = query.contains("wait=");
+        let if_none_match = request
+            .headers()
+            .iter()
+            .find(|h| h.field.equiv("If-None-Match"))
+            .map(|h| h.value.as_str().to_string());
+        let mut body = String::new();
+        request.as_reader().read_to_string(&mut body).unwrap();
+        let body: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+        let (lock, changed) = shared;
+        let mut service = lock.lock().unwrap();
+        service.requests.push(format!(
+            "{method} {}{}",
+            path.trim_start_matches(&format!("/teams/{TEAM}")),
+            if waits { " wait" } else { "" }
+        ));
+        let reply = |status: u16, value: Value, tag: Option<String>| {
+            let mut response = tiny_http::Response::from_string(value.to_string())
+                .with_status_code(status)
+                .with_header(
+                    tiny_http::Header::from_bytes("content-type", "application/json").unwrap(),
+                );
+            if let Some(tag) = tag {
+                response =
+                    response.with_header(tiny_http::Header::from_bytes("etag", tag).unwrap());
+            }
+            response
+        };
+        let response = match (method.as_str(), path.rsplit('/').next().unwrap_or("")) {
+            ("GET", "me") => reply(
+                200,
+                json!({"role": if service.personal { "admin" } else { "member" },"teamName":"Solo"}),
+                None,
+            ),
+            ("GET", "status") => reply(
+                200,
+                json!({"personalSync":service.personal,"plan":"pro","canReceiveConfig":service.device_ok,
+                    "reason": if service.device_ok { Value::Null } else { json!("Choose your active device.") }}),
+                None,
+            ),
+            ("GET", "config") if !service.device_ok => {
+                reply(402, json!({"error":"Choose your active device."}), None)
+            }
+            ("GET", "config") => {
+                let deadline = Instant::now() + hold;
+                while waits
+                    && if_none_match.as_deref() == Some(etag(service.version).as_str())
+                    && service.device_ok
+                    && !stop.load(Ordering::SeqCst)
+                {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        break;
+                    }
+                    service = changed.wait_timeout(service, left).unwrap().0;
+                }
+                let tag = etag(service.version);
+                if !service.device_ok {
+                    reply(402, json!({"error":"Choose your active device."}), None)
+                } else if if_none_match.as_deref() == Some(tag.as_str()) {
+                    reply(304, Value::Null, Some(tag))
+                } else {
+                    reply(
+                        200,
+                        json!({"version":service.version,"config":service.config}),
+                        Some(tag),
+                    )
+                }
+            }
+            ("PUT", "config") => {
+                service.version += 1;
+                service.config = body["config"].clone();
+                changed.notify_all();
+                reply(200, json!({"version":service.version}), None)
+            }
+            ("POST", "activation") => {
+                reply(200, json!({"acknowledgedRevision":body["revision"]}), None)
+            }
+            _ => reply(404, json!({}), None),
+        };
+        drop(service);
+        let _ = request.respond(response);
+    }
+
+    fn connect(fixture: &Fixture, personal: bool) {
+        let mut team: TeamConnection = serde_json::from_value(json!({
+            "serverUrl": fixture.url, "teamId": TEAM, "role": if personal { "admin" } else { "member" },
+            "reportingDeviceId": DEVICE,
+            "accountStatus": {"personalSync": personal, "plan": "pro", "canReceiveConfig": true}
+        }))
+        .unwrap();
+        team.last_version = 0;
+        crate::registry::save(&Registry {
+            team: Some(team),
+            ..Default::default()
+        })
+        .unwrap();
+        save_token("fixture-token").unwrap();
+    }
+
+    fn pace(wait_ms: u64) -> Pace {
+        Pace {
+            wait: Duration::from_millis(wait_ms),
+            tick: Duration::from_millis(10),
+            extras_every_ms: i64::MAX,
+        }
+    }
+
+    fn step(pace: &Pace) -> Result<SyncResult, String> {
+        background_step_with(pace).expect("the isolated vault never prompts")
+    }
+
+    fn status_files() -> Vec<Option<Vec<u8>>> {
+        let dir = crate::registry::conduit_dir().unwrap();
+        let personal = crate::registry::resolved_path()
+            .unwrap()
+            .with_extension("personal-sync-status.json");
+        [dir.join("team-sync-status.json"), personal]
+            .iter()
+            .map(|p| std::fs::read(p).ok())
+            .collect()
+    }
+
+    fn count(requests: &[String], label: &str) -> usize {
+        requests.iter().filter(|r| r.as_str() == label).count()
+    }
+
+    /// Failure mode: a personal sync has no long poll, so the loop repeated the
+    /// whole sync (membership, account status, config and activation) every three
+    /// seconds and rewrote the status files each time.
+    #[test]
+    fn an_idle_personal_device_long_polls_once_per_step() {
+        crate::secrets::tests::with_isolated_vault(|| {
+            let fixture = Fixture::start(true, Duration::from_millis(40));
+            connect(&fixture, true);
+            let pace = pace(60);
+            step(&pace).unwrap();
+            let first = fixture.requests();
+            assert_eq!(count(&first, "GET /me"), 1, "{first:?}");
+            assert_eq!(count(&first, "GET /account/status"), 1, "{first:?}");
+            assert_eq!(count(&first, "POST /activation"), 1, "{first:?}");
+            let files = status_files();
+            assert!(files.iter().all(Option::is_some));
+            let checked = crate::team_sync_status::current().checked_at_ms;
+            let synced = crate::personal_sync::state(&crate::registry::load().unwrap())
+                .unwrap()
+                .last_synced_at
+                .unwrap();
+            const IDLE_STEPS: usize = 6;
+            for _ in 0..IDLE_STEPS {
+                step(&pace).unwrap();
+            }
+            let idle = fixture.requests();
+            assert_eq!(idle, vec!["GET /config wait".to_string(); IDLE_STEPS]);
+            assert_eq!(status_files(), files, "an idle step rewrote a status file");
+            // A quiet wait still counts as a check, in memory.
+            let st = crate::personal_sync::state(&crate::registry::load().unwrap()).unwrap();
+            assert!(st.last_synced_at.unwrap() > synced);
+            let status = crate::team_sync_status::current();
+            assert_eq!(status.state, "synced");
+            assert!(status.checked_at_ms > checked);
+        });
+    }
+
+    /// The periodic checks still run once their interval passes.
+    #[test]
+    fn periodic_checks_return_after_their_interval() {
+        crate::secrets::tests::with_isolated_vault(|| {
+            let fixture = Fixture::start(true, Duration::from_millis(20));
+            connect(&fixture, true);
+            let mut pace = pace(30);
+            step(&pace).unwrap();
+            step(&pace).unwrap();
+            fixture.requests();
+            pace.extras_every_ms = 0;
+            step(&pace).unwrap();
+            let due = fixture.requests();
+            assert_eq!(count(&due, "GET /me"), 1, "{due:?}");
+            assert_eq!(count(&due, "GET /account/status"), 1, "{due:?}");
+            assert_eq!(count(&due, "POST /activation"), 1, "{due:?}");
+            assert_eq!(count(&due, "GET /config wait"), 0, "{due:?}");
+        });
+    }
+
+    /// A local edit is published as soon as it settles, without waiting for the
+    /// parked long poll to return.
+    #[test]
+    fn a_local_edit_publishes_without_waiting_for_the_long_poll() {
+        crate::secrets::tests::with_isolated_vault(|| {
+            let fixture = Fixture::start(true, Duration::from_secs(20));
+            connect(&fixture, true);
+            step(&Pace {
+                wait: Duration::ZERO,
+                ..pace(0)
+            })
+            .unwrap();
+            fixture.requests();
+            let editor = std::thread::spawn(|| {
+                std::thread::sleep(Duration::from_millis(100));
+                crate::registry::update(|r| {
+                    r.servers.push(
+                        serde_json::from_value(json!({
+                            "id":"docs","name":"Docs","transport":"http",
+                            "url":"https://example.com/mcp","env":[]
+                        }))
+                        .unwrap(),
+                    );
+                    Ok(())
+                })
+                .unwrap();
+            });
+            let started = Instant::now();
+            step(&pace(20_000)).unwrap();
+            editor.join().unwrap();
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "{:?}",
+                started.elapsed()
+            );
+            let requests = fixture.requests();
+            assert_eq!(count(&requests, "PUT /config"), 1, "{requests:?}");
+            let published = fixture.shared.0.lock().unwrap().config.clone();
+            assert_eq!(published["servers"][0]["name"], "Docs", "{published}");
+            assert_eq!(count(&requests, "GET /me"), 0, "{requests:?}");
+        });
+    }
+
+    /// A remote change ends the long poll and is applied in the same step.
+    #[test]
+    fn a_remote_change_arrives_in_the_same_step() {
+        crate::secrets::tests::with_isolated_vault(|| {
+            let fixture = Fixture::start(true, Duration::from_secs(20));
+            connect(&fixture, true);
+            step(&Pace {
+                wait: Duration::ZERO,
+                ..pace(0)
+            })
+            .unwrap();
+            fixture.requests();
+            let shared = fixture.shared.clone();
+            let remote = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(100));
+                let mut service = shared.0.lock().unwrap();
+                service.version += 1;
+                service.config = json!({"servers":[{"id":"remote","name":"Remote","transport":"http",
+                    "url":"https://example.com/remote","env":[],"disabled":false}]});
+                shared.1.notify_all();
+            });
+            let started = Instant::now();
+            step(&pace(20_000)).unwrap();
+            remote.join().unwrap();
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "{:?}",
+                started.elapsed()
+            );
+            let reg = crate::registry::load().unwrap();
+            assert!(
+                reg.servers.iter().any(|s| s.name == "Remote"),
+                "{:?}",
+                reg.servers
+            );
+        });
+    }
+
+    /// A device that loses sync rights learns it when the long poll is refused,
+    /// with the account's reason, not at the next periodic check.
+    #[test]
+    fn a_deactivated_device_notices_within_one_long_poll() {
+        crate::secrets::tests::with_isolated_vault(|| {
+            let fixture = Fixture::start(true, Duration::from_secs(20));
+            connect(&fixture, true);
+            step(&Pace {
+                wait: Duration::ZERO,
+                ..pace(0)
+            })
+            .unwrap();
+            fixture.requests();
+            let shared = fixture.shared.clone();
+            let revoke = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(100));
+                shared.0.lock().unwrap().device_ok = false;
+                shared.1.notify_all();
+            });
+            let started = Instant::now();
+            let error = step(&pace(20_000))
+                .err()
+                .expect("a revoked device must fail");
+            revoke.join().unwrap();
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "{:?}",
+                started.elapsed()
+            );
+            assert!(error.contains("Choose your active device"), "{error}");
+            let requests = fixture.requests();
+            assert_eq!(count(&requests, "GET /account/status"), 1, "{requests:?}");
+            fixture.change(|s| s.device_ok = true);
+            step(&pace(30)).unwrap();
+            let next = fixture.requests();
+            assert_eq!(count(&next, "GET /account/status"), 1, "{next:?}");
+        });
+    }
+
+    /// Signing out while a personal step waits ends the step without a sync.
+    #[test]
+    fn signing_out_during_a_wait_ends_the_step_quietly() {
+        crate::secrets::tests::with_isolated_vault(|| {
+            let fixture = Fixture::start(true, Duration::from_secs(20));
+            connect(&fixture, true);
+            step(&Pace {
+                wait: Duration::ZERO,
+                ..pace(0)
+            })
+            .unwrap();
+            fixture.requests();
+            let signer = std::thread::spawn(|| {
+                std::thread::sleep(Duration::from_millis(100));
+                crate::registry::update(|r| {
+                    r.team = None;
+                    Ok(())
+                })
+                .unwrap();
+            });
+            assert!(step(&pace(20_000)).is_ok());
+            signer.join().unwrap();
+            let requests = fixture.requests();
+            assert_eq!(requests, vec!["GET /config wait".to_string()]);
+        });
+    }
+
+    #[test]
+    fn the_personal_wait_refuses_an_insecure_service() {
+        let error = wait_personal_config("http://sync.example.com", TEAM, "fixture-token", None, 1)
+            .unwrap_err();
+        assert!(error.contains("must use https://"), "{error}");
+    }
+
+    /// A team member keeps its long poll every step; only the membership,
+    /// account and activation requests wait for their interval.
+    #[test]
+    fn an_idle_team_member_skips_the_periodic_checks_between_intervals() {
+        crate::secrets::tests::with_isolated_vault(|| {
+            let fixture = Fixture::start(false, Duration::from_millis(20));
+            fixture.change(|s| s.version = 3);
+            connect(&fixture, false);
+            let pace = pace(1000);
+            step(&pace).unwrap();
+            let first = fixture.requests();
+            assert_eq!(count(&first, "GET /me"), 1, "{first:?}");
+            assert_eq!(count(&first, "POST /activation"), 1, "{first:?}");
+            for _ in 0..4 {
+                step(&pace).unwrap();
+            }
+            let idle = fixture.requests();
+            assert_eq!(count(&idle, "GET /config wait"), 4, "{idle:?}");
+            for label in ["GET /me", "GET /account/status", "POST /activation"] {
+                assert_eq!(count(&idle, label), 0, "{label}: {idle:?}");
+            }
+        });
     }
 }

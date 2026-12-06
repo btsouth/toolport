@@ -12,6 +12,10 @@ Entries before the rename below shipped under the project's former name, Conduit
 
 ### Fixed
 
+- An idle personal sync device no longer repeats a full sync every few
+  seconds. It now waits on the sync service for changes like a team member
+  does, publishes local edits as soon as they settle, and repeats the account
+  and activation checks every two minutes instead of on every round.
 - Toolport no longer tells clients it supports the MCP Skills extension when a
   connected server declares it. Toolport does not relay skills yet, so those
   calls ended in "Method not found".

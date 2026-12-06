@@ -22,6 +22,13 @@ struct Stored {
 // Scope the observation to both the data directory and the connected team.
 static LAST_OBSERVATION: std::sync::Mutex<Option<(std::path::PathBuf, Stored)>> =
     std::sync::Mutex::new(None);
+/// The receipt this process last saved, with its path. A repeat of the same
+/// state is kept in memory and saved again only after [`SAVE_UNCHANGED_MS`].
+static LAST_SAVED: std::sync::Mutex<Option<(std::path::PathBuf, Stored)>> =
+    std::sync::Mutex::new(None);
+/// A background sync records a check every half minute or so. An unchanged
+/// state is saved at most this often; the shells read the in-memory receipt.
+const SAVE_UNCHANGED_MS: u64 = 10 * 60 * 1000;
 
 fn now_ms() -> u64 {
     std::time::SystemTime::now()
@@ -120,10 +127,32 @@ pub fn record(conn: &TeamConnection, result: Result<(), &str>) -> Result<(), Str
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) =
         Some((receipt_path.clone(), stored.clone()));
+    let mut saved = LAST_SAVED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let unchanged = saved.as_ref().is_some_and(|(p, last)| {
+        *p == receipt_path
+            && last.team_id == stored.team_id
+            && last.server_url == stored.server_url
+            && last.device_id == stored.device_id
+            && last.status.state == stored.status.state
+            && stored
+                .status
+                .checked_at_ms
+                .saturating_sub(last.status.checked_at_ms)
+                < SAVE_UNCHANGED_MS
+    });
+    if unchanged {
+        return Ok(());
+    }
+    // A failed save is retried on the next record.
+    *saved = None;
     registry::atomic_write(
         &receipt_path,
         &serde_json::to_string(&stored).map_err(|e| e.to_string())?,
-    )
+    )?;
+    *saved = Some((receipt_path, stored));
+    Ok(())
 }
 
 pub fn summary(status: &SyncStatus) -> String {
@@ -163,6 +192,49 @@ mod tests {
         registry::save(&reg).unwrap();
         record(&conn, Ok(())).unwrap();
         assert_eq!(current().last_success_ms, None);
+    }
+    /// An unchanged state is kept in memory, but a different connection is
+    /// always saved.
+    #[test]
+    fn repeated_success_is_not_resaved_but_a_new_connection_is() {
+        let _data = registry::DataDirTestEnv::new("team-sync-status-resave");
+        let mut reg = registry::Registry::default();
+        let one: TeamConnection = serde_json::from_value(serde_json::json!({
+            "serverUrl":"https://example.invalid", "teamId":"one", "role":"member"
+        }))
+        .unwrap();
+        reg.team = Some(one.clone());
+        registry::save(&reg).unwrap();
+        record(&one, Ok(())).unwrap();
+        let saved = std::fs::read_to_string(path().unwrap()).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        record(&one, Ok(())).unwrap();
+        assert_eq!(std::fs::read_to_string(path().unwrap()).unwrap(), saved);
+        assert!(
+            current().checked_at_ms
+                > serde_json::from_str::<Stored>(&saved)
+                    .unwrap()
+                    .status
+                    .checked_at_ms
+        );
+        for change in ["team", "server"] {
+            let mut other = one.clone();
+            if change == "team" {
+                other.team_id = "two".into();
+            } else {
+                other.server_url = "https://other.invalid".into();
+            }
+            reg.team = Some(other.clone());
+            registry::save(&reg).unwrap();
+            record(&other, Ok(())).unwrap();
+            let stored: Stored =
+                serde_json::from_str(&std::fs::read_to_string(path().unwrap()).unwrap()).unwrap();
+            assert_eq!(
+                (stored.team_id, stored.server_url),
+                (other.team_id, other.server_url),
+                "{change}"
+            );
+        }
     }
     #[test]
     fn failed_receipt_write_keeps_latest_observation_and_success_history() {
