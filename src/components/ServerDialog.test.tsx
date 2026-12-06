@@ -173,6 +173,7 @@ describe("ServerDialog", () => {
     render(<ServerDialog autoOpen editId="demo" initial={initial} onSaved={onSaved} />);
     await user.click(screen.getByRole("button", { name: "Bearer token" }));
     await user.type(screen.getByPlaceholderText("value"), "Bearer synthetic-new");
+    expect(screen.getByRole("button", { name: "Save" })).toBeEnabled();
     await user.click(screen.getByRole("button", { name: "Save" }));
     await waitFor(() => expect(onSaved).toHaveBeenCalledWith(registry));
     expect(api.updateServer).toHaveBeenCalledWith(
@@ -203,6 +204,7 @@ describe("ServerDialog", () => {
     const values = screen.getAllByPlaceholderText("•••• (saved)");
     await user.type(values[0], "synthetic-header");
     await user.type(values[1], "synthetic-alias");
+    expect(screen.getByRole("button", { name: "Add" })).toBeEnabled();
     await user.click(screen.getByRole("button", { name: "Add" }));
     await waitFor(() => expect(onSaved).toHaveBeenCalledWith(registry));
     expect(api.addServerWithRows).toHaveBeenCalledWith(
@@ -230,6 +232,7 @@ describe("ServerDialog", () => {
       screen.getByPlaceholderText("•••• (saved)"),
       "synthetic-local-secret",
     );
+    expect(screen.getByRole("button", { name: "Save" })).toBeEnabled();
     await user.click(screen.getByRole("button", { name: "Save" }));
     await waitFor(() =>
       expect(api.setSecret).toHaveBeenCalledWith(
