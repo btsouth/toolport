@@ -6021,18 +6021,31 @@ mod tests {
         );
     }
 
+    struct StderrStateReset;
+    impl Drop for StderrStateReset {
+        fn drop(&mut self) {
+            crate::daemon_log::set_stderr_redaction_state_for_test(
+                crate::daemon_log::StderrRedaction::NotInstalled,
+            );
+        }
+    }
+
     /// Windows: the relay cannot reach a library with its own C runtime or a
     /// handle saved before the swap, so status says what it covers rather than
     /// calling stderr protected. Elsewhere a relayed stderr needs no note.
     #[test]
     fn status_says_what_the_relay_covers_on_windows() {
+        let _lock = crate::registry::data_dir_test_lock();
+        let dir = std::env::temp_dir().join(format!("tp-status-win-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let _data = crate::registry::DataDirOverride::set(&dir);
+        let _reset = StderrStateReset;
         crate::daemon_log::set_stderr_redaction_state_for_test(
             crate::daemon_log::StderrRedaction::Relayed,
         );
         let notes = status_notes();
-        crate::daemon_log::set_stderr_redaction_state_for_test(
-            crate::daemon_log::StderrRedaction::NotInstalled,
-        );
+        let _ = std::fs::remove_dir_all(&dir);
         let coverage = notes
             .iter()
             .find(|n| n.starts_with("stderr is redacted for this process"));
@@ -6045,21 +6058,27 @@ mod tests {
             );
         }
         assert!(
-            !notes.iter().any(|n| n.contains("not redacted")),
+            !notes.iter().any(|n| {
+                n.starts_with("stderr is discarded") || n.starts_with("stderr is not redacted")
+            }),
             "{notes:?}"
         );
     }
 
     #[test]
     fn status_reports_stderr_that_is_not_relayed() {
+        let _lock = crate::registry::data_dir_test_lock();
+        let dir = std::env::temp_dir().join(format!("tp-status-silenced-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let _data = crate::registry::DataDirOverride::set(&dir);
+        let _reset = StderrStateReset;
         let silenced = crate::daemon_log::StderrRedaction::Silenced {
             reason: "relay pipe unavailable".to_string(),
         };
         crate::daemon_log::set_stderr_redaction_state_for_test(silenced);
         let notes = status_notes().join("\n");
-        crate::daemon_log::set_stderr_redaction_state_for_test(
-            crate::daemon_log::StderrRedaction::NotInstalled,
-        );
+        let _ = std::fs::remove_dir_all(&dir);
         assert!(
             notes.contains("stderr is discarded") && notes.contains("relay pipe unavailable"),
             "{notes}"

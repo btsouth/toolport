@@ -46763,16 +46763,16 @@ mod tests {
 
         // Grouped floor: a server prefix learned as a secret after caching is
         // redacted on the grouped `help_<prefix>` floor tool immediately.
-        let prefix_secret = "groupedfloor7mx";
+        let grouped_value = "groupedfloor7mx";
         let mut live = Registry {
-            servers: vec![stub_server(prefix_secret, "Grouped")],
+            servers: vec![stub_server(grouped_value, "Grouped")],
             ..Default::default()
         };
         live.servers[0].enabled = true;
         let mut router = router_with_registry_policy(&live);
         router.add(
             DownstreamServer::connect(
-                prefix_secret.into(),
+                grouped_value.into(),
                 Box::new(MockRoute {
                     tools: vec![json!({"name": "ping", "description": "ok"})],
                 }),
@@ -46802,10 +46802,10 @@ mod tests {
             assert!(response.surface.is_some());
             serde_json::to_string(&response).unwrap()
         };
-        assert!(grouped_list().contains(prefix_secret));
-        conduit_lib::secret_redact::register(prefix_secret, "PREFIX_SECRET", prefix_secret);
+        assert!(grouped_list().contains(grouped_value));
+        conduit_lib::secret_redact::register(grouped_value, "GROUPED_PREFIX", grouped_value);
         let redacted = grouped_list();
-        assert!(!redacted.contains(prefix_secret), "{redacted}");
+        assert!(!redacted.contains(grouped_value), "{redacted}");
 
         // Non-tool catalogs: resources, resource templates, and prompts each
         // independently cause `lists_hold_unscreened_values` to trigger.
