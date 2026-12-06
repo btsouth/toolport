@@ -15922,15 +15922,21 @@ fn open_server_editor_prefilled(
                     .map(|row| row.value.clone());
                 if let Some(value) = value {
                     value.grab_focus();
+                    reveal_after_focus(&value);
                 }
             }
         });
         editor_handlers.keep(&add_bearer, id);
+        let credentials_note = credentials.clone();
+        let rows = std::rc::Rc::downgrade(&pasted.rows);
         let update_heading = move |transport: &gtk::DropDown| {
             let remote = transport.selected() != 0;
             remote_heading.set_visible(remote);
             local_heading.set_visible(!remote);
             add_bearer.set_visible(remote);
+            credentials_note.set_visible(
+                !remote && rows.upgrade().is_some_and(|rows| rows.borrow().is_empty()),
+            );
         };
         update_heading(&transport);
         let id = transport.connect_selected_notify(update_heading);
@@ -16037,7 +16043,7 @@ fn open_server_editor_prefilled(
                     cwd_for_fill.set_text("");
                     env_for_fill.fill(&first.env);
                     // The rows take the values now, so the save-first note does not apply.
-                    credentials_for_fill.set_visible(first.env.is_empty());
+                    credentials_for_fill.set_visible(first.transport == "stdio" && first.env.is_empty());
                     // Re-rendered on a language change, like the error below.
                     let name = first.name.clone();
                     let count = servers.len();
