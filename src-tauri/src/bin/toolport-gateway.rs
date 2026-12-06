@@ -47120,6 +47120,7 @@ mod tests {
 
         failing.store(true, Ordering::SeqCst);
         conduit_lib::secret_redact::register("one", "LATE", secret);
+        let learned = conduit_lib::secret_redact::generation();
         for n in 1..=3 {
             tick(&mut watcher);
             assert_eq!(
@@ -47150,6 +47151,9 @@ mod tests {
             calls_after_recovery,
             "clean lists stop the retries"
         );
+        // Other tests may move the shared generation further; this one's value
+        // is seen once the lists are clean.
+        assert!(host.redaction_seen.load(Ordering::SeqCst) >= learned);
     }
 
     /// A host refresh drops the folder views but keeps their launches. A value
