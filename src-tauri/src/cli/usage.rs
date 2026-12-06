@@ -2582,7 +2582,9 @@ pub fn parse_claude(path: &Path) -> DaySummaries {
             return;
         }
         let Ok(parsed) = serde_json::from_slice::<ClaudeLine>(line) else {
-            days.at(0).malformed_lines += 1;
+            if matched_event {
+                days.at(0).malformed_lines += 1;
+            }
             return;
         };
         if days.project.is_none() && (days.subagent || parsed.sidechain != Some(true)) {
@@ -6830,11 +6832,14 @@ mod tests {
                 }),
             ],
         );
-        let mut text = std::fs::read_to_string(&file).unwrap();
+        let mut text = String::from("{\"type\":\"user\",\"cwd\":\"/truncated\",\"timest\n");
+        text.push_str(&std::fs::read_to_string(&file).unwrap());
         text.push_str("not json without cwd\n");
+        text.push_str("{\"type\":\"assistant\",\"timest\n");
         std::fs::write(&file, text).unwrap();
         let summary = in_window(&parse_claude(&file), 0);
-        assert_eq!(summary.malformed_lines, 0);
+        // Only the truncated assistant event counts; the cwd probe and plain junk do not.
+        assert_eq!(summary.malformed_lines, 1);
         assert_eq!(summary.project, project_path(&repo));
         let expected_ts = parse_iso_ms(assistant_ts);
         assert_eq!(
