@@ -830,7 +830,6 @@
   "Saved {input}": "Salvo {input}",
   "Saved {name}": "Salvo {name}",
   "Saved {value1}": "Salvo {value1}",
-  "Saved {value2}, but couldn't save: {value3}": "Salvo {value2}, mas não foi possível salvar: {value3}",
   "Saved auth token": "Token de autenticação salvo",
   "Saved client credentials": "Credenciais de cliente salvas",
   "Saving…": "Salvando…",
@@ -1142,6 +1141,5 @@
   "{value0} tool-change records": "{value0} registros de alterações de ferramentas",
   "Safety is Off.": "A segurança está desativada.",
   "Toolport records tool changes but does not block them.": "O Toolport registra alterações de ferramentas, mas não as bloqueia.",
-  "Toolport is capturing this tool's new definition. It stays blocked until then.": "O Toolport está capturando a nova definição desta ferramenta. Ela continua bloqueada até lá.",
-  "A saved credential can't be renamed. Remove it and add a new one with the name you want.": "Uma credencial salva não pode ser renomeada. Remova-a e adicione uma nova com o nome que quiser."
+  "Toolport is capturing this tool's new definition. It stays blocked until then.": "O Toolport está capturando a nova definição desta ferramenta. Ela continua bloqueada até lá."
 }

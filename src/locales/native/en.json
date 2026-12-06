@@ -316,7 +316,6 @@
   "Environment / credential keys": "Environment / credential keys",
   "Every device keeps syncing for {count} more days": "Every device keeps syncing for {count} more days",
   "Everything is included unless you uncheck it.": "Everything is included unless you uncheck it.",
-  "Existing credentials, tool settings, and newer configuration fields are preserved. Use the server card's Credentials action to add or replace secret values.": "Existing credentials, tool settings, and newer configuration fields are preserved. Use the server card's Credentials action to add or replace secret values.",
   "Expand to load definition.": "Expand to load definition.",
   "Expand to review the changed tools": "Expand to review the changed tools",
   "Export": "Export",

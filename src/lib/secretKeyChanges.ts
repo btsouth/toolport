@@ -17,6 +17,7 @@ export interface EditorSnapshot {
   secretsGeneration?: number;
   /** Original and current names for credential rows still in the dialog. */
   storedRows: [string, string][];
+  retryReferenceApproval?: boolean;
 }
 
 export function editorSnapshot(

@@ -15363,6 +15363,16 @@ fn open_server_editor_prefilled(
     page: ServerPage,
     url_placeholder: Option<&str>,
 ) -> Option<adw::Window> {
+    open_server_editor_with_approval_retry(server, server_id, page, url_placeholder, None)
+}
+
+fn open_server_editor_with_approval_retry(
+    server: Option<state::ServerView>,
+    server_id: Option<String>,
+    page: ServerPage,
+    url_placeholder: Option<&str>,
+    approval_retry: Option<(u64, crate::registry::ServerEntry, String)>,
+) -> Option<adw::Window> {
     let parent = page.app.active_window()?;
     let editing = server_id.is_some();
     let opened = editing
@@ -15376,6 +15386,11 @@ fn open_server_editor_prefilled(
             .find(|entry| Some(&entry.id) == server_id.as_ref())
             .cloned()
     });
+    let retry_reference_approval = approval_retry
+        .as_ref()
+        .is_some_and(|(generation, entry, _)| {
+            Some(*generation) == secrets_generation && saved_entry.as_ref() == Some(entry)
+        });
     let server = opened
         .and_then(|registry| {
             state::RegistrySnapshot::from_registry(registry)
@@ -16217,15 +16232,20 @@ fn open_server_editor_prefilled(
             let keeps_launch = !remote
                 && command.text().trim() == original_command.as_deref().unwrap_or_default()
                 && editor_args_of(&args, &exact_args) == original_args;
-            let problem = pasted_env.editor_problem(launch.as_ref().filter(|_| keeps_launch));
-            let refusal = problem
-                .or_else(|| {
-                    duplicate.map(|key| {
-                        crate::i18n::trf(
-                            "Use each variable name once. Rename or remove the second {value0}.",
-                            &[("value0", key)],
-                        )
-                    })
+            let launch = launch.as_ref().filter(|_| keeps_launch);
+            let mut has_row_problem = pasted_env.show_editor_problems(launch);
+            if let Some(rows) = &plain_env {
+                for row in rows.borrow().iter() {
+                    let problem = launch_name_problem(launch, row.key.text().trim());
+                    has_row_problem |= show_editor_row_problem(&row.problem, problem);
+                }
+            }
+            let refusal = duplicate
+                .map(|key| {
+                    crate::i18n::trf(
+                        "Use each variable name once. Rename or remove the second {value0}.",
+                        &[("value0", key)],
+                    )
                 })
                 .or_else(|| {
                     remote
@@ -16254,8 +16274,9 @@ fn open_server_editor_prefilled(
             } else if showed_refusal {
                 feedback.set_visible(false);
             }
-            save.set_sensitive(valid && refusal.is_none() && !busy.get());
-            test.set_sensitive(valid && refusal.is_none() && !busy.get());
+            let can_submit = valid && !has_row_problem && refusal.is_none() && !busy.get();
+            save.set_sensitive(can_submit);
+            test.set_sensitive(can_submit);
         })
     };
     {
@@ -16477,12 +16498,9 @@ fn open_server_editor_prefilled(
                     return Err(error);
                 }
                 let mut entry = if let Some(before) = &before {
-                    let mut entry = crate::registry_controller::draft_editor_rows(
+                    crate::registry_controller::draft_editor_rows(
                         before, fields, env_edits, pasted, &snapshot,
-                    )?;
-                    crate::registry_controller::apply_probe_renames(before, &mut entry, &snapshot)?;
-                    crate::registry_controller::validate_editor_probe(Some(before), &mut entry)?;
-                    entry
+                    )?
                 } else {
                     crate::registry_controller::server_entry_for_probe(
                         server_id.as_deref(),
@@ -16508,7 +16526,17 @@ fn open_server_editor_prefilled(
                         }
                     }
                 }
-                Ok::<_, String>(crate::server_runtime::probe_editor_bounded(&entry))
+                let cleared = if let Some(before) = &before {
+                    let registry = crate::registry_controller::read_registry_exact_or_default()?;
+                    let cleared = crate::registry_controller::apply_probe_renames(
+                        &registry, before, &mut entry, &snapshot,
+                    )?;
+                    crate::registry_controller::validate_editor_probe(Some(before), &mut entry)?;
+                    cleared
+                } else {
+                    Default::default()
+                };
+                Ok::<_, String>(crate::server_runtime::probe_editor_bounded(&entry, cleared))
             })
             .await;
             busy.set(false);
@@ -16584,6 +16612,11 @@ fn open_server_editor_prefilled(
     let original_args_for_save = original_args.clone();
     let busy_for_save = busy;
     let validate_for_save = validate;
+    if let Some((_, _, error)) = approval_retry {
+        feedback.set_label(&error);
+        feedback.add_css_class("error");
+        feedback.set_visible(true);
+    }
     let id = save.connect_clicked(move |_| {
         let Some(timeout_ms) = timeout_value(&timeout.text()) else {
             validate_for_save();
@@ -16626,7 +16659,8 @@ fn open_server_editor_prefilled(
         let display_name = fields.name.trim().to_string();
         let env = pasted_env.collect();
         let env_edits = plain_env.as_ref().map(collect_plain_env);
-        let snapshot = editor_snapshot(secrets_generation, &pasted_env);
+        let mut snapshot = editor_snapshot(secrets_generation, &pasted_env);
+        snapshot.retry_reference_approval = retry_reference_approval;
         let page = page.clone();
         let busy = busy_for_save.clone();
         let validate = validate_for_save.clone();
@@ -16635,6 +16669,7 @@ fn open_server_editor_prefilled(
             return;
         };
         gtk::glib::spawn_future_local(async move {
+            let reopen_id = server_id.clone();
             let update = gtk::gio::spawn_blocking(move || {
                 #[cfg(test)]
                 if let Some(error) = editor_gate::hold() {
@@ -16655,7 +16690,7 @@ fn open_server_editor_prefilled(
                                 crate::registry_controller::EDITOR_SAVE_RACE,
                             ));
                         }
-                        let registry = crate::registry_controller::commit_server_edit(
+                        let save = crate::registry_controller::commit_server_edit_outcome(
                             &server_id,
                             &snapshot,
                             |before| {
@@ -16671,7 +16706,7 @@ fn open_server_editor_prefilled(
                             },
                             |edit| Ok(crate::registry::update(edit)?.0),
                         )?;
-                        Ok((registry, Vec::new(), Vec::new()))
+                        Ok((save.registry, Vec::new(), Vec::new(), save.approval_error))
                     }
                     None if plain_add(
                         env.is_empty(),
@@ -16680,7 +16715,7 @@ fn open_server_editor_prefilled(
                     ) =>
                     {
                         let registry = crate::registry_controller::add_server(fields)?;
-                        Ok((registry, Vec::new(), Vec::new()))
+                        Ok((registry, Vec::new(), Vec::new(), None))
                     }
                     None => {
                         // All or nothing: a failure leaves the editor open with its values.
@@ -16701,13 +16736,34 @@ fn open_server_editor_prefilled(
                             outcome.registry,
                             outcome.declared_without_value,
                             Vec::new(),
+                            None,
                         ))
                     }
                 }
             })
             .await;
             match update {
-                Ok(Ok((registry, declared_without_value, failed_env))) => {
+                Ok(Ok((registry, _, _, Some(error)))) => {
+                    let retry = reopen_id.as_ref().and_then(|id| {
+                        registry
+                            .servers
+                            .iter()
+                            .find(|entry| &entry.id == id)
+                            .map(|entry| {
+                                (registry.secrets_generation, entry.clone(), error.clone())
+                            })
+                    });
+                    page.render(state::RegistryState::Ready(
+                        state::RegistrySnapshot::from_registry(registry),
+                    ));
+                    if editor.is_visible() {
+                        editor.close();
+                        open_server_editor_with_approval_retry(None, reopen_id, page, None, retry);
+                    } else {
+                        page.show_feedback(&error, true);
+                    }
+                }
+                Ok(Ok((registry, declared_without_value, failed_env, None))) => {
                     page.render(state::RegistryState::Ready(
                         state::RegistrySnapshot::from_registry(registry),
                     ));
@@ -17350,6 +17406,7 @@ struct PastedEnvRow {
     key: gtk::Entry,
     value: gtk::Entry,
     keychain: gtk::CheckButton,
+    problem: gtk::Label,
     /// "Paste a key" or "From a password manager", for a keychain value.
     source: gtk::DropDown,
     reference: gtk::Entry,
@@ -17379,6 +17436,17 @@ impl PastedEnvRow {
         self.portable.get().unwrap_or_else(|| {
             !crate::personal_sync::looks_machine_local(key.trim(), &self.value.text())
         })
+    }
+
+    fn refresh_placeholder(&self) {
+        l10n::bind_placeholder(
+            &self.value,
+            if self.keychain.is_active() && self.stored_as.is_some() {
+                "•••• (saved)"
+            } else {
+                "value"
+            },
+        );
     }
 
     /// Show the controls that apply to the row's current choices, as React does.
@@ -17531,28 +17599,17 @@ impl PastedEnvSection {
             l10n::bind_placeholder(&widget, "ENV_NAME");
             widget
         };
-        let value = {
-            let widget = gtk::Entry::builder()
-                .text(value_text.unwrap_or(""))
-                .hexpand(true)
-                .visibility(!secret)
-                .input_purpose(if secret {
-                    gtk::InputPurpose::Password
-                } else {
-                    gtk::InputPurpose::FreeForm
-                })
-                .css_classes(["toolport-input"])
-                .build();
-            l10n::bind_placeholder(
-                &widget,
-                if stored.is_some() {
-                    "•••• (saved)"
-                } else {
-                    "value"
-                },
-            );
-            widget
-        };
+        let value = gtk::Entry::builder()
+            .text(value_text.unwrap_or(""))
+            .hexpand(true)
+            .visibility(!secret)
+            .input_purpose(if secret {
+                gtk::InputPurpose::Password
+            } else {
+                gtk::InputPurpose::FreeForm
+            })
+            .css_classes(["toolport-input"])
+            .build();
         let keychain = l10n::check_button("Keychain");
         keychain.set_active(secret);
         keychain.set_valign(gtk::Align::Center);
@@ -17594,12 +17651,15 @@ impl PastedEnvSection {
         row.append(&reference_box);
         row.append(&choices_line);
         row.append(&feedback);
+        let problem = editor_row_problem_label();
+        row.append(&problem);
         let entry = PastedEnvRow {
             stored_as: stored.map(|row| row.key.clone()),
             row: row.clone(),
             key: key.clone(),
             value: value.clone(),
             keychain: keychain.clone(),
+            problem,
             source: source.clone(),
             reference,
             sync: sync.clone(),
@@ -17645,6 +17705,7 @@ impl PastedEnvSection {
         };
         name_accessible();
         self.list.append(&row);
+        entry.refresh_placeholder();
         self.rows.borrow_mut().push(entry);
         entry_refresh(&self.downgrade(), &row.downgrade());
         {
@@ -17680,6 +17741,7 @@ impl PastedEnvSection {
                         source.set_selected(0);
                     }
                 }
+                with_row(&section, &row_ref, PastedEnvRow::refresh_placeholder);
                 entry_refresh(&section, &row_ref);
                 section.edited();
             });
@@ -17756,26 +17818,24 @@ impl PastedEnvSection {
         }
     }
 
-    fn editor_problem(&self, launch: Option<&crate::registry::LaunchConfig>) -> Option<String> {
-        self.rows.borrow().iter().find_map(|row| {
+    fn show_editor_problems(&self, launch: Option<&crate::registry::LaunchConfig>) -> bool {
+        let mut invalid = false;
+        for row in self.rows.borrow().iter() {
             let key = row.key.text();
             let key = key.trim();
-            if let Some(original) = &row.stored_as {
-                if let Err(error) = crate::registry_controller::validate_stored_row(
-                    original,
-                    key,
-                    !row.keychain.is_active() && row.value.text().trim().is_empty(),
-                ) {
-                    return Some(error);
-                }
-            }
-            if launch.is_some_and(|launch| launch.inputs.iter().any(|input| input.key == key)) {
-                return Some(crate::i18n::tr(
-                    "This name is already used by a secret argument. Choose another name.",
-                ));
-            }
-            None
-        })
+            let problem = row
+                .stored_as
+                .as_ref()
+                .and_then(|_| {
+                    crate::registry_controller::stored_row_problem(
+                        key,
+                        !row.keychain.is_active() && row.value.text().trim().is_empty(),
+                    )
+                })
+                .or_else(|| launch_name_problem(launch, key));
+            invalid |= show_editor_row_problem(&row.problem, problem);
+        }
+        invalid
     }
 
     /// The rows to save, as the React dialog collects them.
@@ -17798,6 +17858,32 @@ impl PastedEnvSection {
     }
 }
 
+fn editor_row_problem_label() -> gtk::Label {
+    gtk::Label::builder()
+        .xalign(0.0)
+        .wrap(true)
+        .visible(false)
+        .css_classes(["error", "caption"])
+        .build()
+}
+
+fn show_editor_row_problem(label: &gtk::Label, problem: Option<&'static str>) -> bool {
+    if let Some(problem) = problem {
+        l10n::bind_text(label, problem);
+    }
+    label.set_visible(problem.is_some());
+    problem.is_some()
+}
+
+fn launch_name_problem(
+    launch: Option<&crate::registry::LaunchConfig>,
+    key: &str,
+) -> Option<&'static str> {
+    launch
+        .filter(|launch| launch.inputs.iter().any(|input| input.key == key))
+        .map(|_| crate::registry_controller::NAME_USED_BY_ARGUMENT)
+}
+
 fn editor_snapshot(
     secrets_generation: Option<u64>,
     section: &PastedEnvSection,
@@ -17811,6 +17897,7 @@ fn editor_snapshot(
     crate::registry_controller::EditorSnapshot {
         secrets_generation,
         stored_rows,
+        ..Default::default()
     }
 }
 
@@ -17842,6 +17929,7 @@ struct PlainEnvRow {
     row: gtk::Box,
     key: gtk::Entry,
     value: gtk::Entry,
+    problem: gtk::Label,
     local: Option<gtk::CheckButton>,
     /// Set once the user flips "This machine only"; until then the box follows
     /// the saved choice, or sync's default for a new name.
@@ -18036,11 +18124,14 @@ fn add_plain_env_row(
         let edited = edited.clone();
         entry.connect_changed(move |_| run_late(&edited));
     }
+    let problem = editor_row_problem_label();
+    row.append(&problem);
     list.append(&row);
     rows.borrow_mut().push(PlainEnvRow {
         row: row.clone(),
         key: key.clone(),
         value,
+        problem,
         local,
         touched,
     });
@@ -18981,6 +19072,48 @@ mod tests {
             (row("API_KEY").secret, row("API_KEY").value.as_str()),
             (false, "typed")
         );
+        let stored = |key: &str| crate::registry::EnvVar {
+            key: key.into(),
+            value: None,
+            secret: true,
+            unknown_fields: Default::default(),
+        };
+        section.clear();
+        section.add_editor_row("FIRST", None, true, Some(&stored("FIRST")), "editor");
+        section.add_editor_row("SECOND", None, true, Some(&stored("SECOND")), "editor");
+        let first = section.rows.borrow()[0].clone();
+        let second = section.rows.borrow()[1].clone();
+        assert_eq!(
+            first.value.placeholder_text().as_deref(),
+            Some("•••• (saved)")
+        );
+
+        first.keychain.set_active(false);
+        second.key.set_text("");
+        assert!(section.show_editor_problems(None));
+        assert_eq!(first.value.placeholder_text().as_deref(), Some("value"));
+        assert!(first.problem.is_visible());
+        assert_eq!(
+            first.problem.label(),
+            "Enter a value, or leave it in the keychain."
+        );
+        assert!(second.problem.is_visible());
+        assert_eq!(
+            second.problem.label(),
+            "Give this variable a name, or remove it."
+        );
+
+        first.keychain.set_active(true);
+        assert_eq!(
+            first.value.placeholder_text().as_deref(),
+            Some("•••• (saved)")
+        );
+        assert!(section.show_editor_problems(None));
+        assert!(!first.problem.is_visible());
+        assert!(second.problem.is_visible());
+        second.key.set_text("SECOND");
+        assert!(!section.show_editor_problems(None));
+        assert!(!second.problem.is_visible());
         window.destroy();
     }
 

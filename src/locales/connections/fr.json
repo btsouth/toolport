@@ -830,7 +830,6 @@
   "Saved {input}": "Enregistré {input}",
   "Saved {name}": "Enregistré {name}",
   "Saved {value1}": "Enregistré {value1}",
-  "Saved {value2}, but couldn't save: {value3}": "Enregistré {value2}, mais impossible d'enregistrer : {value3}",
   "Saved auth token": "Jeton d'authentification enregistré",
   "Saved client credentials": "Identifiants client enregistrés",
   "Saving…": "Enregistrement…",
@@ -1142,6 +1141,5 @@
   "{value0} tool-change records": "{value0} enregistrements de changement d'outil",
   "Safety is Off.": "La sécurité est désactivée.",
   "Toolport records tool changes but does not block them.": "Toolport enregistre les changements d'outils, mais ne les bloque pas.",
-  "Toolport is capturing this tool's new definition. It stays blocked until then.": "Toolport capture la nouvelle définition de cet outil. Il reste bloqué jusque-là.",
-  "A saved credential can't be renamed. Remove it and add a new one with the name you want.": "Un identifiant enregistré ne peut pas être renommé. Supprimez-le et ajoutez-en un nouveau avec le nom souhaité."
+  "Toolport is capturing this tool's new definition. It stays blocked until then.": "Toolport capture la nouvelle définition de cet outil. Il reste bloqué jusque-là."
 }

@@ -316,7 +316,6 @@
   "Environment / credential keys": "環境/認証キー",
   "Every device keeps syncing for {count} more days": "すべてのデバイスはあと {count} 日間同期し続けます",
   "Everything is included unless you uncheck it.": "チェックを外さない限り、すべてが含まれます。",
-  "Existing credentials, tool settings, and newer configuration fields are preserved. Use the server card's Credentials action to add or replace secret values.": "既存の資格情報、ツール設定、より新しい構成フィールドは保持されます。シークレットを追加または置き換えるには、サーバーカードの「資格情報」操作を使ってください。",
   "Expand to load definition.": "展開して定義を読み込む。",
   "Expand to review the changed tools": "展開して変更されたツールを確認します",
   "Export": "エクスポート",
