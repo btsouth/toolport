@@ -47239,11 +47239,15 @@ mod tests {
             fixture.tick();
         }
         conduit_lib::secret_redact::register("stopped", "LATE", secret);
+        let learned = conduit_lib::secret_redact::generation();
         for _ in 0..5 {
             fixture.tick();
             assert!(!fixture.client_list().contains(secret));
         }
         assert_eq!(fixture.list_calls(), calls_after_boot);
+        // Seen, so later ticks skip the scan. Other tests may move the shared
+        // generation further.
+        assert!(fixture.state.host.redaction_seen.load(Ordering::SeqCst) >= learned);
         assert_eq!(fixture.rescreen_log_lines(), 0);
     }
 
