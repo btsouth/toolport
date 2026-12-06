@@ -1501,6 +1501,7 @@ describe("ClientDetail shared config entries", () => {
       { id: "personal", name: "Personal", enabledServerIds: [] },
     ],
     activeProfileId: null,
+    defaultAccessContextId: "local",
     clientScopes: { windsurf: "work", "devin-cli": "personal" },
   });
 
@@ -1536,10 +1537,17 @@ describe("ClientDetail shared config entries", () => {
     view.rerender(
       detail({
         ...registry,
-        clientScopes: { ...registry.clientScopes, windsurf: "@all-enabled" },
+        clientScopes: { ...registry.clientScopes, windsurf: "@all-enabled:local" },
       }),
     );
     expect(access).toHaveTextContent("All enabled servers");
+    view.rerender(
+      detail({
+        ...registry,
+        clientScopes: { ...registry.clientScopes, windsurf: "@default-access:local" },
+      }),
+    );
+    expect(access).toHaveTextContent("Default access (from Settings)");
   });
 
   it("keeps Access enabled on the carrier and warns on Disconnect that the partner stays connected", async () => {

@@ -721,6 +721,8 @@ pub(super) fn detect_client_views() -> Result<ClientSnapshot, String> {
         .into_iter()
         .map(ClientView::from_detected)
         .collect::<Vec<_>>();
+    let all_access_id = registry.all_access_id();
+    let default_access_id = registry.default_access_id();
     for client in &mut clients {
         apply_import_state(client, &registry);
         client.shared_http = shared_http_clients.contains(&client.id);
@@ -733,8 +735,17 @@ pub(super) fn detect_client_views() -> Result<ClientSnapshot, String> {
         client.scope_id = registry
             .client_scopes
             .get(scope_owner)
-            .filter(|scope| !scope.is_empty())
-            .cloned();
+            .filter(|scope| {
+                !scope.is_empty()
+                    && !(scope.starts_with("@default-access:") && **scope == default_access_id)
+            })
+            .map(|scope| {
+                if *scope == all_access_id {
+                    crate::registry::ALL_ENABLED_ACCESS.to_string()
+                } else {
+                    scope.clone()
+                }
+            });
         client.scope_name = Some(client_access_label(&registry, client.scope_id.as_deref()));
         client.discovery_mode = registry.client_discovery.get(&client.id).cloned();
         client.inherited_discovery = registry.chosen_global_discovery_mode().map(str::to_string);
