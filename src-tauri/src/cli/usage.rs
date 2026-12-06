@@ -2575,11 +2575,10 @@ pub fn parse_claude(path: &Path) -> DaySummaries {
     let mut days = Days::new(path.components().any(|c| c.as_os_str() == "subagents"));
     let mut st = ClaudeState::default();
     read_lines(path, |line| {
-        if !(contains(line, b"\"assistant\"")
+        let matched_event = contains(line, b"\"assistant\"")
             || contains(line, b"tool_result")
-            || contains(line, b"compact")
-            || (days.project.is_none() && contains(line, b"\"cwd\"")))
-        {
+            || contains(line, b"compact");
+        if !matched_event && !(days.project.is_none() && contains(line, b"\"cwd\"")) {
             return;
         }
         let Ok(parsed) = serde_json::from_slice::<ClaudeLine>(line) else {
@@ -2591,6 +2590,9 @@ pub fn parse_claude(path: &Path) -> DaySummaries {
                 .cwd
                 .as_deref()
                 .and_then(|cwd| project_path(Path::new(cwd)));
+        }
+        if !matched_event {
+            return;
         }
         let ts = parsed.timestamp.as_deref().map(parse_iso_ms).unwrap_or(0);
         claude_line(days.at(ts), &mut st, parsed);
@@ -3270,6 +3272,10 @@ fn opencode_message(days: &mut Days, stream: &mut Stream, m: OpencodeMessage, ro
         return;
     }
     let Some(t) = m.tokens else { return };
+    if t.input == 0 && t.output == 0 && t.reasoning == 0 && t.cache.read == 0 && t.cache.write == 0
+    {
+        return;
+    }
     let model = m
         .model
         .as_deref()
@@ -3392,7 +3398,7 @@ struct OpencodeSession {
     subagent: bool,
     directory: String,
     worktree: Option<String>,
-    message_count: Option<u64>,
+    row_count: u64,
 }
 
 fn parse_opencode_session(
@@ -3465,13 +3471,20 @@ fn read_opencode_db(
         // the read-only transaction at the end of this scope releases it.
         let db = db.transaction()?;
         let mut sessions = db.prepare(
-            "SELECT s.id, s.time_created, s.time_updated, s.parent_id IS NOT NULL, s.directory, p.worktree,
-                CASE WHEN max(s.time_created, s.time_updated) >= ?1
-                    THEN (SELECT count(*) FROM message WHERE session_id = s.id)
-                END
-             FROM session s LEFT JOIN project p ON p.id = s.project_id ORDER BY s.id",
+            "SELECT s.id,
+                    s.time_created,
+                    max(s.time_updated, COALESCE(m.max_updated, 0), COALESCE(p.max_updated, 0)) AS updated,
+                    s.parent_id IS NOT NULL,
+                    s.directory,
+                    p_proj.worktree,
+                    COALESCE(m.cnt, 0) + COALESCE(p.cnt, 0) AS row_count
+             FROM session s
+             LEFT JOIN project p_proj ON p_proj.id = s.project_id
+             LEFT JOIN (SELECT session_id, max(time_updated) AS max_updated, count(*) AS cnt FROM message GROUP BY session_id) m ON m.session_id = s.id
+             LEFT JOIN (SELECT session_id, max(time_updated) AS max_updated, count(*) AS cnt FROM part GROUP BY session_id) p ON p.session_id = s.id
+             ORDER BY s.id",
         )?;
-        let sessions = sessions.query_map([since_ms.min(i64::MAX as u64) as i64], |row| {
+        let sessions = sessions.query_map([], |row| {
             Ok(OpencodeSession {
                 id: row.get(0)?,
                 created: row.get::<_, i64>(1)?.max(0) as u64,
@@ -3479,15 +3492,15 @@ fn read_opencode_db(
                 subagent: row.get(3)?,
                 directory: row.get(4)?,
                 worktree: row.get(5)?,
-                message_count: row.get::<_, Option<i64>>(6)?.map(|count| count as u64),
+                row_count: row.get::<_, i64>(6)?.max(0) as u64,
             })
         })?;
         for session in sessions {
             let session = session?;
             let entry = cached.and_then(|cache| cache.sessions.get(&session.id));
-            if let Some(count) = session.message_count {
+            if session.created.max(session.updated) >= since_ms {
                 let summary = match entry {
-                    Some(e) if e.mtime == session.updated && e.files == count => {
+                    Some(e) if e.mtime == session.updated && e.files == session.row_count => {
                         hits += 1;
                         e.clone()
                     }
@@ -3498,7 +3511,7 @@ fn read_opencode_db(
                         CacheEntry {
                             size: bytes,
                             mtime: session.updated,
-                            files: count,
+                            files: session.row_count,
                             days,
                         }
                     }
@@ -4321,11 +4334,14 @@ fn reduce(
         .map(|(path, totals)| totals.finish(&path))
         .collect();
     r.projects.sort_by(|a, b| {
-        b.list_price_usd
-            .unwrap_or(0.0)
-            .total_cmp(&a.list_price_usd.unwrap_or(0.0))
+        b.tokens
+            .cmp(&a.tokens)
+            .then_with(|| {
+                b.list_price_usd
+                    .unwrap_or(0.0)
+                    .total_cmp(&a.list_price_usd.unwrap_or(0.0))
+            })
             .then_with(|| b.resident_tokens.cmp(&a.resident_tokens))
-            .then_with(|| b.tokens.cmp(&a.tokens))
             .then_with(|| a.label.cmp(&b.label))
     });
     r.waste.mean_linger_turns = linger_turns
@@ -5241,6 +5257,16 @@ pub fn build(ctx: &Ctx, days: u32, clients: BTreeSet<Client>, use_cache: bool) -
     report
 }
 
+fn render_for_args(report: &UsageReport, style: &Style, args: &Args) -> String {
+    let by_project = args.has("by-project");
+    let windows = args.has("windows");
+    if by_project || windows {
+        render_with_details(report, style, by_project, windows)
+    } else {
+        render(report, style)
+    }
+}
+
 pub fn command(ctx: &Ctx, args: &Args) -> Result<i32, CliError> {
     let days = args.number("days", 30, 3650)?;
     let clients = parse_clients(args.value("client"))?;
@@ -5248,14 +5274,7 @@ pub fn command(ctx: &Ctx, args: &Args) -> Result<i32, CliError> {
     if ctx.json {
         ctx.emit_json(&report)?;
     } else {
-        let by_project = args.has("by-project");
-        let windows = args.has("windows");
-        let output = if by_project || windows {
-            render_with_details(&report, &ctx.style, by_project, windows)
-        } else {
-            render(&report, &ctx.style)
-        };
-        super::out(&output);
+        super::out(&render_for_args(&report, &ctx.style, args));
     }
     Ok(EXIT_OK)
 }
@@ -5379,14 +5398,15 @@ mod tests {
              );
              CREATE TABLE message (
                  id TEXT PRIMARY KEY, session_id TEXT NOT NULL, time_created INTEGER NOT NULL,
-                 data TEXT NOT NULL
+                 time_updated INTEGER NOT NULL, data TEXT NOT NULL
              );
              CREATE INDEX message_session_time_idx ON message (session_id, time_created, id);
              CREATE TABLE part (
                  id TEXT PRIMARY KEY, message_id TEXT NOT NULL, session_id TEXT NOT NULL,
-                 time_created INTEGER NOT NULL, data TEXT NOT NULL
+                 time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL, data TEXT NOT NULL
              );
-             CREATE INDEX part_message_idx ON part (message_id, id);",
+             CREATE INDEX part_message_idx ON part (message_id, id);
+             CREATE INDEX part_session_idx ON part (session_id);",
         )
         .unwrap();
         db
@@ -5427,7 +5447,7 @@ mod tests {
             ("c", "side", 0, 200),
         ] {
             db.execute(
-                "INSERT INTO message VALUES (?1, ?2, ?3, ?4)",
+                "INSERT INTO message VALUES (?1, ?2, ?3, ?3, ?4)",
                 rusqlite::params![
                     id,
                     session,
@@ -5438,14 +5458,14 @@ mod tests {
             .unwrap();
         }
         db.execute(
-            "INSERT INTO message VALUES ('bad', 'parent', ?1, 'broken JSON')",
+            "INSERT INTO message VALUES ('bad', 'parent', ?1, ?1, 'broken JSON')",
             [(ts + 2000) as i64],
         )
         .unwrap();
         let mut user_message = opencode_model(9999);
         user_message["role"] = "user".into();
         db.execute(
-            "INSERT INTO message VALUES ('user', 'parent', ?1, ?2)",
+            "INSERT INTO message VALUES ('user', 'parent', ?1, ?1, ?2)",
             rusqlite::params![(ts + 3000) as i64, user_message.to_string()],
         )
         .unwrap();
@@ -5467,18 +5487,18 @@ mod tests {
                          "output":"private-result".repeat(if tool == "bash" { 40 } else { 1 })}
             });
             db.execute(
-                "INSERT INTO part VALUES (?1, 'a', 'parent', ?2, ?3)",
+                "INSERT INTO part VALUES (?1, 'a', 'parent', ?2, ?2, ?3)",
                 rusqlite::params![format!("p{i}"), ts as i64, part.to_string()],
             )
             .unwrap();
         }
         db.execute(
-            "INSERT INTO part VALUES ('bad', 'a', 'parent', ?1, '{bad')",
+            "INSERT INTO part VALUES ('bad', 'a', 'parent', ?1, ?1, '{bad')",
             [ts as i64],
         )
         .unwrap();
         db.execute(
-            "INSERT INTO part VALUES ('text', 'a', 'parent', ?1, ?2)",
+            "INSERT INTO part VALUES ('text', 'a', 'parent', ?1, ?1, ?2)",
             rusqlite::params![ts as i64, r#"{"type":"text","tool":"mcp__fake__call"}"#],
         )
         .unwrap();
@@ -5562,7 +5582,7 @@ mod tests {
 
         db.execute(
             "UPDATE session SET time_updated = ?1 WHERE id = 'parent'",
-            [(ts + 1) as i64],
+            [(ts + 4000) as i64],
         )
         .unwrap();
         db.execute(
@@ -5574,7 +5594,7 @@ mod tests {
         assert_eq!((updated.stats.parsed, updated.stats.cached), (1, 2));
         assert_eq!(updated.totals.input, 700);
         db.execute(
-            "INSERT INTO message VALUES ('d', 'side', ?1, ?2)",
+            "INSERT INTO message VALUES ('d', 'side', ?1, ?1, ?2)",
             rusqlite::params![(ts + 2000) as i64, opencode_model(80).to_string()],
         )
         .unwrap();
@@ -5591,7 +5611,7 @@ mod tests {
         )
         .unwrap();
         db.execute(
-            "INSERT INTO message VALUES ('e', 'latest', ?1, ?2)",
+            "INSERT INTO message VALUES ('e', 'latest', ?1, ?1, ?2)",
             rusqlite::params![opts.now_ms as i64, opencode_model(30).to_string()],
         )
         .unwrap();
@@ -5708,7 +5728,7 @@ mod tests {
         )
         .unwrap();
         db.execute(
-            "INSERT INTO message VALUES ('a', 's', ?1, ?2)",
+            "INSERT INTO message VALUES ('a', 's', ?1, ?1, ?2)",
             rusqlite::params![now as i64, opencode_model(10).to_string()],
         )
         .unwrap();
@@ -5791,7 +5811,7 @@ mod tests {
         .enumerate()
         {
             db.execute(
-                "INSERT INTO message VALUES (?1, 's', ?2, ?3)",
+                "INSERT INTO message VALUES (?1, 's', ?2, ?2, ?3)",
                 rusqlite::params![i.to_string(), ts as i64, opencode_model(input).to_string()],
             )
             .unwrap();
@@ -5965,10 +5985,26 @@ mod tests {
         assert!(details.contains("Read: files"));
         assert!(details.contains("Claude Code · 7 days"));
         assert!(details.contains("1970-01-02 05:00:00.000 UTC"));
+        let plain_args = super::super::parse(&["usage".to_string()]).unwrap();
+        let plain = render_for_args(&report, &style, &plain_args);
+        assert!(plain.contains("/project-8") && !plain.contains("/project-9"));
+        assert!(!plain.contains("Top resident driver"));
+        assert!(!plain.contains("Claude Code · 5 hours"));
+        let proj_args =
+            super::super::parse(&["usage".to_string(), "--by-project".to_string()]).unwrap();
+        let proj_only = render_for_args(&report, &style, &proj_args);
+        assert!(proj_only.contains("/project-9") && proj_only.contains("Top resident driver"));
+        assert!(!proj_only.contains("Claude Code · 5 hours"));
+        let win_args =
+            super::super::parse(&["usage".to_string(), "--windows".to_string()]).unwrap();
+        let win_only = render_for_args(&report, &style, &win_args);
+        assert!(!win_only.contains("/project-9"));
+        assert!(win_only.contains("Claude Code · 7 days"));
         let argv = ["--project", "/path", "usage", "--by-project", "--windows"].map(str::to_string);
         let args = super::super::parse(&argv).unwrap();
         assert!(args.has("by-project") && args.has("windows"));
         assert_eq!(args.value("project"), Some("/path"));
+        assert_eq!(render_for_args(&report, &style, &args), details);
     }
 
     #[test]
@@ -6581,5 +6617,230 @@ mod tests {
         assert_eq!(report.totals.turns, 1);
         assert_eq!(report.totals.cache_read, 5_000);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn opencode_cache_invalidates_on_in_place_message_and_part_updates() {
+        let root = scratch("opencode-in-place-sql");
+        let db = opencode_fixture(&root);
+        let mut opts = options(
+            BTreeSet::from([Client::Opencode]),
+            Some(root.join("cache.json")),
+        );
+        opts.now_ms = parse_iso_ms("2026-11-24T12:00:00Z");
+        let ts = opts.now_ms - 60_000;
+        db.execute("INSERT INTO project VALUES ('p', '/', NULL)", [])
+            .unwrap();
+        db.execute(
+            "INSERT INTO session VALUES ('s1', 'p', '/repo', NULL, ?1, ?1)",
+            [ts as i64],
+        )
+        .unwrap();
+        let zero = serde_json::json!({
+            "role": "assistant", "providerID": "anthropic", "modelID": "claude-sonnet-4-6",
+            "tokens": {"input": 0, "output": 0, "reasoning": 0, "cache": {"read": 0, "write": 0}}
+        });
+        db.execute(
+            "INSERT INTO message VALUES ('m1', 's1', ?1, ?1, ?2)",
+            rusqlite::params![ts as i64, zero.to_string()],
+        )
+        .unwrap();
+        let part_small = serde_json::json!({
+            "type": "tool", "tool": "bash",
+            "state": {"input": {"command": "git status"}, "output": "clean"}
+        });
+        db.execute(
+            "INSERT INTO part VALUES ('p1', 'm1', 's1', ?1, ?1, ?2)",
+            rusqlite::params![ts as i64, part_small.to_string()],
+        )
+        .unwrap();
+        let sources = Sources {
+            opencode: vec![root.clone()],
+            ..Default::default()
+        };
+
+        let first = analyze(&sources, &opts, &Configured::new());
+        assert_eq!((first.stats.parsed, first.stats.cached), (1, 0));
+        assert_eq!((first.totals.turns, first.totals.input), (0, 0));
+        assert_eq!(first.totals.sessions, 0);
+        assert!(first.models.is_empty());
+        assert_eq!(first.windows.overall.five_hour.turns, 0);
+
+        // Update only message.data and message.time_updated; session.time_updated stays untouched.
+        db.execute(
+            "UPDATE message SET data = ?1, time_updated = ?2 WHERE id = 'm1'",
+            rusqlite::params![opencode_model(500).to_string(), (ts + 5_000) as i64],
+        )
+        .unwrap();
+        let after_message = analyze(&sources, &opts, &Configured::new());
+        assert_eq!(
+            (after_message.stats.parsed, after_message.stats.cached),
+            (1, 0)
+        );
+        assert_eq!(
+            (after_message.totals.turns, after_message.totals.input),
+            (1, 500)
+        );
+        let mut no_cache = options(BTreeSet::from([Client::Opencode]), None);
+        no_cache.now_ms = opts.now_ms;
+        no_cache.use_cache = false;
+        let fresh = analyze(&sources, &no_cache, &Configured::new());
+        assert_eq!(after_message.totals.input, fresh.totals.input);
+
+        // Update only part.data and part.time_updated; session and message timestamps stay untouched.
+        let part_big = serde_json::json!({
+            "type": "tool", "tool": "bash",
+            "state": {"input": {"command": "git status"}, "output": "x".repeat(4000)}
+        });
+        db.execute(
+            "UPDATE part SET data = ?1, time_updated = ?2 WHERE id = 'p1'",
+            rusqlite::params![part_big.to_string(), (ts + 10_000) as i64],
+        )
+        .unwrap();
+        let after_part = analyze(&sources, &opts, &Configured::new());
+        assert_eq!((after_part.stats.parsed, after_part.stats.cached), (1, 0));
+        let bash = after_part
+            .shell
+            .iter()
+            .find(|s| s.category == "git")
+            .unwrap();
+        assert!(bash.produced >= 1000, "{bash:?}");
+        drop(db);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn unpriced_large_project_ranks_above_tiny_priced_project() {
+        let root = scratch("project-sort-tokens");
+        let small = root.join("small-priced");
+        let large = root.join("large-unpriced");
+        std::fs::create_dir_all(&small).unwrap();
+        std::fs::create_dir_all(&large).unwrap();
+        let claude = root.join("claude");
+        let ts = "2026-11-24T10:00:00Z";
+        write_lines(
+            &claude.join("projects/small/a.jsonl"),
+            &[serde_json::json!({
+                "type":"assistant", "timestamp":ts, "cwd":small,
+                "message":{"id":"a","model":"claude-opus-5-5","usage":{"input_tokens":20,"output_tokens":5}}
+            })],
+        );
+        write_lines(
+            &claude.join("projects/large/b.jsonl"),
+            &[serde_json::json!({
+                "type":"assistant", "timestamp":ts, "cwd":large,
+                "message":{"id":"b","model":"custom-local-model","usage":{"input_tokens":500_000,"output_tokens":1_000}}
+            })],
+        );
+        let mut opts = options(BTreeSet::from([Client::Claude]), None);
+        opts.now_ms = parse_iso_ms(ts);
+        let report = analyze(
+            &Sources {
+                claude: vec![claude],
+                ..Default::default()
+            },
+            &opts,
+            &Configured::new(),
+        );
+        assert_eq!(report.projects.len(), 2);
+        assert_eq!(report.projects[0].label, format::home_relative(&large));
+        assert_eq!(report.projects[0].list_price_usd, None);
+        assert_eq!(report.projects[1].label, format::home_relative(&small));
+        assert!(report.projects[1].list_price_usd.is_some());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn legacy_opencode_json_attributes_project_from_first_valid_path() {
+        let root = scratch("opencode-legacy-project");
+        let alpha = root.join("alpha");
+        let beta = root.join("beta");
+        let sess = root.join("storage/message/sess1");
+        let mut m1 = opencode_model(40);
+        m1["time"] = serde_json::json!({"created": 1_795_478_400_000u64});
+        m1["path"] = serde_json::json!({"root": alpha, "cwd": alpha});
+        let mut m2 = opencode_model(60);
+        m2["time"] = serde_json::json!({"created": 1_795_478_410_000u64});
+        m2["path"] = serde_json::json!({"root": beta, "cwd": beta});
+        std::fs::create_dir_all(&sess).unwrap();
+        std::fs::write(sess.join("m1.json"), m1.to_string()).unwrap();
+        std::fs::write(sess.join("m2.json"), m2.to_string()).unwrap();
+        let days = parse_opencode(&sess);
+        let summary = in_window(&days, 0);
+        assert_eq!(summary.project, project_path(&alpha));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn no_cache_option_neither_reads_nor_writes_cache() {
+        let root = scratch("no-cache-never-writes");
+        let file = root.join("claude/projects/-work/s.jsonl");
+        let cache_file = root.join("never-written.json");
+        write_lines(
+            &file,
+            &[serde_json::json!({
+                "type":"assistant", "timestamp":"2026-11-24T10:00:00Z",
+                "message":{"id":"a","model":"claude-opus-5-5","usage":{"input_tokens":15,"output_tokens":3}}
+            })],
+        );
+        let mut opts = options(BTreeSet::from([Client::Claude]), Some(cache_file.clone()));
+        opts.use_cache = false;
+        opts.now_ms = parse_iso_ms("2026-11-24T12:00:00Z");
+        let report = analyze(
+            &Sources {
+                claude: vec![root.join("claude")],
+                ..Default::default()
+            },
+            &opts,
+            &Configured::new(),
+        );
+        assert_eq!(report.totals.input, 15);
+        assert!(
+            !cache_file.exists(),
+            "no-cache must never create cache file"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn claude_plain_user_cwd_sets_project_without_stamping_timestamps() {
+        let root = scratch("claude-user-cwd");
+        let repo = root.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let file = root.join("s.jsonl");
+        let user_ts = "2026-11-24T08:00:00Z";
+        let assistant_ts = "2026-11-24T10:00:00Z";
+        write_lines(
+            &file,
+            &[
+                serde_json::json!({
+                    "type": "user",
+                    "timestamp": user_ts,
+                    "cwd": repo,
+                    "message": {"role": "user", "content": "plain text prompt"}
+                }),
+                serde_json::json!({
+                    "type": "assistant",
+                    "timestamp": assistant_ts,
+                    "message": {
+                        "id": "a1",
+                        "model": "claude-opus-5-5",
+                        "usage": {"input_tokens": 12, "output_tokens": 4}
+                    }
+                }),
+            ],
+        );
+        let mut text = std::fs::read_to_string(&file).unwrap();
+        text.push_str("not json without cwd\n");
+        std::fs::write(&file, text).unwrap();
+        let summary = in_window(&parse_claude(&file), 0);
+        assert_eq!(summary.malformed_lines, 0);
+        assert_eq!(summary.project, project_path(&repo));
+        let expected_ts = parse_iso_ms(assistant_ts);
+        assert_eq!(
+            (summary.first_ms, summary.last_ms),
+            (expected_ts, expected_ts)
+        );
+        std::fs::remove_dir_all(root).unwrap();
     }
 }
