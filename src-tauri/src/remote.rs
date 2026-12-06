@@ -2254,7 +2254,9 @@ mod tests {
                 if let Some(headers) = header_keys.clone() {
                     server.unknown_fields.insert("headerKeys".into(), headers);
                 }
-                let mut connection = connect_remote_for_editor_probe(&server).unwrap();
+                let mut connection =
+                    connect_remote_for_editor_probe(&server, &std::collections::BTreeSet::new())
+                        .unwrap();
                 assert_eq!(
                     connection.call("fixture", serde_json::json!({})).unwrap()["authorization"],
                     expected_bearer

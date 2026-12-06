@@ -18845,7 +18845,8 @@ mod tests {
             .upgrade()
             .unwrap()
             .last_child()
-            // The feedback caption ends the row; the choices line comes before it.
+            // The problem label ends the row; the feedback caption and choices line come before it.
+            .and_then(|problem| problem.prev_sibling())
             .and_then(|feedback| feedback.prev_sibling())
             .and_then(|line| line.last_child())
             .and_downcast::<gtk::Button>()
