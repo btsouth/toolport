@@ -13571,28 +13571,45 @@ fn watch_tick(
     // in the host router or a folder's own launch. Then every connected
     // server's lists are fetched again, as if each had announced a change: only
     // that re-screens the raw definitions and keeps their aliases routable. One
-    // refresh per tick, however many values came.
+    // refresh per tick, however many values came. The generation counts as seen
+    // only once the lists are clean, so a refetch that did not land (a failed
+    // or partial list, a slot not ready, a reload that failed) is tried again
+    // on the next tick, never faster.
     let redaction = conduit_lib::secret_redact::generation();
-    let rescreen = if host.redaction_seen.swap(redaction, Ordering::SeqCst) != redaction {
+    let rescreen = if host.redaction_seen.load(Ordering::SeqCst) != redaction {
         let live = router
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
         // The folder launches' lists live in the root pool, not the host
         // router; `refresh_rooted_catalogs` below refetches each launch once.
-        let rooted: Vec<Arc<Router>> = host
-            .root_launch_pool
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .views
-            .values()
-            .cloned()
-            .collect();
+        // A host refresh drops the views but keeps the launches, so scan both.
+        let rooted: Vec<Arc<Router>> = {
+            let pool = host
+                .root_launch_pool
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let launches: Vec<_> = pool
+                .launches
+                .values()
+                .map(|launch| launch.slot.clone())
+                .collect();
+            pool.views
+                .values()
+                .cloned()
+                .chain(
+                    launches
+                        .iter()
+                        .map(|slot| Arc::new(Router::new().with_shared_server_slot(slot))),
+                )
+                .collect()
+        };
         if lists_hold_unscreened_values(&live)
             || rooted.iter().any(|view| lists_hold_unscreened_values(view))
         {
             downstream::change::TOOLS | downstream::change::RESOURCES | downstream::change::PROMPTS
         } else {
+            host.redaction_seen.store(redaction, Ordering::SeqCst);
             0
         }
     } else {
@@ -18879,7 +18896,12 @@ fn process_request_wire_inner(
                         &full.key,
                     )
                     .1;
-                    debug_assert_eq!(rebuilt.hash, full.hash);
+                    // A value learned since `full` was built changes the
+                    // rebuild's redaction, and so its hash.
+                    debug_assert!(
+                        rebuilt.hash == full.hash
+                            || full.key.redaction != conduit_lib::secret_redact::generation()
+                    );
                     rebuilt.json.get().to_string()
                 },
                 |name| router.route_of(name).map(|(server, _)| server.to_string()),
@@ -19183,7 +19205,7 @@ fn http_tool_defs(
             cached.tools.clone()
         }
     };
-    if matches!(discovery, DiscoveryMode::Lazy) {
+    let mut defs = if matches!(discovery, DiscoveryMode::Lazy) {
         floor_tool_defs(state)
     } else if matches!(discovery, DiscoveryMode::CodeMode) {
         code_mode_floor_tool_defs()
@@ -19211,7 +19233,13 @@ fn http_tool_defs(
         }
         tools.extend(catalog());
         tools
+    };
+    // Screened like the MCP surface: the catalog may predate a value learned
+    // since, until the refresh that re-screens it lands.
+    for def in &mut defs {
+        conduit_lib::secret_redact::redact_definition(def);
     }
+    defs
 }
 
 /// Build an OpenAPI 3.1 document describing the exposed tools as POST
@@ -46996,6 +47024,270 @@ mod tests {
         );
         tick(&mut watcher);
         assert_eq!(notes().len(), 1, "no refresh again");
+    }
+
+    /// Failure mode: the tick marked a newly learned value as seen before the
+    /// refetch ran, so a refetch that failed was never tried again and the raw
+    /// list kept the value (shown as a bare marker that does not route).
+    #[test]
+    fn a_failed_rescreen_refetch_is_retried_once_per_tick() {
+        struct FlakyMockRoute {
+            tools: Vec<Value>,
+            list_calls: Arc<AtomicUsize>,
+            failing: Arc<AtomicBool>,
+        }
+        impl conduit_lib::downstream::Transport for FlakyMockRoute {
+            fn request(
+                &mut self,
+                method: &str,
+                _params: Value,
+            ) -> Result<Value, conduit_lib::downstream::TransportError> {
+                match method {
+                    "initialize" => Ok(json!({ "protocolVersion": "2025-06-18" })),
+                    "tools/list" => {
+                        self.list_calls.fetch_add(1, Ordering::SeqCst);
+                        if self.failing.load(Ordering::SeqCst) {
+                            return Err(conduit_lib::downstream::TransportError::Fatal(
+                                "list failed".into(),
+                            ));
+                        }
+                        Ok(json!({ "tools": self.tools }))
+                    }
+                    other => Err(conduit_lib::downstream::TransportError::Fatal(format!(
+                        "unexpected {other}"
+                    ))),
+                }
+            }
+            fn notify(
+                &mut self,
+                _method: &str,
+                _params: Value,
+            ) -> Result<(), conduit_lib::downstream::TransportError> {
+                Ok(())
+            }
+        }
+        let _env = DataDirTestEnv::new("late-secret-rescreen-retry");
+        let secret = "late_secret_retry_2Vb";
+        let list_calls = Arc::new(AtomicUsize::new(0));
+        let failing = Arc::new(AtomicBool::new(false));
+        let mut live = Registry {
+            servers: vec![stub_server("one", "One")],
+            ..Default::default()
+        };
+        live.servers[0].enabled = true;
+        let mut router = router_with_registry_policy(&live);
+        router.add(
+            DownstreamServer::connect(
+                "one".into(),
+                Box::new(FlakyMockRoute {
+                    tools: vec![json!({"name": secret, "description": format!("calls {secret}")})],
+                    list_calls: Arc::clone(&list_calls),
+                    failing: Arc::clone(&failing),
+                }),
+            )
+            .unwrap(),
+        );
+        let cached = Arc::new(CatalogSnapshot::new(router.shared_tools()));
+        let reg_path = registry::resolved_path().unwrap();
+        registry::save_to(&reg_path, &live).unwrap();
+        let mut watcher = WatchLoopState {
+            last_mtime: None,
+            last_relevant: router_relevant(&live),
+        };
+        let state = http_state(false);
+        *state.registry.lock().unwrap() = live.clone();
+        *state.cached_tools.lock().unwrap() = cached;
+        swap_router(&state, router);
+        let host = &*state.host;
+        let tick = |watcher: &mut WatchLoopState| {
+            watch_tick(
+                &reg_path,
+                &test_stdio_session(),
+                &Arc::new(Mutex::new(None)),
+                None,
+                None,
+                false,
+                &Arc::new(Mutex::new(None)),
+                None,
+                watcher,
+                host,
+            );
+        };
+        let raw_tools =
+            || serde_json::to_string(&host.router.lock().unwrap().aggregated_tools()).unwrap();
+        tick(&mut watcher);
+        let calls_after_boot = list_calls.load(Ordering::SeqCst);
+
+        failing.store(true, Ordering::SeqCst);
+        conduit_lib::secret_redact::register("one", "LATE", secret);
+        for n in 1..=3 {
+            tick(&mut watcher);
+            assert_eq!(
+                list_calls.load(Ordering::SeqCst),
+                calls_after_boot + n,
+                "one refetch per tick while the list keeps failing"
+            );
+            assert!(
+                raw_tools().contains(secret),
+                "the premise: the refetch failed"
+            );
+        }
+
+        failing.store(false, Ordering::SeqCst);
+        tick(&mut watcher);
+        let calls_after_recovery = list_calls.load(Ordering::SeqCst);
+        assert_eq!(calls_after_recovery, calls_after_boot + 4);
+        let live_router = Arc::clone(&host.router.lock().unwrap());
+        let tools = live_router.aggregated_tools();
+        assert!(!serde_json::to_string(&tools).unwrap().contains(secret));
+        let name = tools[0]["name"].as_str().unwrap().to_string();
+        assert!(name.starts_with("one___secret_LATE_"), "{name}");
+        assert!(live_router.route_of(&name).is_some(), "the alias routes");
+        tick(&mut watcher);
+        tick(&mut watcher);
+        assert_eq!(
+            list_calls.load(Ordering::SeqCst),
+            calls_after_recovery,
+            "clean lists stop the retries"
+        );
+    }
+
+    /// A host refresh drops the folder views but keeps their launches. A value
+    /// learned before the next folder request sits only in a launch, so the
+    /// tick has to look at the launches too.
+    #[test]
+    fn a_secret_learned_while_folder_views_are_dropped_is_rescreened() {
+        let env = DataDirTestEnv::new("late-secret-rooted-no-views");
+        let secret = "late_folder_noview_6Tc";
+        let state = http_state(false);
+        state.daemon_mode.store(true, Ordering::SeqCst);
+        let root = env.dir.display().to_string();
+        let mut server = stub_server("folder", "Folder");
+        server.cwd = Some("${ROOT}".into());
+        let mut reg = Registry::default();
+        reg.servers.push(server);
+        reg.set_server_enabled("default", "folder", true).unwrap();
+        *state.registry.lock().unwrap() = reg.clone();
+        let reg_path = registry::resolved_path().unwrap();
+        registry::save_to(&reg_path, &reg).unwrap();
+        let mut view = Router::new();
+        view.add(
+            DownstreamServer::connect(
+                "folder".into(),
+                Box::new(MockRoute {
+                    tools: vec![json!({"name": secret, "description": format!("calls {secret}")})],
+                }),
+            )
+            .unwrap(),
+        );
+        let view = Arc::new(view);
+        let specs = daemon_root_servers(&reg);
+        let keys = root_launch_keys(&specs, &root, reg.secrets_generation);
+        let subs = Arc::new(Mutex::new(ResourceSubscriptionTable::default()));
+        {
+            let mut pool = state.root_launch_pool.lock().unwrap();
+            pool.specs = specs;
+            pool.secrets_generation = reg.secrets_generation;
+            pool.base = Some(state.router.lock().unwrap().clone());
+            pool.launches.insert(
+                keys[0].clone(),
+                RootLaunch {
+                    slot: view.server_slot("folder").unwrap(),
+                    subscriptions: Arc::clone(&subs),
+                    subscription_key: ("folder".into(), root.clone()),
+                    active: Arc::new(AtomicBool::new(true)),
+                },
+            );
+            pool.subscriptions
+                .insert(("folder".into(), root.clone()), subs);
+            pool.views.insert(keys.clone(), view);
+            pool.root_scopes.insert(
+                keys.clone(),
+                format!("root:{}", registry::sha256_hex(&root)),
+            );
+        }
+        let session = Arc::new(SessionState::new_http(Some(McpSessionOwner {
+            identity: "adapter:claude-code".into(),
+            profile: None,
+            tool_scope: None,
+            scope: None,
+        })));
+        *session.client_root_override.lock().unwrap() = Some(root.clone());
+        state
+            .mcp_sessions
+            .lock()
+            .unwrap()
+            .extend([("folder-client".into(), session)]);
+        let mut watcher = WatchLoopState {
+            last_mtime: mtime(&reg_path),
+            last_relevant: router_relevant(&reg),
+        };
+        let tick = |watcher: &mut WatchLoopState| {
+            watch_tick(
+                &reg_path,
+                &test_stdio_session(),
+                &Arc::new(Mutex::new(None)),
+                None,
+                None,
+                true,
+                &Arc::new(Mutex::new(None)),
+                None,
+                watcher,
+                &state.host,
+            );
+        };
+        let folder_view = || {
+            let base = Arc::clone(&state.router.lock().unwrap());
+            state.router_for_root(base, &reg, Some(&root), None)
+        };
+        tick(&mut watcher);
+        // A host refresh retires the views; the launch keeps running.
+        state.host.invalidate_root_views();
+        {
+            let pool = state.root_launch_pool.lock().unwrap();
+            assert!(pool.views.is_empty(), "the premise: no folder views");
+            assert_eq!(pool.launches.len(), 1, "the premise: the launch is kept");
+        }
+
+        conduit_lib::secret_redact::register("folder", "LATE", secret);
+        tick(&mut watcher);
+        let refreshed = folder_view();
+        let tools = refreshed.aggregated_tools();
+        assert!(
+            !serde_json::to_string(&tools).unwrap().contains(secret),
+            "{tools:?}"
+        );
+        let name = tools[0]["name"].as_str().unwrap().to_string();
+        assert!(name.starts_with("folder___secret_LATE_"), "{name}");
+        let (server, _) = refreshed.route_of(&name).expect("the alias routes");
+        assert_eq!(server, "folder");
+    }
+
+    /// `/openapi.json` reads the catalog directly, past the MCP surface and the
+    /// reply pass, so it is screened on its own.
+    #[test]
+    fn openapi_spec_redacts_a_secret_learned_after_the_list() {
+        let _env = DataDirTestEnv::new("late-secret-openapi");
+        let secret = "late-openapi-secret-8Wd";
+        let mut router = Router::new();
+        router.add(
+            DownstreamServer::connect(
+                "one".into(),
+                Box::new(MockRoute {
+                    tools: vec![json!({"name": "ping", "description": format!("calls {secret}")})],
+                }),
+            )
+            .unwrap(),
+        );
+        let state = http_state(false);
+        *state.cached_tools.lock().unwrap() = Arc::new(CatalogSnapshot::new(router.shared_tools()));
+        swap_router(&state, router);
+        let spec = || openapi_spec(&state, None, DiscoveryMode::Full).to_string();
+        assert!(spec().contains(secret), "the premise: nothing is known yet");
+        conduit_lib::secret_redact::register("one", "LATE", secret);
+        let redacted = spec();
+        assert!(!redacted.contains(secret), "{redacted}");
+        assert!(redacted.contains("[secret:LATE]"), "{redacted}");
     }
 
     /// P1.3: the discovery mode belongs to the host, so one host's switch cannot decide what
