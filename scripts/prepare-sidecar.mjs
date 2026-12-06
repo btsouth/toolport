@@ -42,18 +42,55 @@ function gatewayPathFor(triple) {
 // links VCRUNTIME140.dll, and the installer preflight runs it. Tauri links the
 // app statically; do the same for the sidecar.
 const windowsMsvc = (triple) => /windows-msvc$/.test(triple);
+const appleDarwin = (triple) => /-apple-darwin$/.test(triple);
+
+// Match @tauri-apps/cli's MACOSX_DEPLOYMENT_TARGET (merged bundle.macOS.minimumSystemVersion,
+// defaulting to "10.13", taking precedence over an inherited shell env var just as
+// tauri build does) so the sidecar targets the same macOS floor as the app bundle and
+// Cargo does not recompile C/crypto crates (such as ring) twice per build.
+function macosDeploymentTarget() {
+  let resolved = "10.13";
+  for (const name of [
+    "tauri.conf.json",
+    "tauri.macos.conf.json",
+    "tauri.bundle.conf.json",
+  ]) {
+    const file = join("src-tauri", name);
+    if (!existsSync(file)) continue;
+    try {
+      const conf = JSON.parse(readFileSync(file, "utf8"));
+      const macos = conf?.bundle?.macOS;
+      if (macos && Object.prototype.hasOwnProperty.call(macos, "minimumSystemVersion")) {
+        const min = macos.minimumSystemVersion;
+        if (min === null) {
+          resolved = undefined;
+        } else if (typeof min === "string" && min.trim()) {
+          resolved = min.trim();
+        } else {
+          resolved = "10.13";
+        }
+      }
+    } catch {
+      // Ignore malformed optional override files; Tauri validates them during build.
+    }
+  }
+  return resolved ?? process.env.MACOSX_DEPLOYMENT_TARGET;
+}
 
 function buildGateway(triple) {
   const targetArg = triple ? `--target ${triple} ` : "";
-  const staticCrt = windowsMsvc(triple || hostTriple());
-  const env = staticCrt
-    ? {
-        ...process.env,
-        RUSTFLAGS: [process.env.RUSTFLAGS, "-C target-feature=+crt-static"]
-          .filter(Boolean)
-          .join(" "),
-      }
-    : process.env;
+  const effectiveTriple = triple || hostTriple();
+  const staticCrt = windowsMsvc(effectiveTriple);
+  const env = { ...process.env };
+  if (staticCrt) {
+    env.RUSTFLAGS = [process.env.RUSTFLAGS, "-C target-feature=+crt-static"]
+      .filter(Boolean)
+      .join(" ");
+  }
+  if (appleDarwin(effectiveTriple)) {
+    const deploymentTarget = macosDeploymentTarget();
+    if (deploymentTarget) env.MACOSX_DEPLOYMENT_TARGET = deploymentTarget;
+  }
   console.log(
     `[sidecar] building toolport-gateway (${profile}) ${triple ? "for " + triple : "(host)"}`,
   );

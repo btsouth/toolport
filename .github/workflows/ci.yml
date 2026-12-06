@@ -617,6 +617,10 @@ jobs:
     # hang backstop, not a target - a cold run is well under it.
     timeout-minutes: 45
     runs-on: ubuntu-22.04
+    env:
+      # Optimize dev/test builds in CI: third-party crates stay cached across runs
+      # while CPU-heavy Rust tests run ~2x faster and warm relinks shrink.
+      CARGO_PROFILE_DEV_OPT_LEVEL: "1"
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
@@ -660,7 +664,7 @@ jobs:
         with:
           workspaces: src-tauri
           prefix-key: v1-rust
-          key: ci-desktop
+          key: ci-desktop-opt1
           cache-bin: "false"
           save-if: ${{ matrix.group == 'integration' && github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/next/2.0') }}
       - run: npm ci
@@ -710,10 +714,10 @@ jobs:
           --test chaos_faulty_servers --test chaos_process_kill --test chaos_registry
 
   cross-platform-rust:
-    # Waits for the cheap Linux gates so a push that fails them never takes a
-    # macOS or Windows runner. The matrix comes from ci-policy.mjs headlessMatrix:
-    # drafts get the two Linux entries only.
-    needs: [changes, frontend, clippy, rustfmt]
+    # Start as soon as check selection finishes so the macOS/Windows test leg is
+    # not delayed behind frontend/clippy. Those checks still gate merge-gate.
+    # The matrix comes from ci-policy.mjs headlessMatrix: drafts get Linux only.
+    needs: [changes]
     if: needs.changes.outputs.rust == 'true'
     name: Headless Rust tests (${{ matrix.os }}, ${{ matrix.group }})
     # Hang backstops, not targets. Linux and Windows run core and integration
@@ -729,6 +733,7 @@ jobs:
     timeout-minutes: ${{ matrix.os == 'macos-latest' && 45 || 35 }}
     env:
       TOOLPORT_TEST_FAILURE_LOG_DIR: ${{ github.workspace }}/.verify/one-gateway-failures
+      CARGO_PROFILE_DEV_OPT_LEVEL: "1"
     strategy:
       fail-fast: false
       matrix:
@@ -748,6 +753,7 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 24
+          cache: npm
 
       # The signature tests compile their output with the repository's tsc and
       # fail in CI when it is missing.
@@ -775,7 +781,7 @@ jobs:
         with:
           workspaces: src-tauri
           prefix-key: v1-rust
-          key: ci-headless
+          key: ci-headless-opt1
           cache-bin: "false"
           # Only one group per OS saves the shared dependency cache, after desktop checks.
           save-if: ${{ matrix.group != 'core' && github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/next/2.0') }}
