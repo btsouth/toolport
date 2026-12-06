@@ -1143,6 +1143,7 @@
   "Uses {client}'s access settings (they share one config file).": "使用{client}的存取設定（它們共用一個設定檔案）。",
   "Uses the Toolport entry {carrier} added. Both apps use the same access settings.": "使用{carrier}新增的 Toolport 項目。兩個應用程式使用相同的存取設定。",
   "{client}'s own settings (access: {scope}, discovery: {mode}) will be replaced by {carrier}'s, because they share one config file.": "{client}自己的設定（存取：{scope}，工具探索：{mode}）將被{carrier}的設定取代，因為它們共用一個設定檔案。",
+  "This removes {client} from the shared Toolport connection. The config file and {member}'s setup stay as they are.": "這會將 {client} 從共用的 Toolport 連線中移除。設定檔和 {member} 的設定會維持原樣。",
   "{member} uses the same config file, so Toolport stays in it for {member}, with the same access settings. This disconnects only {client}.": "{member}使用同一個設定檔案，因此 Toolport 會以相同的存取設定為{member}保留在其中。此操作只會中斷{client}的連線。",
   "{carrier} is connected to this file through Shared HTTP. Toolport can't share that entry yet. Disconnect {carrier} first or connect it with the standard entry.": "{carrier}透過 Shared HTTP 連線到此檔案。Toolport 目前還無法共用該項目。請先中斷{carrier}的連線，或使用標準項目連線。",
   "{owner}'s Toolport entry in {file} was changed or removed. Disconnect or reconnect {owner} first.": "{owner}在{file}中的 Toolport 項目已被變更或移除。請先中斷或重新連線{owner}。",

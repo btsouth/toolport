@@ -2922,6 +2922,13 @@ pub struct ClientSetupReview {
 }
 
 pub fn preview_client_setup(client_id: &str) -> Result<ClientSetupReview, String> {
+    preview_client_setup_for_profile(client_id, None)
+}
+
+pub(crate) fn preview_client_setup_for_profile(
+    client_id: &str,
+    profile: Option<&str>,
+) -> Result<ClientSetupReview, String> {
     let revision = clients::setup_revision(client_id)?;
     let client = clients::detect_client(client_id).ok_or("Unknown client")?;
     if client.error.is_some() {
@@ -2931,7 +2938,13 @@ pub fn preview_client_setup(client_id: &str) -> Result<ClientSetupReview, String
     let plan = plan_shared_connect(client_id, &registry)?;
     let keeps_servers = !matches!(plan, SharedConnect::Main);
     let shared_notice = match plan {
-        SharedConnect::Join(_, carrier) => Some(join_notice(client_id, &carrier, &registry)),
+        SharedConnect::Join(group, carrier) => Some(join_notice(
+            client_id,
+            profile,
+            &carrier,
+            &group.profile,
+            &registry,
+        )),
         _ => None,
     };
     let items = client
@@ -3243,8 +3256,14 @@ pub fn connect_step<T>(quiet: bool, f: impl FnOnce() -> Result<T, String>) -> Re
 /// reported in `keyring_asked`: that ask was the run's one, so the step's Connect is quiet
 /// and a Retry the user chooses may ask again. A dismissed ask does not come back in the
 /// same step.
-pub fn preview_step(client_id: &str, quiet: bool) -> Result<ClientSetupReview, String> {
-    review_step(quiet, || preview_client_setup(client_id))
+pub fn preview_step(
+    client_id: &str,
+    profile: Option<&str>,
+    quiet: bool,
+) -> Result<ClientSetupReview, String> {
+    review_step(quiet, || {
+        preview_client_setup_for_profile(client_id, profile)
+    })
 }
 
 fn review_step(
@@ -3907,8 +3926,15 @@ pub(crate) fn plan_shared_connect(
         return Ok(SharedConnect::Main);
     };
     let other_owner = group.owner.clone().filter(|owner| owner != client_id);
+    let changed = |member: &str| {
+        let name = clients::shared::name(member);
+        crate::i18n::trf("{owner}'s Toolport entry in {file} was changed or removed. Disconnect or reconnect {owner} first.", &[("owner", &name), ("file", &group.file())])
+    };
     match group.carrier.clone() {
-        Some(carrier) if carrier != client_id && group.connected.contains(&carrier) => {
+        Some(carrier) if carrier != client_id => {
+            if !group.connected.contains(&carrier) {
+                return Err(changed(&carrier));
+            }
             if group.shared_http {
                 let carrier = clients::shared::name(&carrier);
                 return Err(crate::i18n::trf("{carrier} is connected to this file through Shared HTTP. Toolport can't share that entry yet. Disconnect {carrier} first or connect it with the standard entry.", &[("carrier", &carrier)]));
@@ -3921,42 +3947,51 @@ pub(crate) fn plan_shared_connect(
             Ok(SharedConnect::Rewrite(group))
         }
         _ => match other_owner {
-            Some(owner) if group.connected.is_empty() => {
-                let owner = clients::shared::name(&owner);
-                Err(crate::i18n::trf("{owner}'s Toolport entry in {file} was changed or removed. Disconnect or reconnect {owner} first.", &[("owner", &owner), ("file", &group.file())]))
-            }
+            Some(owner) if group.connected.is_empty() => Err(changed(&owner)),
             _ => Ok(SharedConnect::Main),
         },
     }
 }
 
 /// The review text for a join (sections 6.2 and 11d).
-pub(crate) fn join_notice(client_id: &str, carrier: &str, current: &Registry) -> String {
+fn join_notice(
+    client_id: &str,
+    profile: Option<&str>,
+    carrier: &str,
+    carrier_env_profile: &Option<String>,
+    current: &Registry,
+) -> String {
     let carrier_name = clients::shared::name(carrier);
     let mut text = crate::i18n::trf(
         "Uses the Toolport entry {carrier} added. Both apps use the same access settings.",
         &[("carrier", &carrier_name)],
     );
-    let scope = |id: &str| {
+    let scope = profile.or_else(|| {
         current
             .client_scopes
-            .get(id)
-            .filter(|s| !s.is_empty())
-            .cloned()
-    };
+            .get(client_id)
+            .filter(|scope| !scope.is_empty())
+            .map(String::as_str)
+    });
+    let carrier_scope =
+        clients::resolve_launch_profile(current, Some(carrier), carrier_env_profile);
+    let scope_differs =
+        scope.is_some_and(|scope| Some(current.resolve_profile_id(scope.trim())) != carrier_scope);
     let mode = |id: &str| current.client_discovery_mode(id).map(str::to_string);
     let differs = |own: Option<String>, theirs: Option<String>| own.is_some() && own != theirs;
-    if differs(scope(client_id), scope(carrier)) || differs(mode(client_id), mode(carrier)) {
-        let access = scope(client_id).map_or_else(
-            || crate::i18n::tr("Default access"),
-            |id| {
-                current
-                    .profiles
-                    .iter()
-                    .find(|profile| profile.id == id)
-                    .map_or(id, |profile| profile.name.clone())
-            },
-        );
+    if scope_differs || differs(mode(client_id), mode(carrier)) {
+        let scope_id = current.resolve_profile_id(scope.unwrap_or_default().trim());
+        let access = if scope_id == current.default_access_id() {
+            crate::i18n::tr("Default access")
+        } else if scope_id == current.all_access_id() {
+            crate::i18n::tr("All enabled servers")
+        } else {
+            current
+                .profiles
+                .iter()
+                .find(|profile| profile.id == scope_id)
+                .map_or(scope_id, |profile| profile.name.clone())
+        };
         let discovery = mode(client_id).unwrap_or_else(|| crate::i18n::tr("Auto"));
         text.push(' ');
         text.push_str(&crate::i18n::trf("{client}'s own settings (access: {scope}, discovery: {mode}) will be replaced by {carrier}'s, because they share one config file.", &[("client", &clients::shared::name(client_id)), ("scope", &access), ("mode", &discovery), ("carrier", &carrier_name)]));
@@ -4106,7 +4141,18 @@ fn handover(
         .ok_or("No client is left on the shared entry")?;
     let _locks = lock_clients(&[client_id, &successor])?;
     update(&|registry| clients::shared::copy_access(registry, client_id, &successor))?;
-    let outcome = group.rewrite(&successor, group.profile.as_deref())?;
+    let managed = &current.client_managed_entries;
+    let outcome = if group.carrier_state(managed) == GatewayEntryState::Customized {
+        let expected_profile = managed.get(client_id).and_then(|record| {
+            record
+                .env
+                .get(crate::brand::PROFILE)
+                .or_else(|| record.env.get(crate::brand::PROFILE_LEGACY))
+        });
+        group.handover_customized(client_id, &successor, expected_profile.map(String::as_str))?
+    } else {
+        group.rewrite(&successor, group.profile.as_deref())?
+    };
     finish_client_config_mutation(outcome, |managed| {
         update(&|registry| {
             leave(registry);

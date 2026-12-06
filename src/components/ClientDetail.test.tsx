@@ -4,6 +4,7 @@ import { TooltipProvider } from "@/components/ui/tooltip";
 import userEvent from "@testing-library/user-event";
 import { ClientDetail } from "./ClientDetail";
 import { setLanguage } from "@/lib/i18n";
+import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
 import {
   resetClientNotices,
   setConnectNotice,
@@ -14,6 +15,7 @@ import {
   importServers,
   setClientDiscovery,
   previewImportServers,
+  previewClientSetup,
   listClientRecoveries,
   retryClientRecovery,
   type ClientRecovery,
@@ -1520,7 +1522,10 @@ describe("ClientDetail shared config entries", () => {
         onRegistryChange={vi.fn()}
       />
     );
-    const registry = registryWithProfiles();
+    const registry = {
+      ...registryWithProfiles(),
+      clientDiscovery: { windsurf: "lazy", "devin-cli": "full" },
+    };
     const view = render(detail(registry));
     expect(screen.getByText("Shared with Devin Desktop")).toBeInTheDocument();
     expect(
@@ -1529,6 +1534,9 @@ describe("ClientDetail shared config entries", () => {
       ),
     ).toBeInTheDocument();
     const access = screen.getByRole("combobox", { name: "Access" });
+    const discovery = screen.getByRole("combobox", { name: "Discovery mode" });
+    expect(discovery).toBeDisabled();
+    expect(discovery).toHaveTextContent("Lazy · search");
     expect(access).toBeDisabled();
     expect(access).toHaveTextContent("Work");
     expect(
@@ -1538,9 +1546,12 @@ describe("ClientDetail shared config entries", () => {
       detail({
         ...registry,
         clientScopes: { ...registry.clientScopes, windsurf: "@all-enabled:local" },
+        clientDiscovery: { ...registry.clientDiscovery, windsurf: "grouped" },
       }),
     );
     expect(access).toHaveTextContent("All enabled servers");
+    expect(discovery).toBeDisabled();
+    expect(discovery).toHaveTextContent("Grouped · per-server");
     view.rerender(
       detail({
         ...registry,
@@ -1548,6 +1559,111 @@ describe("ClientDetail shared config entries", () => {
       }),
     );
     expect(access).toHaveTextContent("Default access (from Settings)");
+  });
+
+  it.each(["managed", "customized"] as const)(
+    "explains what Disconnect does for a joined client with a %s entry",
+    async (entryState) => {
+      render(
+        <ClientDetail
+          client={client({
+            id: "devin-cli",
+            name: "Devin CLI",
+            gatewayInstalled: true,
+            entryState,
+            shared: { joined: true, with: "Devin Desktop", carrierId: "windsurf" },
+          })}
+          registry={registryWithProfiles()}
+          onChanged={vi.fn()}
+          onRegistryChange={vi.fn()}
+        />,
+      );
+      expect(screen.queryByRole("button", { name: "Reset to default" })).toBeNull();
+      await userEvent.click(screen.getByRole("button", { name: "Disconnect" }));
+      expect(
+        await screen.findByText(
+          "This removes Devin CLI from the shared Toolport connection. The config file and Devin Desktop's setup stay as they are.",
+        ),
+      ).toBeVisible();
+    },
+  );
+
+  it("shows handover in the customized carrier's Disconnect confirmation", async () => {
+    render(
+      <ClientDetail
+        client={client({
+          id: "windsurf",
+          name: "Devin Desktop",
+          gatewayInstalled: true,
+          entryState: "customized",
+          shared: { joined: false, with: "Devin CLI" },
+        })}
+        registry={registryWithProfiles()}
+        onChanged={vi.fn()}
+        onRegistryChange={vi.fn()}
+      />,
+    );
+    await userEvent.click(screen.getByRole("button", { name: "Disconnect" }));
+    expect(await screen.findByText(/Toolport stays in it for Devin CLI/)).toBeVisible();
+  });
+
+  it("reviews the unsaved Access choice before joining a shared config file", async () => {
+    const notice =
+      "Devin CLI's own settings (access: Personal, discovery: Auto) will be replaced by Devin Desktop's, because they share one config file.";
+    const review = {
+      configPath: "/fixture/config",
+      backupDir: "/fixture/backups",
+      revision: "reviewed",
+      items: [],
+      gatewaySettings: [],
+      sharedNotice: notice,
+    };
+    const ipc = vi.fn().mockReturnValue(review);
+    mockIPC(ipc);
+    const api = await vi.importActual<typeof import("@/lib/api")>("@/lib/api");
+    vi.mocked(previewClientSetup).mockImplementationOnce(api.previewClientSetup);
+    render(
+      <ClientDetail
+        client={client({ id: "devin-cli", name: "Devin CLI" })}
+        registry={{ ...registryWithProfiles(), clientScopes: { windsurf: "work" } }}
+        onChanged={vi.fn()}
+        onRegistryChange={vi.fn()}
+      />,
+    );
+    try {
+      await userEvent.click(screen.getByRole("combobox", { name: "Access" }));
+      await userEvent.click(await screen.findByRole("option", { name: "Personal" }));
+      await userEvent.click(screen.getByRole("button", { name: "Connect to Toolport" }));
+      expect(await screen.findByText(notice)).toBeVisible();
+      expect(ipc).toHaveBeenCalledWith("preview_client_setup", {
+        clientId: "devin-cli",
+        quiet: false,
+        profile: "personal",
+      });
+    } finally {
+      clearMocks();
+    }
+  });
+
+  it("blocks confirmation if Connect review reports a customized carrier", async () => {
+    const refusal =
+      "Devin Desktop's Toolport entry in /fixture/config was changed or removed. Disconnect or reconnect Devin Desktop first.";
+    vi.mocked(previewClientSetup).mockRejectedValueOnce(refusal);
+    render(
+      <ClientDetail
+        client={client({ id: "devin-cli", name: "Devin CLI" })}
+        registry={registryWithProfiles()}
+        onChanged={vi.fn()}
+        onRegistryChange={vi.fn()}
+      />,
+    );
+    await userEvent.click(screen.getByRole("button", { name: "Connect to Toolport" }));
+    expect(await screen.findByText(refusal)).toBeVisible();
+    expect(
+      within(screen.getByRole("dialog")).queryByRole("button", {
+        name: "Connect to Toolport",
+      }),
+    ).toBeNull();
   });
 
   it("keeps Access enabled on the carrier and warns on Disconnect that the partner stays connected", async () => {

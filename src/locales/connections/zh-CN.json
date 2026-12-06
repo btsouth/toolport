@@ -1143,6 +1143,7 @@
   "Uses {client}'s access settings (they share one config file).": "使用{client}的访问设置（它们共用一个配置文件）。",
   "Uses the Toolport entry {carrier} added. Both apps use the same access settings.": "使用{carrier}添加的 Toolport 条目。两个应用使用相同的访问设置。",
   "{client}'s own settings (access: {scope}, discovery: {mode}) will be replaced by {carrier}'s, because they share one config file.": "{client}自己的设置（访问：{scope}，工具发现：{mode}）将被{carrier}的设置替换，因为它们共用一个配置文件。",
+  "This removes {client} from the shared Toolport connection. The config file and {member}'s setup stay as they are.": "这会断开 {client} 与共享 Toolport 连接的关联。配置文件和 {member} 的设置保持不变。",
   "{member} uses the same config file, so Toolport stays in it for {member}, with the same access settings. This disconnects only {client}.": "{member}使用同一个配置文件，因此 Toolport 会以相同的访问设置为{member}保留在其中。此操作只会断开{client}。",
   "{carrier} is connected to this file through Shared HTTP. Toolport can't share that entry yet. Disconnect {carrier} first or connect it with the standard entry.": "{carrier}通过 Shared HTTP 连接到此文件。Toolport 暂时无法共享该条目。请先断开{carrier}，或使用标准条目连接它。",
   "{owner}'s Toolport entry in {file} was changed or removed. Disconnect or reconnect {owner} first.": "{owner}在{file}中的 Toolport 条目已被更改或删除。请先断开或重新连接{owner}。",
