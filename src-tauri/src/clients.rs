@@ -3916,10 +3916,12 @@ pub struct ParsedSnippetServer {
     /// with one are refused rather than saved without it.
     #[serde(skip)]
     pub unsupported_headers: bool,
-    /// The paste sets environment variables. A remote server cannot use them,
-    /// and a vaulted one would go out as its bearer token, so it is refused.
-    #[serde(skip)]
-    pub plain_env: bool,
+    /// A native setting that explicitly names the bearer token variable.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bearer_env: Option<String>,
+    /// Remote environment rows omitted from the paste.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub skipped_env: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -3958,8 +3960,9 @@ fn json_server_with_values(name: &str, def: &serde_json::Value) -> ParsedSnippet
     // ownership matching and import need both visible as env_keys). Tabnine nests
     // remote headers under `requestInit.headers`, the MCP SDK transport option.
     let mut env: Vec<SnippetEnvVar> = Vec::new();
-    push_new_env(&mut env, def.get("env"));
-    let plain_env = !env.is_empty();
+    for field in ["env", "environment", "envs"] {
+        push_new_env(&mut env, def.get(field));
+    }
     let unsupported_headers = fold_headers(def, &mut env);
     // `type` is the common hint key (VS Code, Droid); Kimi Code marks legacy
     // SSE endpoints with `transport: "sse"` instead. Both mean the same thing
@@ -3968,8 +3971,9 @@ fn json_server_with_values(name: &str, def: &serde_json::Value) -> ParsedSnippet
     // (the value never sits in the file). Surface the var NAME as a value-less
     // env key so import vaults the token and remote connects send it as
     // `Authorization: Bearer` (see `remote::first_vaulted_secret`).
-    if let Some(var) = def.get("bearerTokenEnvVar").and_then(|v| v.as_str()) {
-        if !var.is_empty() && !env.iter().any(|e| e.key == var) {
+    let bearer_env = crate::import_credentials::bearer_env(def).map(String::from);
+    if let Some(var) = &bearer_env {
+        if !env.iter().any(|e| &e.key == var) {
             env.push(SnippetEnvVar {
                 key: var.to_string(),
                 value: None,
@@ -3989,7 +3993,8 @@ fn json_server_with_values(name: &str, def: &serde_json::Value) -> ParsedSnippet
         url,
         env,
         unsupported_headers,
-        plain_env,
+        bearer_env,
+        skipped_env: Vec::new(),
     }
 }
 
@@ -4162,8 +4167,6 @@ fn refused_header(servers: &[ParsedSnippetServer]) -> Option<claude_add::PasteEr
     let remote = || servers.iter().filter(|server| server.transport != "stdio");
     if remote().any(|server| server.unsupported_headers) {
         Some(claude_add::PasteError::CustomHeader)
-    } else if remote().any(|server| server.plain_env) {
-        Some(claude_add::PasteError::EnvOnRemote)
     } else {
         None
     }
@@ -4189,12 +4192,54 @@ pub fn parse_snippet_for_user(content: &str) -> Result<Vec<ParsedSnippetServer>,
     if let Err(error) = claude_add::parse(content.trim()) {
         return Err(SnippetError(SnippetErrorKind::Command(error)));
     }
-    let servers =
+    let mut servers =
         parse_snippet_formats(content).map_err(|_| SnippetError(SnippetErrorKind::Unreadable))?;
-    match refused_header(&servers) {
-        Some(error) => Err(SnippetError(SnippetErrorKind::Command(error))),
-        None => Ok(servers),
+    if let Some(error) = refused_header(&servers) {
+        return Err(SnippetError(SnippetErrorKind::Command(error)));
     }
+    for server in &mut servers {
+        filter_remote_snippet(server);
+    }
+    if let [server] = servers.as_mut_slice() {
+        // A single paste goes through the editor's typed-row save.
+        if !server.skipped_env.is_empty() {
+            return Err(SnippetError(SnippetErrorKind::Command(
+                claude_add::PasteError::EnvOnRemote,
+            )));
+        }
+        if let Some(bearer) = &server.bearer_env {
+            let has_header = server
+                .env
+                .iter()
+                .any(|row| row.key.eq_ignore_ascii_case("authorization"));
+            if has_header {
+                server.env.retain(|row| {
+                    &row.key != bearer || row.key.eq_ignore_ascii_case("authorization")
+                });
+            } else if let Some(row) = server.env.iter_mut().find(|row| &row.key == bearer) {
+                row.key = "Authorization".into();
+            }
+        }
+    }
+    Ok(servers)
+}
+
+fn filter_remote_snippet(server: &mut ParsedSnippetServer) {
+    if server.transport == "stdio" {
+        return;
+    }
+    server.env.retain(|row| {
+        let keep = crate::import_credentials::remote_row_allowed(
+            &row.key,
+            false,
+            None,
+            server.bearer_env.as_deref(),
+        );
+        if !keep {
+            server.skipped_env.push(row.key.clone());
+        }
+        keep
+    });
 }
 
 /// Parse a pasted config snippet, auto-detecting the format.
@@ -4206,11 +4251,19 @@ pub fn parse_snippet_for_user(content: &str) -> Result<Vec<ParsedSnippetServer>,
 /// Unlike `detect_clients`, this includes env-var values because the user
 /// explicitly pasted them.
 pub fn parse_snippet(content: &str) -> Result<Vec<ParsedSnippetServer>, String> {
-    let servers = parse_snippet_formats(content)?;
-    match refused_header(&servers) {
-        Some(error) => Err(error.message()),
-        None => Ok(servers),
+    let mut servers = parse_snippet_formats(content)?;
+    if let Some(error) = refused_header(&servers) {
+        return Err(error.message());
     }
+    for server in &mut servers {
+        filter_remote_snippet(server);
+    }
+    if let [server] = servers.as_slice() {
+        if !server.skipped_env.is_empty() {
+            return Err(claude_add::PasteError::EnvOnRemote.message());
+        }
+    }
+    Ok(servers)
 }
 
 /// [`parse_snippet`] before the header check.
@@ -4676,7 +4729,6 @@ fn parse_toml_snippet(content: &str) -> Result<Vec<ParsedSnippetServer>, String>
                 })
                 .unwrap_or_default();
             let type_hint = def.get("type").and_then(|t| t.as_str());
-            let plain_env = !env.is_empty();
             let unsupported_headers =
                 fold_headers(&serde_json::to_value(def).unwrap_or_default(), &mut env);
             let transport = classify(&command, &url, type_hint);
@@ -4688,7 +4740,8 @@ fn parse_toml_snippet(content: &str) -> Result<Vec<ParsedSnippetServer>, String>
                 url,
                 env,
                 unsupported_headers,
-                plain_env,
+                bearer_env: None,
+                skipped_env: Vec::new(),
             }
         })
         .collect();
@@ -4756,7 +4809,6 @@ fn parse_yaml_snippet(content: &str) -> Result<Vec<ParsedSnippetServer>, String>
                             .collect()
                     })
                     .unwrap_or_default();
-                let plain_env = !env.is_empty();
                 let unsupported_headers = yaml_fold_headers(def, &mut env);
                 let transport = classify(&command, &url, str_of("type").as_deref());
                 Some(ParsedSnippetServer {
@@ -4767,7 +4819,8 @@ fn parse_yaml_snippet(content: &str) -> Result<Vec<ParsedSnippetServer>, String>
                     url,
                     env,
                     unsupported_headers,
-                    plain_env,
+                    bearer_env: None,
+                    skipped_env: Vec::new(),
                 })
             })
             .collect();
@@ -4806,7 +4859,6 @@ fn parse_yaml_snippet(content: &str) -> Result<Vec<ParsedSnippetServer>, String>
                             .collect()
                     })
                     .unwrap_or_default();
-                let plain_env = !env.is_empty();
                 let unsupported_headers = yaml_fold_headers(def, &mut env);
                 let transport = classify(&command, &url, str_of("type").as_deref());
                 Some(ParsedSnippetServer {
@@ -4817,7 +4869,8 @@ fn parse_yaml_snippet(content: &str) -> Result<Vec<ParsedSnippetServer>, String>
                     url,
                     env,
                     unsupported_headers,
-                    plain_env,
+                    bearer_env: None,
+                    skipped_env: Vec::new(),
                 })
             })
             .collect();
@@ -4865,7 +4918,6 @@ fn parse_yaml_snippet(content: &str) -> Result<Vec<ParsedSnippetServer>, String>
                     })
                     .unwrap_or_default();
 
-                let plain_env = !env.is_empty();
                 let unsupported_headers = yaml_fold_headers(def, &mut env);
                 let transport = classify(&command, &url, str_of("type").as_deref());
 
@@ -4877,7 +4929,8 @@ fn parse_yaml_snippet(content: &str) -> Result<Vec<ParsedSnippetServer>, String>
                     url,
                     env,
                     unsupported_headers,
-                    plain_env,
+                    bearer_env: None,
+                    skipped_env: Vec::new(),
                 })
             })
             .collect();
@@ -5072,10 +5125,6 @@ fn opencode_server_with_values(
     }
     env.sort_by(|left, right| left.key.cmp(&right.key));
     env.dedup_by(|left, right| left.key == right.key);
-    let plain_env = obj
-        .get("environment")
-        .and_then(|environment| environment.as_object())
-        .is_some_and(|environment| !environment.is_empty());
     let unsupported_headers = obj
         .get("headers")
         .and_then(|headers| headers.as_object())
@@ -5097,7 +5146,8 @@ fn opencode_server_with_values(
         url,
         env,
         unsupported_headers,
-        plain_env,
+        bearer_env: None,
+        skipped_env: Vec::new(),
     }))
 }
 

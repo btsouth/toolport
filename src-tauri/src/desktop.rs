@@ -158,10 +158,15 @@ async fn probe_registered(server_id: String) -> Result<ProbeResult, String> {
 /// persists anything; secret values the user typed ride in on `entry.env`, and
 /// for an edit the entry keeps its id so already-vaulted secrets resolve.
 #[tauri::command]
-async fn test_server(entry: ServerEntry) -> Result<ProbeResult, String> {
-    tauri::async_runtime::spawn_blocking(move || probe_one(&entry))
-        .await
-        .map_err(|e| e.to_string())
+async fn test_server(mut entry: ServerEntry) -> Result<ProbeResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let saved = crate::registry_controller::read_registry_exact_or_default()?;
+        let before = saved.servers.iter().find(|server| server.id == entry.id);
+        crate::registry_controller::validate_editor_probe(before, &mut entry)?;
+        Ok(probe_one(&entry))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// Probe every supported MCP client and return its current server configuration.
@@ -481,10 +486,11 @@ fn prewarm_launcher(server: &ServerEntry) {
 
 #[tauri::command]
 fn update_server(state: State<RegistryState>, entry: ServerEntry) -> Result<Registry, String> {
-    let (reg, _) = write_registry(state.inner(), |reg| {
-        crate::registry_controller::apply_update_entry(reg, entry)
-    })?;
-    Ok(reg)
+    crate::registry_controller::commit_edit_storing_token(
+        &entry.id,
+        |reg| crate::registry_controller::apply_update_entry(reg, entry.clone()),
+        |edit| Ok(write_registry(state.inner(), edit)?.0),
+    )
 }
 
 #[tauri::command]

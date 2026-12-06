@@ -1138,5 +1138,6 @@
   "{value0} tool-change records": "{value0} Tool-Änderungsprotokolle",
   "Safety is Off.": "Sicherheit ist aus.",
   "Toolport records tool changes but does not block them.": "Toolport protokolliert Tool-Änderungen, blockiert sie aber nicht.",
-  "Toolport is capturing this tool's new definition. It stays blocked until then.": "Toolport erfasst die neue Definition dieses Tools. Bis dahin bleibt es blockiert."
+  "Toolport is capturing this tool's new definition. It stays blocked until then.": "Toolport erfasst die neue Definition dieses Tools. Bis dahin bleibt es blockiert.",
+  "A saved credential can't be renamed. Remove it and add a new one with the name you want.": "Gespeicherte Anmeldeinformationen können nicht umbenannt werden. Entfernen Sie sie und fügen Sie neue mit dem gewünschten Namen hinzu."
 }
