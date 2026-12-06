@@ -1390,13 +1390,21 @@ fn take_remote_authorization(
         {
             continue;
         }
+        let saved = saved_keychain_row(Some(previous), row);
+        if saved && row.key == crate::secrets::HTTP_AUTH_KEY {
+            continue;
+        }
         if taken.is_some() {
             return Err(crate::i18n::trf(
                 "Use each variable name once. Rename or remove the second {value0}.",
                 &[("value0", &row.key)],
             ));
         }
-        token = Some(validated_bearer(row.value.as_deref().unwrap_or_default())?.to_string());
+        token = Some(if saved {
+            carried_bearer(&entry.id, &row.key)?
+        } else {
+            validated_bearer(row.value.as_deref().unwrap_or_default())?.to_string()
+        });
         taken = Some(row.key.clone());
     }
     if let Some(key) = taken {
@@ -1406,6 +1414,87 @@ fn take_remote_authorization(
         }
     }
     Ok(token)
+}
+
+/// A keychain row the edit left as it was saved. It holds a stored secret, not
+/// a newly typed value, so switching the server to remote carries it over as
+/// the bearer instead of asking for a value the editor cannot show.
+fn saved_keychain_row(previous: Option<&ServerEntry>, row: &registry::EnvVar) -> bool {
+    row.value.is_none()
+        && keychain_env(row)
+        && previous.is_some_and(|previous| {
+            previous
+                .env
+                .iter()
+                .any(|old| old.key == row.key && keychain_env(old) && old.value.is_none())
+        })
+}
+
+/// The saved value of a bearer-named keychain row, as a bearer token.
+fn carried_bearer(server_id: &str, key: &str) -> Result<String, String> {
+    let value = crate::secrets::get_vault_secret_result(server_id, key)?.ok_or_else(|| {
+        crate::i18n::trf(
+            "{value0} has no saved value to send as this server's bearer token. Remove it and add the token again.",
+            &[("value0", key)],
+        )
+    })?;
+    Ok(validated_bearer(&value)?.to_string())
+}
+
+fn keychain_env(row: &registry::EnvVar) -> bool {
+    row.secret && !row.unknown_fields.contains_key("source")
+}
+
+fn declared_vault_key(server: &ServerEntry, key: &str) -> bool {
+    server
+        .env
+        .iter()
+        .any(|row| row.key == key && keychain_env(row))
+        || server.launch.iter().flat_map(|l| &l.inputs).any(|input| {
+            input.key == key && input.secret && !input.unknown_fields.contains_key("source")
+        })
+        || (key == crate::secrets::IMPORTED_URL_KEY
+            && crate::import_credentials::has_imported_url(server))
+        || crate::import_credentials::header_row(server.unknown_fields.get("headerKeys"), key)
+}
+
+fn shared_owner_declares(registry: &Registry, id: &str, key: &str) -> bool {
+    let Ok(owner) = crate::local_auth::owner_in(registry, id) else {
+        return true;
+    };
+    registry.servers.iter().any(|other| {
+        other.id != id
+            && declared_vault_key(other, key)
+            && crate::local_auth::owner_in(registry, &other.id).map_or(true, |other| other == owner)
+    })
+}
+
+/// Keychain values an edit stops declaring. They are cleared with the registry
+/// write: a removed bearer slot is otherwise still sent
+/// (`remote::current_credential`), and any other leftover would be picked up by
+/// a later row with the same name.
+fn dropped_vault_keys(
+    before: &Registry,
+    after: &Registry,
+    server_id: &str,
+) -> std::collections::BTreeSet<String> {
+    let previous = before.servers.iter().find(|server| server.id == server_id);
+    let next = after.servers.iter().find(|server| server.id == server_id);
+    let (Some(previous), Some(next)) = (previous, next) else {
+        return Default::default();
+    };
+    let mut dropped: std::collections::BTreeSet<String> = previous
+        .env
+        .iter()
+        .filter(|row| keychain_env(row))
+        .map(|row| row.key.clone())
+        .filter(|key| !declared_vault_key(next, key) && !shared_owner_declares(after, server_id, key))
+        .collect();
+    // A removed bearer also takes the sign-in that would mint a new one.
+    if dropped.contains(crate::secrets::HTTP_AUTH_KEY) {
+        dropped.extend(crate::remote::OAUTH_STATE_KEYS.map(String::from));
+    }
+    dropped
 }
 
 /// Commits an edit that may hand back a typed token (see
@@ -1427,10 +1516,32 @@ where
     let before = read_registry_exact_or_default()?;
     let mut prepared = before.clone();
     let token = edit(&mut prepared)?;
+    let dropped = dropped_vault_keys(&before, &prepared, server_id);
     let Some(token) = token else {
-        return write(&mut |registry| match edit(registry)? {
-            None => Ok(()),
-            Some(_) => Err(changed()),
+        if dropped.is_empty() {
+            return write(&mut |registry| {
+                let previous = registry.clone();
+                match edit(registry)? {
+                    None if dropped_vault_keys(&previous, registry, server_id).is_empty() => Ok(()),
+                    _ => Err(changed()),
+                }
+            });
+        }
+        let _lock = acquire_auth_lock(server_id)?;
+        return crate::import_credentials::transaction(|writes| {
+            for key in &dropped {
+                writes.clear(server_id, key)?;
+            }
+            write(&mut |registry| {
+                let previous = registry.clone();
+                if edit(registry)?.is_some()
+                    || dropped_vault_keys(&previous, registry, server_id) != dropped
+                {
+                    return Err(changed());
+                }
+                registry.secrets_generation = registry.secrets_generation.wrapping_add(1);
+                Ok(())
+            })
         });
     };
     let legacy_keys = |before: &Registry, after: &Registry| {
@@ -1459,7 +1570,12 @@ where
             .map(|row| row.key.clone())
             .collect::<std::collections::BTreeSet<_>>()
     };
-    let removed = legacy_keys(&before, &prepared);
+    let cleared = |before: &Registry, after: &Registry| {
+        let mut keys = legacy_keys(before, after);
+        keys.extend(dropped_vault_keys(before, after, server_id));
+        keys
+    };
+    let removed = cleared(&before, &prepared);
     store_credential(
         server_id,
         crate::secrets::HTTP_AUTH_KEY,
@@ -1467,15 +1583,16 @@ where
         true,
         |_, _| {
             crate::import_credentials::transaction(|writes| {
-                for key in &removed {
-                    writes.clear(server_id, key)?;
-                }
                 write(&mut |registry| {
                     let before = registry.clone();
                     if edit(registry)?.as_deref() != Some(token.as_str())
-                        || legacy_keys(&before, registry) != removed
+                        || cleared(&before, registry) != removed
                     {
                         return Err(changed());
+                    }
+                    // After the edit: a carried-over row reads its old slot.
+                    for key in &removed {
+                        writes.clear(server_id, key)?;
                     }
                     registry.secrets_generation = registry.secrets_generation.wrapping_add(1);
                     Ok(())
@@ -2429,6 +2546,7 @@ pub(crate) fn validate_editor_probe(
 ) -> Result<(), String> {
     refuse_new_remote_env(before, probe)?;
     if is_remote_entry(probe) {
+        let probe_id = probe.id.clone();
         let header_keys = probe.unknown_fields.get("headerKeys");
         for row in &mut probe.env {
             if (row.key.eq_ignore_ascii_case("authorization")
@@ -2443,9 +2561,16 @@ pub(crate) fn validate_editor_probe(
                             .any(|old| old.key == row.key && old.value == row.value)
                 })
             {
-                let token = validated_bearer(row.value.as_deref().unwrap_or_default())?;
+                let token = if saved_keychain_row(before, row) {
+                    if row.key == crate::secrets::HTTP_AUTH_KEY {
+                        continue;
+                    }
+                    carried_bearer(&probe_id, &row.key)?
+                } else {
+                    validated_bearer(row.value.as_deref().unwrap_or_default())?.to_string()
+                };
                 row.key = crate::secrets::HTTP_AUTH_KEY.into();
-                row.value = Some(token.to_string());
+                row.value = Some(token);
                 row.secret = true;
             }
         }
@@ -8450,8 +8575,8 @@ API_KEY = "synthetic-first-origin"
                         get_secret_result(&id, HTTP_AUTH_KEY).unwrap().as_deref(),
                         Some("replacement")
                     );
-                    assert_eq!(get_secret_result(&id, "Authorization").unwrap(), None);
                     edit(&mut old.clone())?;
+                    assert_eq!(get_secret_result(&id, "Authorization").unwrap(), None);
                     Err("injected registry write failure".into())
                 })
                 .unwrap_err();
@@ -8488,6 +8613,167 @@ API_KEY = "synthetic-first-origin"
                 assert_eq!(get_secret_result(&id, "Authorization").unwrap(), None);
             });
         }
+    }
+
+    /// Removing a stored row in either editor clears its keychain value in the
+    /// same transaction as the registry write. A removed bearer is no longer
+    /// sent, and a failed registry write puts the value back.
+    #[test]
+    fn removing_a_stored_row_clears_its_keychain_value() {
+        use crate::secrets::{get_secret_result, HTTP_AUTH_KEY};
+        for path in ["react", "gtk"] {
+            crate::secrets::tests::with_isolated_vault(|| {
+                let (_, id) = registry::update(|registry| {
+                    Ok(registry.add_server(entry_from_fields(fields("remote", "http")).unwrap()))
+                })
+                .unwrap();
+                set_server_secret(&id, "Authorization", "Bearer typed-token").unwrap();
+                let sign_in = crate::remote::OAUTH_STATE_KEY;
+                crate::secrets::set_secret(&id, sign_in, "{}").unwrap();
+                let saved = registry::load().unwrap();
+                assert_eq!(saved.servers[0].env[0].key, HTTP_AUTH_KEY);
+                let removed = [HTTP_AUTH_KEY.to_string()];
+                let editor = |registry: &mut Registry| {
+                    if path == "gtk" {
+                        apply_editor_fields(registry, &id, fields("remote", "http"), None, &removed)
+                    } else {
+                        let mut entry = registry.servers[0].clone();
+                        entry.env.clear();
+                        apply_update_entry(registry, entry)
+                    }
+                };
+                let error = commit_edit_storing_token(&id, editor, |edit| {
+                    assert_eq!(get_secret_result(&id, HTTP_AUTH_KEY).unwrap(), None);
+                    edit(&mut saved.clone())?;
+                    Err("injected registry write failure".into())
+                })
+                .unwrap_err();
+                assert_eq!(error, "injected registry write failure");
+                assert_eq!(
+                    get_secret_result(&id, HTTP_AUTH_KEY).unwrap().as_deref(),
+                    Some("typed-token")
+                );
+                assert_eq!(
+                    get_secret_result(&id, sign_in).unwrap().as_deref(),
+                    Some("{}")
+                );
+                assert_eq!(registry::load().unwrap().servers, saved.servers);
+
+                let after =
+                    commit_edit_storing_token(&id, editor, |edit| Ok(registry::update(edit)?.0))
+                        .unwrap();
+                assert!(after.servers[0].env.is_empty(), "{path}");
+                assert_eq!(get_secret_result(&id, HTTP_AUTH_KEY).unwrap(), None, "{path}");
+                assert_eq!(get_secret_result(&id, sign_in).unwrap(), None, "{path}");
+                assert_eq!(crate::remote::current_credential(&id).unwrap(), None, "{path}");
+            });
+        }
+    }
+
+    /// A legacy row removed while switching a local server to remote leaves no
+    /// value behind in the keychain.
+    #[test]
+    fn removing_a_legacy_row_on_a_transport_switch_clears_its_value() {
+        use crate::secrets::get_secret_result;
+        for path in ["react", "gtk"] {
+            crate::secrets::tests::with_isolated_vault(|| {
+                let (_, id) = registry::update(|registry| {
+                    Ok(registry.add_server(entry_from_fields(fields("local", "stdio")).unwrap()))
+                })
+                .unwrap();
+                set_server_secret(&id, "API_KEY", "stdio-secret").unwrap();
+                let removed = ["API_KEY".to_string()];
+                let editor = |registry: &mut Registry| {
+                    if path == "gtk" {
+                        apply_editor_fields(registry, &id, fields("local", "http"), None, &removed)
+                    } else {
+                        let mut entry = entry_from_fields(fields("local", "http")).unwrap();
+                        entry.id.clone_from(&id);
+                        entry.env.clear();
+                        apply_update_entry(registry, entry)
+                    }
+                };
+                let after =
+                    commit_edit_storing_token(&id, editor, |edit| Ok(registry::update(edit)?.0))
+                        .unwrap();
+                assert_eq!(after.servers[0].transport, "http");
+                assert!(after.servers[0].env.is_empty());
+                assert_eq!(get_secret_result(&id, "API_KEY").unwrap(), None, "{path}");
+            });
+        }
+    }
+
+    /// A saved bearer-named keychain row is a stored secret, not a typed
+    /// value: switching its server to remote carries it over as the bearer,
+    /// in Save and in the editor's connection test.
+    #[test]
+    fn a_saved_bearer_row_carries_over_when_a_server_becomes_remote() {
+        use crate::secrets::{get_secret_result, HTTP_AUTH_KEY};
+        crate::secrets::tests::with_isolated_vault(|| {
+            let save = |id: &str, transport: &str| {
+                update_server_fields_and_env_removing(id, fields("server", transport), None, &[])
+            };
+            // http, then stdio, then http again with the saved token.
+            let (_, id) = registry::update(|registry| {
+                Ok(registry.add_server(entry_from_fields(fields("server", "http")).unwrap()))
+            })
+            .unwrap();
+            set_server_secret(&id, "Authorization", "Bearer typed-token").unwrap();
+            save(&id, "stdio").unwrap();
+            let probe = server_entry_for_probe(Some(&id), fields("server", "http"), None, &[], &[])
+                .unwrap();
+            assert_eq!(probe.env.len(), 1);
+            assert_eq!(probe.env[0].key, HTTP_AUTH_KEY);
+            assert_eq!(probe.env[0].value, None);
+            let after = save(&id, "http").unwrap();
+            assert_eq!(after.servers[0].env.len(), 1);
+            assert_eq!(after.servers[0].env[0].key, HTTP_AUTH_KEY);
+            assert_eq!(
+                get_secret_result(&id, HTTP_AUTH_KEY).unwrap().as_deref(),
+                Some("typed-token")
+            );
+
+            // A local server's vaulted AUTHORIZATION row becomes the bearer.
+            let (_, id) = registry::update(|registry| {
+                Ok(registry.add_server(entry_from_fields(fields("local", "stdio")).unwrap()))
+            })
+            .unwrap();
+            set_server_secret(&id, "AUTHORIZATION", "Bearer local-token").unwrap();
+            let probe = server_entry_for_probe(Some(&id), fields("local", "http"), None, &[], &[])
+                .unwrap();
+            assert_eq!(probe.env.len(), 1);
+            assert_eq!(probe.env[0].key, HTTP_AUTH_KEY);
+            assert_eq!(probe.env[0].value.as_deref(), Some("local-token"));
+            let after = save(&id, "http").unwrap();
+            assert_eq!(after.servers[0].env.len(), 1);
+            assert_eq!(after.servers[0].env[0].key, HTTP_AUTH_KEY);
+            assert_eq!(after.servers[0].env[0].value, None);
+            assert_eq!(
+                get_secret_result(&id, HTTP_AUTH_KEY).unwrap().as_deref(),
+                Some("local-token")
+            );
+            assert_eq!(get_secret_result(&id, "AUTHORIZATION").unwrap(), None);
+
+            // The same row with no saved value says what to do.
+            let (_, id) = registry::update(|registry| {
+                let mut entry = entry_from_fields(fields("empty", "stdio")).unwrap();
+                entry.env = serde_json::from_value(serde_json::json!([
+                    {"key":"AUTHORIZATION", "secret":true}
+                ]))
+                .unwrap();
+                Ok(registry.add_server(entry))
+            })
+            .unwrap();
+            let before = registry::load().unwrap();
+            let refusal = "AUTHORIZATION has no saved value to send as this server's bearer token. Remove it and add the token again.";
+            assert_eq!(save(&id, "http").unwrap_err(), refusal);
+            assert_eq!(
+                server_entry_for_probe(Some(&id), fields("empty", "http"), None, &[], &[])
+                    .unwrap_err(),
+                refusal
+            );
+            assert_eq!(registry::load().unwrap().servers, before.servers);
+        });
     }
 
     #[test]

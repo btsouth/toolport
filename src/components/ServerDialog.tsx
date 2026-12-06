@@ -375,6 +375,11 @@ export function ServerDialog({
     !isStdio &&
     !headerRow(key) &&
     (key.toLowerCase() === "authorization" || key === "__http_auth__");
+  // The bearer slot's own name is internal. A saved one is shown by what it is.
+  const savedBearerSlot = (row: (typeof envRows)[number]) =>
+    editing && row.stored && row.key === "__http_auth__";
+  const rowName = (row: (typeof envRows)[number]) =>
+    savedBearerSlot(row) ? t("Bearer token") : row.key;
 
   // Build the entry from the form. For a real save the secret values are vaulted
   // separately (never written to the registry); for a connection test they ride
@@ -1093,8 +1098,8 @@ export function ServerDialog({
               <div key={i} className="flex flex-wrap items-center gap-2">
                 <Input
                   placeholder={t("ENV_NAME")}
-                  className="font-mono"
-                  value={row.key}
+                  className={savedBearerSlot(row) ? undefined : "font-mono"}
+                  value={rowName(row)}
                   readOnly={editing && row.stored}
                   title={
                     editing && row.stored
@@ -1108,7 +1113,7 @@ export function ServerDialog({
                 {row.secret !== false && (
                   <select
                     aria-label={t("Key source for {value1}", {
-                      value1: row.key || "variable",
+                      value1: rowName(row) || "variable",
                     })}
                     className="rounded border bg-background p-1 text-xs"
                     value={row.source ? "reference" : "paste"}
@@ -1165,7 +1170,7 @@ export function ServerDialog({
                   <input
                     type="checkbox"
                     aria-label={t("Keep {value1} in keychain", {
-                      value1: row.key || "variable",
+                      value1: rowName(row) || "variable",
                     })}
                     checked={row.secret !== false}
                     onChange={(e) => {

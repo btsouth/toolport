@@ -1214,5 +1214,6 @@
   "{file} changed while Toolport was editing it. Nothing was written. Try again.": "Toolport の編集中に {file} が変更されました。何も書き込まれていません。もう一度お試しください。",
   "Remote servers don't read environment variables, so Toolport would send {value0} to this server as its bearer token. Remove it, or name it Authorization if it is this server's token.": "リモートサーバーは環境変数を読み取らないため、Toolport は {value0} をこのサーバーへの Bearer トークンとして送信してしまいます。削除するか、このサーバーのトークンであれば名前を Authorization にしてください。",
   "Remote servers have no environment. When this server has no other token, Toolport sends the first stored value to it as its bearer token.": "リモートサーバーには環境がありません。このサーバーにほかのトークンがない場合、Toolport は最初に保存された値を Bearer トークンとして送信します。",
-  "Not imported: {value0}. Remote servers don't read environment variables, so Toolport leaves them out rather than send one as the bearer token.": "インポートされません: {value0}。リモートサーバーは環境変数を読み取らないため、Toolport はそれを Bearer トークンとして送信せず、除外します。"
+  "Not imported: {value0}. Remote servers don't read environment variables, so Toolport leaves them out rather than send one as the bearer token.": "インポートされません: {value0}。リモートサーバーは環境変数を読み取らないため、Toolport はそれを Bearer トークンとして送信せず、除外します。",
+  "{value0} has no saved value to send as this server's bearer token. Remove it and add the token again.": "{value0} には、このサーバーの Bearer トークンとして送信できる保存済みの値がありません。削除してから、トークンをもう一度追加してください。"
 }

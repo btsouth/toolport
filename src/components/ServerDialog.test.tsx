@@ -158,6 +158,32 @@ describe("ServerDialog", () => {
     expect(token).toHaveValue("Bearer synthetic-new");
   });
 
+  it("labels a saved bearer and saves its removal without the row", async () => {
+    const user = userEvent.setup();
+    const registry = savedRegistry("demo");
+    const initial: ServerEntry = {
+      ...registry.servers[0],
+      transport: "http",
+      command: null,
+      url: "https://example.com/mcp",
+      env: [{ key: "__http_auth__", value: null, secret: true }],
+    };
+    const onSaved = vi.fn();
+    api.updateServer.mockResolvedValueOnce(registry);
+    render(<ServerDialog autoOpen editId="demo" initial={initial} onSaved={onSaved} />);
+    const name = screen.getByPlaceholderText("ENV_NAME");
+    expect(name).toHaveValue("Bearer token");
+    expect(name).not.toHaveClass("font-mono");
+    expect(screen.queryByDisplayValue("__http_auth__")).toBeNull();
+    expect(screen.getByLabelText("Keep Bearer token in keychain")).toBeChecked();
+    await user.click(screen.getByRole("button", { name: "Remove variable" }));
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(onSaved).toHaveBeenCalledWith(registry));
+    expect(api.updateServer).toHaveBeenCalledTimes(1);
+    expect(api.updateServer.mock.calls[0][0].env).toEqual([]);
+    expect(api.setSecret).not.toHaveBeenCalled();
+  });
+
   it("adds a new bearer to a remote edit without calling setSecret after saving", async () => {
     const user = userEvent.setup();
     const registry = savedRegistry("demo");

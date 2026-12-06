@@ -15849,10 +15849,15 @@ fn open_server_editor_prefilled(
         if let Some(saved) = &saved_entry {
             for row in saved.env.iter().filter(|row| crate::registry_controller::is_vaulted(row)) {
                 let line = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-                let key = gtk::Label::new(Some(&row.key));
+                let key = gtk::Label::new(None);
+                if row.key == crate::secrets::HTTP_AUTH_KEY {
+                    l10n::bind_label(&key, crate::i18n::msg("Bearer token"));
+                } else {
+                    key.set_text(&row.key);
+                    key.add_css_class("monospace");
+                }
                 key.set_hexpand(true);
                 key.set_xalign(0.0);
-                key.add_css_class("monospace");
                 l10n::bind_tooltip(&key, "A saved credential can't be renamed. Remove it and add a new one with the name you want.");
                 let button = gtk::Button::from_icon_name("user-trash-symbolic");
                 l10n::bind_tooltip(&button, "Remove this value");
@@ -23302,6 +23307,98 @@ mod tests {
         keychain.set_active(false);
         assert!(!feedback.is_visible(), "a stale save error stayed");
         drop(editor);
+    }
+
+    /// Removing a saved bearer in Edit server and saving takes it out of the
+    /// keychain too, so the server stops sending it. The row is labeled, not
+    /// shown by its internal slot name.
+    #[test]
+    #[ignore = "requires an isolated GTK desktop; run in omabox"]
+    fn removing_a_saved_bearer_clears_it_from_the_keychain() {
+        use super::*;
+        adw::init().unwrap();
+        crate::secrets::tests::with_isolated_vault(|| {
+            let bearer = crate::secrets::HTTP_AUTH_KEY;
+            let added = crate::registry_controller::add_server(
+                crate::registry_controller::ServerFields {
+                    name: "remote".into(),
+                    transport: "http".into(),
+                    command: None,
+                    args: Vec::new(),
+                    url: Some("https://example.com/mcp".into()),
+                    cwd: None,
+                    inherit_env: None,
+                    hide_prompts: None,
+                    prefer_modern: None,
+                    sync_local_only: false,
+                    initialize_timeout_ms: None,
+                },
+            )
+            .unwrap();
+            let id = added.servers[0].id.clone();
+            crate::registry_controller::set_server_secret(&id, "Authorization", "Bearer typed")
+                .unwrap();
+            let saved = crate::registry::load().unwrap();
+            assert_eq!(saved.servers[0].env[0].key, bearer);
+            let view = state::RegistrySnapshot::from_registry(saved)
+                .servers
+                .remove(0);
+            let app = adw::Application::builder()
+                .application_id("com.tsout.Toolport.RemoveBearerRegression")
+                .flags(gtk::gio::ApplicationFlags::NON_UNIQUE)
+                .build();
+            app.register(gtk::gio::Cancellable::NONE).unwrap();
+            let parent = adw::ApplicationWindow::builder().application(&app).build();
+            let (content, page, _) =
+                build_content(&app, crate::approval_broker::start_native());
+            parent.set_content(Some(&content));
+            parent.present();
+            let editor =
+                open_server_editor_prefilled(Some(view), Some(id.clone()), page, None).unwrap();
+            fn widgets(widget: &gtk::Widget, out: &mut Vec<gtk::Widget>) {
+                out.push(widget.clone());
+                let mut child = widget.first_child();
+                while let Some(node) = child {
+                    child = node.next_sibling();
+                    widgets(&node, out);
+                }
+            }
+            let mut all = Vec::new();
+            widgets(editor.upcast_ref(), &mut all);
+            let labels = all
+                .iter()
+                .filter_map(|w| w.downcast_ref::<gtk::Label>())
+                .map(|l| l.label().to_string())
+                .collect::<Vec<_>>();
+            assert!(!labels.iter().any(|l| l == bearer), "{labels:?}");
+            let remove = all
+                .iter()
+                .filter_map(|w| w.downcast_ref::<gtk::Button>())
+                .find(|b| b.tooltip_text().as_deref() == Some("Remove this value"))
+                .unwrap()
+                .clone();
+            let row_label = remove
+                .prev_sibling()
+                .and_downcast::<gtk::Label>()
+                .unwrap();
+            assert_eq!(row_label.label(), "Bearer token");
+            let save = all
+                .iter()
+                .filter_map(|w| w.downcast_ref::<gtk::Button>())
+                .find(|b| b.label().as_deref() == Some("Save"))
+                .unwrap()
+                .clone();
+            remove.emit_clicked();
+            save.emit_clicked();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while crate::registry::load().unwrap().servers[0].env.iter().any(|row| row.key == bearer)
+            {
+                assert!(std::time::Instant::now() < deadline, "the save did not finish");
+                gtk::glib::MainContext::default().iteration(false);
+            }
+            assert_eq!(crate::secrets::get_secret_result(&id, bearer).unwrap(), None);
+            drop(editor);
+        });
     }
 
     #[test]
