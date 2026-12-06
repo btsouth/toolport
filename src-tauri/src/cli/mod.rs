@@ -227,10 +227,12 @@ pub const COMMANDS: &[Command] = &[
     Command {
         name: "usage",
         summary: "See where your tokens go across Claude Code, Codex and OpenCode",
-        usage: "toolport usage [--days N] [--client claude|codex|opencode|all]",
+        usage: "toolport usage [--days N] [--client claude|codex|opencode|all] [--by-project] [--windows]",
         flags: &[
             valued("days", "N", "Look back N days (default 30)"),
             valued("client", "NAME", "claude, codex, opencode or all (default all)"),
+            switch("by-project", "Show every project with its cache hit rate and top resident driver"),
+            switch("windows", "Show rolling usage by client and the peak 5-hour block"),
             switch("no-cache", "Read every transcript again instead of the summary cache"),
         ],
         positionals: (0, 0),
