@@ -5526,6 +5526,7 @@ mod tests {
             let saved = tauri::async_runtime::block_on(test_server(entry.clone(), None)).unwrap();
             assert!(!saved.ok);
             assert!(!saved.auth_required);
+            assert!(!saved.error.unwrap().contains("missing secret 'TOKEN'"));
             let snapshot = EditorSnapshot {
                 secrets_generation: Some(7),
                 ..Default::default()
