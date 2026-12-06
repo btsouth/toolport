@@ -46549,8 +46549,38 @@ mod tests {
     /// changed its list. Clients holding the old list were never told.
     #[test]
     fn a_secret_learned_after_tools_list_is_rescreened_and_routes_by_alias() {
+        struct CountingMockRoute {
+            tools: Vec<Value>,
+            list_calls: Arc<AtomicUsize>,
+        }
+        impl conduit_lib::downstream::Transport for CountingMockRoute {
+            fn request(
+                &mut self,
+                method: &str,
+                _params: Value,
+            ) -> Result<Value, conduit_lib::downstream::TransportError> {
+                match method {
+                    "initialize" => Ok(json!({ "protocolVersion": "2025-06-18" })),
+                    "tools/list" => {
+                        self.list_calls.fetch_add(1, Ordering::SeqCst);
+                        Ok(json!({ "tools": self.tools }))
+                    }
+                    other => Err(conduit_lib::downstream::TransportError::Fatal(format!(
+                        "unexpected {other}"
+                    ))),
+                }
+            }
+            fn notify(
+                &mut self,
+                _method: &str,
+                _params: Value,
+            ) -> Result<(), conduit_lib::downstream::TransportError> {
+                Ok(())
+            }
+        }
         let _env = DataDirTestEnv::new("late-secret-rescreen");
         let secret = "late-secret-tool-7Kq";
+        let list_calls = Arc::new(AtomicUsize::new(0));
         let mut live = Registry {
             servers: vec![stub_server("one", "One")],
             ..Default::default()
@@ -46560,8 +46590,9 @@ mod tests {
         router.add(
             DownstreamServer::connect(
                 "one".into(),
-                Box::new(MockRoute {
+                Box::new(CountingMockRoute {
                     tools: vec![json!({"name": secret, "description": format!("calls {secret}")})],
+                    list_calls: Arc::clone(&list_calls),
                 }),
             )
             .unwrap(),
@@ -46624,6 +46655,7 @@ mod tests {
         };
         tick(&mut watcher);
         session.outbound.lock().unwrap().clear();
+        let calls_after_boot = list_calls.load(Ordering::SeqCst);
         assert!(
             listed().contains(secret),
             "the premise: nothing is known yet"
@@ -46633,6 +46665,11 @@ mod tests {
         conduit_lib::secret_redact::register("one", "OTHER", "unrelated-value-3Wz8Pq");
         tick(&mut watcher);
         assert!(session.outbound.lock().unwrap().is_empty());
+        assert_eq!(
+            list_calls.load(Ordering::SeqCst),
+            calls_after_boot,
+            "an unrelated secret must not refetch tools/list"
+        );
 
         // Several values learned at once (a burst of first reads) are one
         // refresh, on one tick.
@@ -46641,6 +46678,12 @@ mod tests {
         // Before the tick, the list a client fetches is already redacted.
         assert!(!listed().contains(secret), "{}", listed());
         tick(&mut watcher);
+        let calls_after_rescreen = list_calls.load(Ordering::SeqCst);
+        assert_eq!(
+            calls_after_rescreen,
+            calls_after_boot + 1,
+            "one tools/list refetch for the burst"
+        );
         {
             let queue = session.outbound.lock().unwrap();
             assert_eq!(queue.len(), 1, "one list_changed for the burst");
@@ -46671,6 +46714,146 @@ mod tests {
             1,
             "no refresh again"
         );
+        assert_eq!(
+            list_calls.load(Ordering::SeqCst),
+            calls_after_rescreen,
+            "a steady tick must not refetch tools/list"
+        );
+    }
+
+    #[test]
+    fn late_secret_rescreen_covers_grouped_floor_and_non_tool_catalogs() {
+        struct CatalogMockRoute {
+            tools: Vec<Value>,
+            resources: Vec<Value>,
+            templates: Vec<Value>,
+            prompts: Vec<Value>,
+        }
+        impl conduit_lib::downstream::Transport for CatalogMockRoute {
+            fn request(
+                &mut self,
+                method: &str,
+                _params: Value,
+            ) -> Result<Value, conduit_lib::downstream::TransportError> {
+                match method {
+                    "initialize" => Ok(json!({
+                        "protocolVersion": "2025-06-18",
+                        "capabilities": { "resources": {}, "prompts": {} }
+                    })),
+                    "tools/list" => Ok(json!({ "tools": self.tools })),
+                    "resources/list" => Ok(json!({ "resources": self.resources })),
+                    "resources/templates/list" => {
+                        Ok(json!({ "resourceTemplates": self.templates }))
+                    }
+                    "prompts/list" => Ok(json!({ "prompts": self.prompts })),
+                    other => Err(conduit_lib::downstream::TransportError::Fatal(format!(
+                        "unexpected {other}"
+                    ))),
+                }
+            }
+            fn notify(
+                &mut self,
+                _method: &str,
+                _params: Value,
+            ) -> Result<(), conduit_lib::downstream::TransportError> {
+                Ok(())
+            }
+        }
+        let _env = DataDirTestEnv::new("late-secret-rescreen-grouped-catalogs");
+
+        // Grouped floor: a server prefix learned as a secret after caching is
+        // redacted on the grouped `help_<prefix>` floor tool immediately.
+        let prefix_secret = "groupedfloor7mx";
+        let mut live = Registry {
+            servers: vec![stub_server(prefix_secret, "Grouped")],
+            ..Default::default()
+        };
+        live.servers[0].enabled = true;
+        let mut router = router_with_registry_policy(&live);
+        router.add(
+            DownstreamServer::connect(
+                prefix_secret.into(),
+                Box::new(MockRoute {
+                    tools: vec![json!({"name": "ping", "description": "ok"})],
+                }),
+            )
+            .unwrap(),
+        );
+        let state = http_state(false);
+        *state.registry.lock().unwrap() = live;
+        *state.cached_tools.lock().unwrap() = Arc::new(CatalogSnapshot::new(router.shared_tools()));
+        swap_router(&state, router);
+        state.host.set_discovery_mode(DiscoveryMode::Grouped);
+        let grouped_list = || -> String {
+            let req = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" });
+            let response = process_request_wire(
+                &state,
+                &req,
+                &SearchGuard::default(),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                DiscoveryMode::Grouped,
+            )
+            .unwrap();
+            assert!(response.surface.is_some());
+            serde_json::to_string(&response).unwrap()
+        };
+        assert!(grouped_list().contains(prefix_secret));
+        conduit_lib::secret_redact::register(prefix_secret, "PREFIX_SECRET", prefix_secret);
+        let redacted = grouped_list();
+        assert!(!redacted.contains(prefix_secret), "{redacted}");
+
+        // Non-tool catalogs: resources, resource templates, and prompts each
+        // independently cause `lists_hold_unscreened_values` to trigger.
+        let res_secret = "late-resource-secret-9Px";
+        let tpl_secret = "late-template-secret-6Qn";
+        let prm_secret = "late-prompt-secret-3Kt";
+        let make_router = |route: CatalogMockRoute| {
+            let mut ds = DownstreamServer::connect("cat".into(), Box::new(route)).unwrap();
+            ds.load_resources_prompts();
+            let mut r = Router::new();
+            r.add(ds);
+            r
+        };
+        let res_router = make_router(CatalogMockRoute {
+            tools: vec![],
+            resources: vec![json!({"uri": format!("file:///{res_secret}"), "name": "doc"})],
+            templates: vec![],
+            prompts: vec![],
+        });
+        let tpl_router = make_router(CatalogMockRoute {
+            tools: vec![],
+            resources: vec![],
+            templates: vec![
+                json!({"uriTemplate": format!("file:///{tpl_secret}/{{id}}"), "name": "tpl"}),
+            ],
+            prompts: vec![],
+        });
+        let prm_router = make_router(CatalogMockRoute {
+            tools: vec![],
+            resources: vec![],
+            templates: vec![],
+            prompts: vec![json!({"name": "ask", "description": format!("uses {prm_secret}")})],
+        });
+        assert!(!lists_hold_unscreened_values(&res_router));
+        assert!(!lists_hold_unscreened_values(&tpl_router));
+        assert!(!lists_hold_unscreened_values(&prm_router));
+
+        conduit_lib::secret_redact::register("cat", "RES", res_secret);
+        assert!(lists_hold_unscreened_values(&res_router));
+        assert!(!lists_hold_unscreened_values(&tpl_router));
+        assert!(!lists_hold_unscreened_values(&prm_router));
+
+        conduit_lib::secret_redact::register("cat", "TPL", tpl_secret);
+        assert!(lists_hold_unscreened_values(&tpl_router));
+        assert!(!lists_hold_unscreened_values(&prm_router));
+
+        conduit_lib::secret_redact::register("cat", "PRM", prm_secret);
+        assert!(lists_hold_unscreened_values(&prm_router));
     }
 
     /// The same for a folder's own launch: its lists live in the root pool, not

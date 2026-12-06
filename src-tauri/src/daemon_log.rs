@@ -2171,7 +2171,9 @@ mod tests {
         let secret = secret.to_string_lossy().to_string();
         let _ = install_stderr_redaction();
         crate::secret_redact::register("stalled-server", "STALLED_TOKEN", &secret);
-        println!("state={:?}", stderr_redaction_state());
+        let state = stderr_redaction_state();
+        println!("state={state:?}");
+        assert_eq!(state, StderrRedaction::Relayed);
         std::thread::spawn(|| {
             let line = "r".repeat(4095);
             for _ in 0..FLOOD_LINES {
