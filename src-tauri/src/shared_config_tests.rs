@@ -794,3 +794,20 @@ fn three_members_hand_over_in_turn_and_the_last_restores() {
         clients::shared::THREE.with(|three| three.set(false));
     });
 }
+
+#[test]
+fn two_live_receipts_on_a_supported_pair_stay_on_main_rules() {
+    crate::secrets::tests::with_isolated_vault(|| {
+        let fx = fixture();
+        connect("windsurf").unwrap();
+        // Simulate a pre-shared double connect where both Devin clients wrote receipts.
+        let outcome = clients::install_gateway("devin-cli", None).unwrap();
+        update_registry_on_disk(&|r| {
+            r.set_client_managed_entry("devin-cli", outcome.managed.clone().unwrap())
+        })
+        .unwrap();
+        assert!(receipt("windsurf", &fx.path, "original").exists());
+        assert!(receipt("devin-cli", &fx.path, "original").exists());
+        assert_main_path(&["windsurf", "devin-cli"]);
+    });
+}
