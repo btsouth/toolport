@@ -848,7 +848,7 @@ mod tests {
         let text = record.repeat(512);
         let detected = scan(&text);
         assert_eq!(detected.len(), 512 * 3);
-        for (index, matches) in detected.chunks_exact(3).enumerate() {
+        for (index, matches) in detected.as_chunks::<3>().0.iter().enumerate() {
             let start = index * record.len();
             assert_eq!(matches[0].start, start);
             assert_eq!(matches[0].category, Category::Email);
