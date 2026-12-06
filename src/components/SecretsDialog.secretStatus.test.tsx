@@ -67,6 +67,25 @@ describe("SecretsDialog vault probe (SBS-841)", () => {
     secretStatus.mockResolvedValue([["RESEND_API_KEY", true]]);
   });
 
+  it("offers extra environment secrets only for stdio servers", async () => {
+    await openDialog(
+      server({
+        transport: "http",
+        command: null,
+        url: "https://example.com/mcp",
+      }),
+    );
+    expect(screen.queryByText(/Add another environment secret/)).not.toBeInTheDocument();
+    await waitFor(() => expect(screen.getByText("saved")).toBeVisible());
+  });
+
+  it("opens the extra secret form by default if a local server has no declared keys", async () => {
+    await openDialog(server({ env: [] }));
+    const form = screen.getByText(/Add another environment secret/).closest("details");
+    expect(form).toHaveAttribute("open");
+    expect(screen.getByRole("button", { name: "Add secret" })).toBeDisabled();
+  });
+
   it("says the check failed instead of showing the key as unsaved", async () => {
     secretStatus.mockRejectedValue(new Error("keyring is locked"));
     await openDialog(server());

@@ -8347,17 +8347,23 @@ API_KEY = "synthetic-first-origin"
             let endpoint = HeaderEndpoint::new();
             let mut fields = fields("remote", "http");
             fields.url = Some(endpoint.url.clone());
-            let extras = EntryExtras {
+            let extras = || EntryExtras {
                 kept_fields: serde_json::from_value(serde_json::json!({
                     "headerKeys": [{"key": "X-Api-Key", "env": "API_TOKEN"}]
                 }))
                 .unwrap(),
                 ..Default::default()
             };
+            let mismatched_name = add_server_with_values(
+                fields.clone(),
+                vec![row("api_token", "synthetic-header", true)],
+                extras(),
+            );
+            assert!(matches!(mismatched_name, Err(error) if error.contains("api_token")));
             let added = add_server_with_values(
                 fields,
                 vec![row("API_TOKEN", "synthetic-header", true)],
-                extras,
+                extras(),
             )
             .unwrap();
             crate::remote::connect_remote(&added.registry.servers[0]).unwrap();

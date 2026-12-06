@@ -370,9 +370,7 @@ export function ServerDialog({
   }
 
   const headerRow = (key: string) =>
-    initial?.headerKeys?.some(
-      (header) => header.key.toLowerCase() === key.toLowerCase() || header.env === key,
-    );
+    initial?.headerKeys?.some((header) => header.key === key || header.env === key);
   const bearerRow = (key: string) =>
     !isStdio &&
     !headerRow(key) &&

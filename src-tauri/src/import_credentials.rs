@@ -31,12 +31,9 @@ pub(crate) fn header_row(headers: Option<&serde_json::Value>, key: &str) -> bool
     headers
         .and_then(serde_json::Value::as_array)
         .is_some_and(|headers| {
-            headers.iter().any(|h| {
-                h["key"]
-                    .as_str()
-                    .is_some_and(|name| name.eq_ignore_ascii_case(key))
-                    || h["env"] == key
-            })
+            headers
+                .iter()
+                .any(|header| header["key"] == key || header["env"] == key)
         })
 }
 
