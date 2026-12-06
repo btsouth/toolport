@@ -316,7 +316,6 @@
   "Environment / credential keys": "環境變數名 / 憑證鍵名",
   "Every device keeps syncing for {count} more days": "所有裝置還可繼續同步 {count} 天",
   "Everything is included unless you uncheck it.": "除非您取消選取它，否則一切都包括在內。",
-  "Existing credentials, tool settings, and newer configuration fields are preserved. Use the server card's Credentials action to add or replace secret values.": "現有憑證、工具設定和較新的設定欄位都會保留。要新增或取代機密值，請使用伺服器卡片上的「憑證」動作。",
   "Expand to load definition.": "展開以載入定義。",
   "Expand to review the changed tools": "展開以檢視更改的工具",
   "Export": "匯出",

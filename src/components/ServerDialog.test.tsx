@@ -506,6 +506,237 @@ describe("ServerDialog", () => {
     );
   });
 
+  it("probes renamed and recreated credentials using their original identities", async () => {
+    const user = userEvent.setup();
+    const registry = savedRegistry("demo");
+    const initial = registry.servers[0];
+    api.testServer.mockResolvedValue(success);
+    render(
+      <ServerDialog
+        editId="demo"
+        initial={initial}
+        secretsGeneration={14}
+        onSaved={vi.fn()}
+        trigger={<button>Edit fixture</button>}
+      />,
+    );
+    await user.click(screen.getByRole("button", { name: "Edit fixture" }));
+    const test = screen.getByRole("button", { name: "Test connection" });
+    await user.click(test);
+    await screen.findByText("Connected. Found 2 tools.");
+    expect(api.testServer).toHaveBeenLastCalledWith(
+      expect.objectContaining({ id: "demo" }),
+    );
+
+    const key = screen.getByDisplayValue("KEY_B");
+    await user.clear(key);
+    await user.type(key, "MOVED");
+    await user.click(test);
+    await screen.findByText("Connected. Found 2 tools.");
+    expect(api.testServer).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        env: [initial.env[0], { ...initial.env[1], key: "MOVED" }, initial.env[2]],
+      }),
+      {
+        secretsGeneration: 14,
+        storedRows: [
+          ["KEY_A", "KEY_A"],
+          ["KEY_B", "MOVED"],
+          ["KEY_C", "KEY_C"],
+        ],
+      },
+    );
+
+    await user.clear(key);
+    await user.type(key, "KEY_B");
+    await user.click(screen.getAllByRole("button", { name: "Remove variable" })[0]);
+    await user.click(screen.getByRole("button", { name: "Add variable" }));
+    await user.type(screen.getAllByPlaceholderText("ENV_NAME")[2], "KEY_A");
+    expect(screen.getAllByPlaceholderText("•••• (saved)")).toHaveLength(2);
+    expect(screen.getByPlaceholderText("value")).toHaveValue("");
+    await user.click(test);
+    await screen.findByText("Connected. Found 2 tools.");
+    expect(api.testServer).toHaveBeenLastCalledWith(
+      expect.objectContaining({ env: [initial.env[1], initial.env[2], initial.env[0]] }),
+      {
+        secretsGeneration: 14,
+        storedRows: [
+          ["KEY_B", "KEY_B"],
+          ["KEY_C", "KEY_C"],
+        ],
+      },
+    );
+  });
+
+  it("preserves individual row metadata and submits reference and sync choices on reopening", async () => {
+    const user = userEvent.setup();
+    const registry = savedRegistry("demo");
+    const initial = {
+      ...registry.servers[0],
+      env: [
+        {
+          key: "TOKEN",
+          secret: true,
+          value: "synthetic-inline",
+          description: "Credential metadata",
+          portable: true,
+        },
+        {
+          key: "REF",
+          secret: false,
+          value: null,
+          source: { ref: "op://Private/Service/old" },
+          portable: true,
+        },
+        {
+          key: "REGION",
+          secret: false,
+          value: "east",
+          portable: true,
+          description: "Region metadata",
+        },
+        { key: "NODE_OPTIONS", secret: false, value: "--trace-warnings", portable: true },
+        { key: "LABEL", secret: false, value: "demo" },
+        {
+          key: "SWITCHED",
+          secret: true,
+          value: null,
+          source: { ref: "op://Private/Service/replaced" },
+        },
+      ],
+    };
+    api.updateServer.mockReset().mockResolvedValueOnce(registry);
+    render(
+      <ServerDialog
+        editId="demo"
+        initial={initial}
+        secretsGeneration={23}
+        onSaved={vi.fn()}
+        trigger={<button>Edit fixture</button>}
+      />,
+    );
+    await user.click(screen.getByRole("button", { name: "Edit fixture" }));
+    const token = screen.getByDisplayValue("TOKEN");
+    await user.clear(token);
+    await user.type(token, "RENAMED");
+    expect(screen.getByPlaceholderText("•••• (saved)")).toHaveValue("");
+    await user.selectOptions(screen.getByLabelText("Key source for SWITCHED"), "paste");
+    await user.type(
+      screen.getAllByPlaceholderText("•••• (saved)")[1],
+      "synthetic-replacement",
+    );
+    const ref = screen.getByLabelText("Secret reference");
+    await user.clear(ref);
+    await user.type(ref, "op://Private/Service/new");
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+    expect(api.updateServer).toHaveBeenCalledTimes(1);
+    const [entry, snapshot] = api.updateServer.mock.calls[0];
+    expect(entry.env).toStrictEqual([
+      {
+        key: "RENAMED",
+        secret: true,
+        value: null,
+        description: "Credential metadata",
+      },
+      {
+        key: "REF",
+        secret: true,
+        value: null,
+        source: { ref: "op://Private/Service/new" },
+      },
+      initial.env[2],
+      {
+        key: "NODE_OPTIONS",
+        secret: false,
+        value: "--trace-warnings",
+        portable: false,
+      },
+      initial.env[4],
+      { key: "SWITCHED", secret: true, value: "synthetic-replacement" },
+    ]);
+    expect(snapshot).toEqual({
+      secretsGeneration: 23,
+      storedRows: [
+        ["TOKEN", "RENAMED"],
+        ["REF", "REF"],
+        ["SWITCHED", "SWITCHED"],
+      ],
+    });
+  });
+
+  it("uses the saved placeholder only for credential rows seeded by Duplicate", async () => {
+    const user = userEvent.setup();
+    const initial = {
+      ...savedRegistry("demo").servers[0],
+      env: [{ key: "TOKEN", secret: true, value: null }],
+    };
+    render(
+      <ServerDialog
+        initial={initial}
+        onSaved={vi.fn()}
+        trigger={<button>Duplicate demo</button>}
+      />,
+    );
+    await user.click(screen.getByRole("button", { name: "Duplicate demo" }));
+    expect(screen.getByPlaceholderText("•••• (saved)")).toHaveValue("");
+    await user.click(screen.getByRole("button", { name: "Add variable" }));
+    await user.type(screen.getAllByPlaceholderText("ENV_NAME")[1], "NEW_TOKEN");
+    expect(screen.getAllByPlaceholderText("•••• (saved)")).toHaveLength(1);
+    expect(screen.getByPlaceholderText("value")).toHaveValue("");
+    await user.click(screen.getByRole("checkbox", { name: "Keep TOKEN in keychain" }));
+    expect(screen.queryByPlaceholderText("•••• (saved)")).not.toBeInTheDocument();
+    expect(screen.getAllByPlaceholderText("value")).toHaveLength(2);
+  });
+
+  it("retries approval using the committed definition and credential generation", async () => {
+    const user = userEvent.setup();
+    const before = savedRegistry("demo");
+    const committed = {
+      ...before,
+      secretsGeneration: 8,
+      servers: [
+        {
+          ...before.servers[0],
+          env: [{ key: "MOVED", value: null, secret: true }],
+        },
+      ],
+    };
+    const onSaved = vi.fn();
+    api.updateServer
+      .mockReset()
+      .mockRejectedValueOnce({
+        registry: committed,
+        approvalError: "Approve the reference.",
+      })
+      .mockResolvedValueOnce(committed);
+    render(
+      <ServerDialog
+        autoOpen
+        editId="demo"
+        initial={before.servers[0]}
+        secretsGeneration={7}
+        onSaved={onSaved}
+      />,
+    );
+    const save = screen.getByRole("button", { name: "Save" });
+    await user.click(save);
+    expect(await screen.findByRole("alert")).toHaveTextContent("Approve the reference.");
+    expect(onSaved).toHaveBeenCalledWith(committed);
+    expect(screen.getAllByPlaceholderText("ENV_NAME")).toHaveLength(1);
+    expect(screen.getByDisplayValue("MOVED")).toBeVisible();
+    await user.click(save);
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+    expect(api.updateServer).toHaveBeenLastCalledWith(
+      expect.objectContaining({ env: committed.servers[0].env }),
+      {
+        secretsGeneration: 8,
+        storedRows: [["MOVED", "MOVED"]],
+        retryReferenceApproval: true,
+      },
+    );
+  });
+
   it("blocks a credential rename onto a launch input", async () => {
     const initial: ServerEntry = {
       ...savedRegistry("demo").servers[0],

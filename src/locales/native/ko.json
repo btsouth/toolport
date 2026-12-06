@@ -316,7 +316,6 @@
   "Environment / credential keys": "환경 / 자격 증명 키",
   "Every device keeps syncing for {count} more days": "모든 기기는 {count}일 동안 계속 동기화됩니다.",
   "Everything is included unless you uncheck it.": "체크를 해제하지 않는 한 모든 것이 포함되어 있습니다.",
-  "Existing credentials, tool settings, and newer configuration fields are preserved. Use the server card's Credentials action to add or replace secret values.": "기존 자격 증명, 도구 설정, 최신 구성 필드는 유지됩니다. 시크릿을 추가하거나 바꾸려면 서버 카드의 자격 증명 작업을 사용하세요.",
   "Expand to load definition.": "정의를 로드하려면 확장하세요.",
   "Expand to review the changed tools": "확장하여 변경된 도구를 검토하세요.",
   "Export": "내보내기",

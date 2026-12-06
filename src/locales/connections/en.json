@@ -830,7 +830,6 @@
   "Saved {input}": "Saved {input}",
   "Saved {name}": "Saved {name}",
   "Saved {value1}": "Saved {value1}",
-  "Saved {value2}, but couldn't save: {value3}": "Saved {value2}, but couldn't save: {value3}",
   "Saved auth token": "Saved auth token",
   "Saved client credentials": "Saved client credentials",
   "Saving…": "Saving…",
@@ -1157,6 +1156,5 @@
   "{other} already uses {file}. Toolport can connect only one of them to that file for now. Disconnect {other} first, or point one of them at another file.": "{other} already uses {file}. Toolport can connect only one of them to that file for now. Disconnect {other} first, or point one of them at another file.",
   "Toolport removed its entry. The file from before Toolport is no longer saved, because its recovery file was discarded.": "Toolport removed its entry. The file from before Toolport is no longer saved, because its recovery file was discarded.",
   "Restored with {owner}.": "Restored with {owner}.",
-  "Stays in the file": "Stays in the file",
-  "A saved credential can't be renamed. Remove it and add a new one with the name you want.": "A saved credential can't be renamed. Remove it and add a new one with the name you want."
+  "Stays in the file": "Stays in the file"
 }

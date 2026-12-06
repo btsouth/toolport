@@ -830,7 +830,6 @@
   "Saved {input}": "Salvo {input}",
   "Saved {name}": "Salvo {name}",
   "Saved {value1}": "Salvo {value1}",
-  "Saved {value2}, but couldn't save: {value3}": "Salvo {value2}, mas não foi possível salvar: {value3}",
   "Saved auth token": "Token de autenticação salvo",
   "Saved client credentials": "Credenciais de cliente salvas",
   "Saving…": "Salvando…",
@@ -1157,6 +1156,5 @@
   "{other} already uses {file}. Toolport can connect only one of them to that file for now. Disconnect {other} first, or point one of them at another file.": "{other} já usa {file}. Por enquanto, o Toolport só consegue conectar um deles a esse arquivo. Desconecte {other} primeiro ou aponte um deles para outro arquivo.",
   "Toolport removed its entry. The file from before Toolport is no longer saved, because its recovery file was discarded.": "O Toolport removeu sua entrada. O arquivo de antes do Toolport não está mais salvo, porque o arquivo de recuperação dele foi descartado.",
   "Restored with {owner}.": "Restaurado junto com {owner}.",
-  "Stays in the file": "Fica no arquivo",
-  "A saved credential can't be renamed. Remove it and add a new one with the name you want.": "Uma credencial salva não pode ser renomeada. Remova-a e adicione uma nova com o nome que quiser."
+  "Stays in the file": "Fica no arquivo"
 }

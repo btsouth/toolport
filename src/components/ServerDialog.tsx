@@ -108,6 +108,20 @@ function emptyFieldErrorIds(form: {
   return ids;
 }
 
+function savedWithApprovalError(
+  error: unknown,
+): error is { registry: Registry; approvalError: string } {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    "approvalError" in error &&
+    typeof error.approvalError === "string" &&
+    "registry" in error &&
+    typeof error.registry === "object" &&
+    error.registry !== null
+  );
+}
+
 export function ServerDialog({
   trigger,
   onSaved,
@@ -121,7 +135,11 @@ export function ServerDialog({
 }: Props) {
   const { t } = useI18n();
   const [open, setOpen] = useState(autoOpen ?? false);
-  const [opened, setOpened] = useState({ initial: candidate, secretsGeneration });
+  const [opened, setOpened] = useState({
+    initial: candidate,
+    secretsGeneration,
+    retryReferenceApproval: false,
+  });
   const initial = open ? opened.initial : candidate;
   const [form, setForm] = useState({
     name: initial?.name ?? "",
@@ -152,8 +170,8 @@ export function ServerDialog({
   >(
     initial?.env.map((e) => ({
       key: e.key,
-      value: e.secret ? "" : (e.value ?? ""),
-      secret: e.secret,
+      value: e.secret || e.source ? "" : (e.value ?? ""),
+      secret: e.secret || !!e.source,
       source: e.source,
       portable: e.portable,
       storedAs: editId && (e.secret || e.source) ? e.key : undefined,
@@ -243,51 +261,57 @@ export function ServerDialog({
       onClose();
       return;
     }
-    if (next) {
-      setOpened({ initial: candidate, secretsGeneration });
-      setLocalOnly(initial?.syncLocalOnly === true);
-      setForm({
-        name: initial?.name ?? "",
-        transport: (initial?.transport ?? "stdio") as Transport,
-        command: initial?.command ?? "",
-        args: formatArgs(initial?.args ?? []),
-        url: initial?.url ?? "",
-        cwd: initial?.cwd ?? "",
-        inheritEnv: initial?.inheritEnv ?? false,
-        hidePrompts: initial?.hidePrompts ?? false,
-        preferModern: initial?.preferModern ?? false,
-        initializeTimeoutSeconds:
-          initial?.initializeTimeoutMs == null
-            ? ""
-            : String(initial.initializeTimeoutMs / 1000),
-      });
-      setEnvRows(
-        initial?.env.map((e) => ({
-          key: e.key,
-          value: e.secret ? "" : (e.value ?? ""),
-          secret: e.secret,
-          source: e.source,
-          portable: e.portable,
-          storedAs: editId && (e.secret || e.source) ? e.key : undefined,
-        })) ?? [],
-      );
-      setLaunch(initial?.launch ?? null);
-      setLaunchValues(
-        Object.fromEntries(
-          initial?.launch?.inputs.map((input) => [
-            input.key,
-            input.secret ? "" : (input.value ?? ""),
-          ]) ?? [],
-        ),
-      );
-      setBindingCleared(false);
-      setTest(IDLE_TEST);
-      setShowPaste(false);
-      setPasteText("");
-      setPastedMissing(new Set());
-    }
+    if (next) loadDraft(candidate, secretsGeneration);
     setOpen(next);
     if (!next) setTouched(new Set());
+  }
+
+  function loadDraft(
+    initial: ServerEntry | undefined,
+    secretsGeneration: number | undefined,
+    retryReferenceApproval = false,
+  ) {
+    setOpened({ initial, secretsGeneration, retryReferenceApproval });
+    setLocalOnly(initial?.syncLocalOnly === true);
+    setForm({
+      name: initial?.name ?? "",
+      transport: (initial?.transport ?? "stdio") as Transport,
+      command: initial?.command ?? "",
+      args: formatArgs(initial?.args ?? []),
+      url: initial?.url ?? "",
+      cwd: initial?.cwd ?? "",
+      inheritEnv: initial?.inheritEnv ?? false,
+      hidePrompts: initial?.hidePrompts ?? false,
+      preferModern: initial?.preferModern ?? false,
+      initializeTimeoutSeconds:
+        initial?.initializeTimeoutMs == null
+          ? ""
+          : String(initial.initializeTimeoutMs / 1000),
+    });
+    setEnvRows(
+      initial?.env.map((e) => ({
+        key: e.key,
+        value: e.secret || e.source ? "" : (e.value ?? ""),
+        secret: e.secret || !!e.source,
+        source: e.source,
+        portable: e.portable,
+        storedAs: editId && (e.secret || e.source) ? e.key : undefined,
+      })) ?? [],
+    );
+    setLaunch(initial?.launch ?? null);
+    setLaunchValues(
+      Object.fromEntries(
+        initial?.launch?.inputs.map((input) => [
+          input.key,
+          input.secret ? "" : (input.value ?? ""),
+        ]) ?? [],
+      ),
+    );
+    setBindingCleared(false);
+    setTest(IDLE_TEST);
+    setShowPaste(false);
+    setPasteText("");
+    setPastedMissing(new Set());
   }
 
   function set<K extends keyof typeof form>(key: K, value: (typeof form)[K]) {
@@ -546,8 +570,17 @@ export function ServerDialog({
     try {
       const entry = buildEntry();
       const snapshot = editorSnapshot(opened.secretsGeneration, envRows);
-      const renamed = snapshot.storedRows.some(([from, to]) => from !== to);
-      const r = renamed ? await testServer(entry, snapshot) : await testServer(entry);
+      const changedIdentity =
+        editing &&
+        (snapshot.storedRows.some(([from, to]) => from !== to) ||
+          initial?.env.some(
+            (row) =>
+              (row.secret || row.source) &&
+              !snapshot.storedRows.some(([from]) => from === row.key),
+          ));
+      const r = changedIdentity
+        ? await testServer(entry, snapshot)
+        : await testServer(entry);
       if (r.ok) {
         finishTest(requestId, {
           status: "ok",
@@ -586,18 +619,29 @@ export function ServerDialog({
     setFooterError("");
     setBusy(true);
     try {
-      const result = await updateServer(
-        entry,
-        editorSnapshot(opened.secretsGeneration, envRows),
-      );
+      const snapshot = editorSnapshot(opened.secretsGeneration, envRows);
+      if (opened.retryReferenceApproval) snapshot.retryReferenceApproval = true;
+      const result = await updateServer(entry, snapshot);
       onSaved(result);
       toast.success(translate("Saved {name}", { name: entry.name }));
       onOpenChange(false);
     } catch (e) {
-      showFailure(
-        t("Couldn't save {value1}: {value2}", { value1: entry.name, value2: String(e) }),
-        started,
-      );
+      if (savedWithApprovalError(e)) {
+        const saved = e.registry.servers.find((server) => server.id === entry.id);
+        onSaved(e.registry);
+        if (saved && shown.current && session.current === started) {
+          loadDraft(saved, e.registry.secretsGeneration, true);
+        }
+        showFailure(e.approvalError, started);
+      } else {
+        showFailure(
+          t("Couldn't save {value1}: {value2}", {
+            value1: entry.name,
+            value2: String(e),
+          }),
+          started,
+        );
+      }
     } finally {
       setBusy(false);
     }

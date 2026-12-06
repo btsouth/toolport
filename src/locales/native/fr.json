@@ -316,7 +316,6 @@
   "Environment / credential keys": "Environnement / clés d'identification",
   "Every device keeps syncing for {count} more days": "Chaque appareil continue de se synchroniser pendant {count} jours supplémentaires",
   "Everything is included unless you uncheck it.": "Tout est inclus sauf si vous le décochez.",
-  "Existing credentials, tool settings, and newer configuration fields are preserved. Use the server card's Credentials action to add or replace secret values.": "Les informations d'identification existantes, les réglages des outils et les champs de configuration plus récents sont conservés. Utilisez l'action Informations d'identification de la carte du serveur pour ajouter ou remplacer des secrets.",
   "Expand to load definition.": "Développez pour charger la définition.",
   "Expand to review the changed tools": "Développer pour passer en revue les outils modifiés",
   "Export": "Exporter",
