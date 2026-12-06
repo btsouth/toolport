@@ -14276,17 +14276,19 @@ mod tests {
             }
         });
         *fixture.core.server_handler.lock().unwrap() = Some(handler);
-        let call = timed_call(&fixture, std::time::Duration::from_millis(150));
+        let call = timed_call(&fixture, std::time::Duration::from_millis(500));
         fixture.wait_for_pending(1);
 
-        fixture.server_says(elicitation("srv-ask-0"));
+        fixture
+            .core
+            .route_line(&elicitation("srv-ask-0").to_string());
         asked
             .recv_timeout(std::time::Duration::from_secs(5))
             .unwrap();
         // Hold the first prompt past the call deadline (with zero pause cap),
         // then synchronously route a second prompt directly into the waiter
         // channel before releasing the first handler.
-        std::thread::sleep(std::time::Duration::from_millis(250));
+        std::thread::sleep(std::time::Duration::from_millis(650));
         fixture
             .core
             .route_line(&elicitation("srv-ask-1").to_string());
@@ -14349,18 +14351,20 @@ mod tests {
         });
         *fixture.core.server_handler.lock().unwrap() = Some(handler);
 
-        let first = timed_call(&fixture, std::time::Duration::from_millis(150));
+        let first = timed_call(&fixture, std::time::Duration::from_millis(500));
         fixture.wait_for_pending(1);
         let sibling = timed_call(&fixture, std::time::Duration::from_secs(5));
         let first_tid = first.thread().id();
         let sibling_tid = sibling.thread().id();
         fixture.wait_for_pending(2);
 
-        fixture.server_says(elicitation("srv-ask-0"));
+        fixture
+            .core
+            .route_line(&elicitation("srv-ask-0").to_string());
         asked0
             .recv_timeout(std::time::Duration::from_secs(5))
             .unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(250));
+        std::thread::sleep(std::time::Duration::from_millis(650));
         // Buffer both a second prompt and the first call's final response
         // behind it before releasing the held handler.
         fixture
