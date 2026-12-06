@@ -143,7 +143,16 @@ export function ClientDetail({ client, registry, onChanged, onRegistryChange }: 
   if (client.shared?.joined) {
     scopeOwner = client.shared.carrierId;
   }
-  const currentScope = registry?.clientScopes?.[scopeOwner] ?? "";
+  const accessContext = registry?.defaultAccessContextId ?? "";
+  let currentScope = registry?.clientScopes?.[scopeOwner] ?? "";
+  if (currentScope === `@all-enabled:${accessContext}`) {
+    currentScope = "@all-enabled";
+  } else if (
+    !registry?.defaultAccessProfileId &&
+    currentScope === `@default-access:${accessContext}`
+  ) {
+    currentScope = "";
+  }
   useEffect(() => {
     if (!currentScope) {
       // eslint-disable-next-line react-hooks/set-state-in-effect -- Reset the editable access picker when the selected client or saved scope changes.

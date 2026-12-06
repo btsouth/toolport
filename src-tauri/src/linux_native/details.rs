@@ -1582,8 +1582,26 @@ mod tests {
             assert!(!access(&detail).is_sensitive());
             assert_eq!(access(&detail).selected(), 0);
 
-            connect("windsurf", Some(crate::registry::ALL_ENABLED_ACCESS), false).unwrap();
-            scan();
+            let updated =
+                connect("windsurf", Some(crate::registry::ALL_ENABLED_ACCESS), false).unwrap();
+            assert_eq!(
+                updated.registry.client_scopes.get("windsurf"),
+                Some(&updated.registry.all_access_id())
+            );
+            let snapshot = state::detect_client_views().unwrap();
+            let joined = snapshot
+                .clients
+                .iter()
+                .find(|c| c.id == "devin-cli")
+                .unwrap();
+            assert_eq!(
+                joined.scope_id.as_deref(),
+                Some(crate::registry::ALL_ENABLED_ACCESS),
+                "carrier scopes: {:?}, shared entry: {:?}",
+                updated.registry.client_scopes,
+                joined.detected.as_ref().and_then(|d| d.shared.as_ref())
+            );
+            page.render(snapshot);
             let detail = page.details.stack.child_by_name("detail").unwrap();
             let picker = access(&detail);
             assert!(!picker.is_sensitive());
@@ -1595,6 +1613,15 @@ mod tests {
                     .string(),
                 "All enabled servers"
             );
+            crate::registry::update(|registry| {
+                let scope = registry.default_access_id();
+                registry.set_client_scope("windsurf", Some(&scope));
+                Ok(())
+            })
+            .unwrap();
+            scan();
+            let detail = page.details.stack.child_by_name("detail").unwrap();
+            assert_eq!(access(&detail).selected(), 0);
 
             let detail = open("windsurf");
             assert!(access(&detail).is_sensitive());
