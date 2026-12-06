@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { access, appendFile, readFile, writeFile } from "node:fs/promises";
+import { access, appendFile, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import {
@@ -243,19 +244,31 @@ test("cleanup waits for daemon and mock exit before removing their working direc
 
 test("transcript waits see records without any file-system event", async () => {
   const fixture = await Fixture.create("cursor");
+  // Outside the fixture's data folder, so a watcher on that folder never hears of it.
+  const elsewhere = await mkdtemp(path.join(os.tmpdir(), "toolport-transcript-"));
+  let appended;
   try {
+    fixture.transcript = path.join(elsewhere, "downstream.jsonl");
     // A partial line is not a record yet, and must not fail the read.
     await writeFile(fixture.transcript, '{"method":"initialize"}\n{"method":"notif');
     assert.deepEqual(await fixture.records(), [{ method: "initialize" }]);
     // Finish the line from a timer while the wait is already polling.
-    setTimeout(() => appendFile(fixture.transcript, 'ications/cancelled"}\n'), 100);
+    appended = new Promise((resolve, reject) => {
+      setTimeout(
+        () =>
+          appendFile(fixture.transcript, 'ications/cancelled"}\n').then(resolve, reject),
+        100,
+      );
+    });
     await fixture.dispatched(
       (r) => r.method === "notifications/cancelled",
       "cancellation forwarded",
       5_000,
     );
   } finally {
+    await appended?.catch(() => {});
     await fixture.close();
+    await rm(elsewhere, { recursive: true, force: true });
   }
 });
 
