@@ -5315,10 +5315,13 @@ mod tests {
         cloud.sync(&mut a);
         assert_eq!(cloud.puts(), 1);
         assert!(state(&a).unwrap().pending.is_empty());
+        assert!(row(&a, "docs").unknown_fields.contains_key(STORED_ECHO));
         edit_now(&mut a, |r| set_url(r, "docs", "https://two.example.com/"));
         cloud.sync(&mut a);
         assert_eq!(cloud.puts(), 2);
         assert_eq!(cloud.server("docs")["url"], "https://two.example.com/");
+        // Stored exactly as sent: an ordinary acknowledgement leaves no echo mark.
+        assert!(!row(&a, "docs").unknown_fields.contains_key(STORED_ECHO));
         edit_now(&mut a, |r| set_url(r, "docs", "https://docs.example.com"));
         cloud.sync(&mut a);
         assert_eq!(cloud.puts(), 3);
@@ -5327,6 +5330,35 @@ mod tests {
         assert_eq!(cloud.puts(), 3);
         let st = state(&a).unwrap();
         assert!(st.pending.is_empty() && st.conflicts.is_empty());
+    }
+    #[test]
+    fn a_change_from_another_device_replaces_a_row_kept_from_its_echo() {
+        let _data = crate::registry::DataDirTestEnv::new("solo-normalized-remote-change");
+        let cloud = NormalizingCloud::start(0, config(vec![]));
+        let mut a = cloud.machine();
+        edit_now(&mut a, |r| {
+            let mut docs = http("docs");
+            docs["url"] = json!("https://docs.example.com");
+            r.servers.push(local(docs));
+        });
+        cloud.sync(&mut a);
+        assert_eq!(
+            row(&a, "docs").url.as_deref(),
+            Some("https://docs.example.com")
+        );
+        {
+            let mut state = cloud.cloud.lock().unwrap();
+            state.1["servers"][0]["url"] = json!("https://theirs.example.com/");
+            state.0 += 1;
+        }
+        cloud.sync(&mut a);
+        assert_eq!(cloud.puts(), 1);
+        let docs = row(&a, "docs");
+        assert_eq!(docs.url.as_deref(), Some("https://theirs.example.com/"));
+        assert!(!docs.unknown_fields.contains_key(STORED_ECHO));
+        cloud.sync(&mut a);
+        assert_eq!(cloud.puts(), 1);
+        assert!(state(&a).unwrap().pending.is_empty());
     }
     #[test]
     fn an_install_stuck_resending_a_normalized_edit_heals_after_one_push() {
