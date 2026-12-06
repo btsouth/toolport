@@ -9813,11 +9813,14 @@ API_KEY = "synthetic-first-origin"
                 }
             })
         };
-        let mut seen = 0;
-        for _ in 0..20_000 {
+        // Read until both states have been seen many times, so the result does not
+        // depend on how soon the churn thread gets scheduled.
+        let (mut held, mut free) = (0, 0);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while (held < 10_000 || free < 10_000) && std::time::Instant::now() < deadline {
             match read_auth_lock(&path) {
-                Ok(Some(_)) => seen += 1,
-                Ok(None) => {}
+                Ok(Some(_)) => held += 1,
+                Ok(None) => free += 1,
                 Err(error) => {
                     stop.store(true, std::sync::atomic::Ordering::Relaxed);
                     churn.join().unwrap();
@@ -9827,7 +9830,7 @@ API_KEY = "synthetic-first-origin"
         }
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
         churn.join().unwrap();
-        assert!(seen > 0, "the churn thread never held the lock");
+        assert!(held > 0, "the churn thread never held the lock");
         cleanup(&path);
     }
 
