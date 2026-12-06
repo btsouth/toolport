@@ -275,7 +275,7 @@ describe("ServerDialog", () => {
         {
           key: "REFERENCE",
           value: null,
-          secret: false,
+          secret: true,
           source: { ref: "op://Private/Service/token" },
         },
         { key: "REGION", value: "eu", secret: false },
@@ -285,13 +285,15 @@ describe("ServerDialog", () => {
     const save = screen.getByRole("button", { name: "Save" });
     expect(save).toBeEnabled();
     const keys = screen.getAllByPlaceholderText("ENV_NAME");
-    expect(keys[0]).toHaveAttribute("readonly");
-    expect(keys[0]).toHaveAttribute("title", expect.stringContaining("can't be renamed"));
-    expect(keys[2]).not.toHaveAttribute("readonly");
-    expect(keys[2]).not.toHaveAttribute("title");
-    await user.click(
-      screen.getByRole("checkbox", { name: "Keep REFERENCE in keychain" }),
+    expect(keys[0]).not.toHaveAttribute("readonly");
+    await user.clear(keys[0]);
+    await user.type(keys[0], "RENAMED_LEGACY");
+    expect(save).toBeDisabled();
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      /Toolport would send RENAMED_LEGACY/,
     );
+    await user.clear(keys[0]);
+    await user.type(keys[0], "LEGACY");
     expect(save).toBeEnabled();
     const region = screen.getByRole("checkbox", { name: "Keep REGION in keychain" });
     await user.click(region);
@@ -308,7 +310,7 @@ describe("ServerDialog", () => {
       env: [{ key: "Authorization", value: "synthetic", secret: false }],
     };
     render(<ServerDialog autoOpen editId="demo" initial={initial} onSaved={vi.fn()} />);
-    const value = screen.getByPlaceholderText("•••• (saved)");
+    const value = screen.getByPlaceholderText("value");
     expect(value).toHaveAttribute("type", "text");
     await user.click(screen.getByLabelText("Transport"));
     await user.click(screen.getByRole("option", { name: "http (remote)" }));
@@ -319,7 +321,7 @@ describe("ServerDialog", () => {
     expect(value).toHaveAttribute("type", "text");
   });
 
-  it("vaults only supplied credential values after a local edit", async () => {
+  it("submits typed and retained credentials together in a local edit", async () => {
     const user = userEvent.setup();
     const registry = savedRegistry("demo");
     const initial: ServerEntry = {
@@ -338,15 +340,22 @@ describe("ServerDialog", () => {
     };
     const onSaved = vi.fn();
     api.updateServer.mockResolvedValueOnce(registry);
-    api.setSecret.mockResolvedValueOnce(registry);
     render(<ServerDialog autoOpen editId="demo" initial={initial} onSaved={onSaved} />);
     await user.type(screen.getAllByPlaceholderText("•••• (saved)")[0], "synthetic");
     await user.click(screen.getByRole("button", { name: "Save" }));
-    await waitFor(() => expect(onSaved).toHaveBeenCalledWith(registry));
-    expect(api.setSecret.mock.calls).toEqual([["demo", "TYPED", "synthetic"]]);
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+    expect(onSaved).toHaveBeenCalledWith(registry);
+    expect(api.setSecret).not.toHaveBeenCalled();
     expect(api.updateServer).toHaveBeenCalledWith(
       expect.objectContaining({
-        env: initial.env,
+        env: [{ ...initial.env[0], value: "synthetic" }, ...initial.env.slice(1)],
+      }),
+      expect.objectContaining({
+        storedRows: [
+          ["TYPED", "TYPED"],
+          ["EMPTY", "EMPTY"],
+          ["REFERENCE", "REFERENCE"],
+        ],
       }),
     );
   });
