@@ -8270,7 +8270,10 @@ API_KEY = "synthetic-first-origin"
             let key = "UNDECLARED_TOKEN";
             let message = remote_env_refusal(key);
             assert_eq!(
-                set_server_secret(&id, key, "synthetic").unwrap_err(),
+                set_server_secret_with(&id, key, "synthetic", |_, _| {
+                    panic!("remote variable reached the registry write")
+                })
+                .unwrap_err(),
                 message
             );
             assert_eq!(
