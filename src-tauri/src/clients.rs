@@ -162,6 +162,8 @@ pub struct DetectedClient {
 pub struct SharedEntry {
     pub joined: bool,
     pub with: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub carrier_id: Option<String>,
 }
 
 fn serialize_config_error<S: serde::Serializer>(

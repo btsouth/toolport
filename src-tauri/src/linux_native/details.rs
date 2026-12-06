@@ -420,11 +420,10 @@ pub(super) fn client(client: &state::ClientView, page: &ClientPage) {
     let shared = client.detected.as_ref().and_then(|d| d.shared.clone());
     let joined = shared.as_ref().filter(|s| s.joined).map(|s| s.with.clone());
     if let Some(carrier) = &joined {
-        info.append(&formatted_message(
-            "Shared with {client}",
-            &[("client", carrier)],
-            &[],
-        ));
+        let badge = formatted_message("Shared with {client}", &[("client", carrier)], &[]);
+        badge.remove_css_class("toolport-muted");
+        client_rows::style_badge(&badge, "info");
+        info.append(&badge);
     }
     if let Some(detected) = &client.detected {
         info.append(&text(&detected.config_path, true));
@@ -1529,6 +1528,108 @@ mod tests {
         app.register(gtk::gio::Cancellable::NONE).unwrap();
         app
     }
+
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn shared_client_details_track_carrier_access_and_translate_disconnect() {
+        crate::secrets::tests::with_isolated_vault(|| {
+            let _env = crate::clients::env_test_lock();
+            let home = crate::registry::conduit_dir().unwrap().join("home");
+            let _home = crate::clients::TestHome::set(&home);
+            let _xdg = crate::clients::EnvRestore::set("XDG_CONFIG_HOME", &home);
+            std::fs::create_dir_all(home.join("devin")).unwrap();
+            crate::i18n::set_language("en").unwrap();
+            let connect = crate::registry_controller::connect_client_stdio;
+            connect("windsurf", None, false).unwrap();
+            connect("devin-cli", None, false).unwrap();
+
+            let app = app();
+            let (_, servers, _) = build_content(&app, crate::approval_broker::start_native());
+            let page = ClientPage::new(&app, servers);
+            let window = adw::ApplicationWindow::builder()
+                .application(&app)
+                .content(&page.root)
+                .build();
+            let open = |id: &str| {
+                find_named(page.root.upcast_ref(), &format!("detail-open:{id}"))
+                    .unwrap()
+                    .downcast::<gtk::Button>()
+                    .unwrap()
+                    .emit_clicked();
+                page.details.stack.child_by_name("detail").unwrap()
+            };
+            let access = |root: &gtk::Widget| {
+                widgets(root)
+                    .into_iter()
+                    .find_map(|widget| widget.downcast::<gtk::DropDown>().ok())
+                    .unwrap()
+            };
+            let scan = || page.render(state::detect_client_views().unwrap());
+            scan();
+            window.present();
+            let detail = open("devin-cli");
+            let badge = widgets(&detail)
+                .into_iter()
+                .find_map(|widget| {
+                    widget
+                        .downcast::<gtk::Label>()
+                        .ok()
+                        .filter(|label| label.text() == "Shared with Devin Desktop (Cascade)")
+                })
+                .unwrap();
+            assert!(badge.has_css_class("toolport-badge"));
+            assert!(badge.has_css_class("info"));
+            assert!(!access(&detail).is_sensitive());
+            assert_eq!(access(&detail).selected(), 0);
+
+            connect("windsurf", Some(crate::registry::ALL_ENABLED_ACCESS), false).unwrap();
+            scan();
+            let detail = page.details.stack.child_by_name("detail").unwrap();
+            let picker = access(&detail);
+            assert!(!picker.is_sensitive());
+            assert_eq!(
+                picker
+                    .selected_item()
+                    .and_downcast::<gtk::StringObject>()
+                    .unwrap()
+                    .string(),
+                "All enabled servers"
+            );
+
+            let detail = open("windsurf");
+            assert!(access(&detail).is_sensitive());
+            widgets(&detail)
+                .into_iter()
+                .filter_map(|widget| widget.downcast::<gtk::Button>().ok())
+                .find(|button| button.label().as_deref() == Some("Disconnect"))
+                .unwrap()
+                .emit_clicked();
+            #[allow(deprecated)]
+            let dialog = gtk::Window::list_toplevels()
+                .into_iter()
+                .filter_map(|window| window.downcast::<adw::MessageDialog>().ok())
+                .find(|dialog| dialog.is_visible())
+                .unwrap();
+            let english = dialog.body();
+            assert!(
+                english.contains("Toolport stays in it for Devin Local / CLI"),
+                "{english}"
+            );
+            crate::i18n::set_language("fr").unwrap();
+            l10n::refresh_bindings();
+            let french = dialog.body();
+            assert_ne!(french, english);
+            assert!(
+                french.contains("Devin Local / CLI") && french.contains("Devin Desktop (Cascade)"),
+                "{french}"
+            );
+            dialog.response("cancel");
+            crate::i18n::set_language("en").unwrap();
+            l10n::refresh_bindings();
+            window.close();
+        });
+    }
+
     /// A T3 Code home T3 Code still lists shows Remove location disabled with why, in its
     /// row and in its details, instead of hiding it or failing after a click.
     #[test]

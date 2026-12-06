@@ -439,6 +439,11 @@ jobs:
           # Cargo target folder above its own test binary.
           cargo build --manifest-path src-tauri/Cargo.toml --no-default-features \
             --features gtk-desktop,test-support --bin mock-mcp-server
+          xvfb-run -a dbus-run-session -- cargo test \
+            --manifest-path src-tauri/Cargo.toml --no-default-features \
+            --features gtk-desktop,test-support --lib \
+            linux_native::details::tests::shared_client_details_track_carrier_access_and_translate_disconnect \
+            -- --exact
           # Resolve the compiled lib test binary once instead of re-invoking
           # Cargo 38 times, and run isolated Xvfb+D-Bus processes in parallel
           # with disjoint display numbers so xvfb-run never races on :99.

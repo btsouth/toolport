@@ -724,9 +724,15 @@ pub(super) fn detect_client_views() -> Result<ClientSnapshot, String> {
     for client in &mut clients {
         apply_import_state(client, &registry);
         client.shared_http = shared_http_clients.contains(&client.id);
+        let scope_owner = client
+            .detected
+            .as_ref()
+            .and_then(|detected| detected.shared.as_ref())
+            .and_then(|shared| shared.carrier_id.as_deref())
+            .unwrap_or(&client.id);
         client.scope_id = registry
             .client_scopes
-            .get(&client.id)
+            .get(scope_owner)
             .filter(|scope| !scope.is_empty())
             .cloned();
         client.scope_name = Some(client_access_label(&registry, client.scope_id.as_deref()));

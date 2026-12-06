@@ -138,8 +138,8 @@ pub(crate) struct Group {
     /// The client whose live `original-` receipt is for this path.
     pub(crate) owner: Option<String>,
     broken: bool,
-    /// Clients with a registry record for this path, plus the owner.
-    pub(crate) members: Vec<String>,
+    /// Clients with registry records for this path, including customized entries.
+    pub(crate) registered: Vec<String>,
     /// The client the entry names.
     pub(crate) carrier: Option<String>,
     /// Members with a record while the entry matches the carrier's record.
@@ -177,20 +177,17 @@ fn derive_at(
     if live.len() > 1 || live.iter().any(|other| !allowed(other)) {
         return Ok(None);
     }
-    let mut members = Vec::new();
+    let mut registered = Vec::new();
     for (other, record) in managed {
         if record_on(other, record, &path) {
             if !allowed(other) {
                 return Ok(None);
             }
-            members.push(other.clone());
+            registered.push(other.clone());
         }
     }
     let owner = live.first().cloned();
-    if let Some(owner) = owner.as_ref().filter(|owner| !members.contains(owner)) {
-        members.push(owner.clone());
-    }
-    members.sort();
+    registered.sort();
     let text = if mutation::exists(&path) {
         Some(read_config_file(&path)?)
     } else {
@@ -217,11 +214,11 @@ fn derive_at(
         .zip(record)
         .is_some_and(|(entry, record)| managed_matches_detected(entry, record));
     Ok(Some(Group {
-        connected: members
-            .iter()
-            .filter(|member| matches && managed.contains_key(*member))
-            .cloned()
-            .collect(),
+        connected: if matches {
+            registered.clone()
+        } else {
+            Vec::new()
+        },
         shared_http: record.is_some_and(|record| record.transport == "sharedHttp")
             || entry.as_ref().is_some_and(|entry| entry.url.is_some()),
         profile: env(crate::brand::PROFILE, crate::brand::PROFILE_LEGACY),
@@ -231,7 +228,7 @@ fn derive_at(
         path,
         format: def.format,
         owner,
-        members,
+        registered,
         carrier,
         entry,
     }))
@@ -404,7 +401,7 @@ pub(super) fn classify(clients: &mut [DetectedClient], managed: &HashMap<String,
         };
         match group.carrier.as_deref() {
             Some(carrier) if carrier != client.id => {
-                let member = managed.contains_key(&client.id) && group.members.contains(&client.id);
+                let member = group.registered.contains(&client.id);
                 client.entry_state = if member {
                     group.carrier_state(managed)
                 } else {
@@ -415,6 +412,7 @@ pub(super) fn classify(clients: &mut [DetectedClient], managed: &HashMap<String,
                     client.shared = Some(SharedEntry {
                         joined: true,
                         with: name(carrier),
+                        carrier_id: Some(carrier.into()),
                     });
                 }
             }
@@ -429,6 +427,7 @@ pub(super) fn classify(clients: &mut [DetectedClient], managed: &HashMap<String,
                     client.shared = Some(SharedEntry {
                         joined: false,
                         with: others.join(", "),
+                        carrier_id: None,
                     });
                 }
             }

@@ -1496,36 +1496,50 @@ describe("ClientDetail shared config entries", () => {
   const registryWithProfiles = (): Registry => ({
     version: 1,
     servers: [],
-    profiles: [{ id: "work", name: "Work", enabledServerIds: [] }],
+    profiles: [
+      { id: "work", name: "Work", enabledServerIds: [] },
+      { id: "personal", name: "Personal", enabledServerIds: [] },
+    ],
     activeProfileId: null,
-    clientScopes: { windsurf: "work" },
+    clientScopes: { windsurf: "work", "devin-cli": "personal" },
   });
 
   it("shows the shared badge, locks access, and hides Apply access for a joined client", () => {
-    render(
+    const detail = (registry: Registry) => (
       <ClientDetail
         client={client({
           id: "devin-cli",
           name: "Devin CLI",
           gatewayInstalled: true,
           entryState: "managed",
-          shared: { joined: true, with: "Devin Desktop" },
+          shared: { joined: true, with: "Devin Desktop", carrierId: "windsurf" },
         })}
-        registry={registryWithProfiles()}
+        registry={registry}
         onChanged={vi.fn()}
         onRegistryChange={vi.fn()}
-      />,
+      />
     );
+    const registry = registryWithProfiles();
+    const view = render(detail(registry));
     expect(screen.getByText("Shared with Devin Desktop")).toBeInTheDocument();
     expect(
       screen.getByText(
         "Uses Devin Desktop's access settings (they share one config file).",
       ),
     ).toBeInTheDocument();
-    expect(screen.getByRole("combobox", { name: "Access" })).toBeDisabled();
+    const access = screen.getByRole("combobox", { name: "Access" });
+    expect(access).toBeDisabled();
+    expect(access).toHaveTextContent("Work");
     expect(
       screen.queryByRole("button", { name: "Apply access" }),
     ).not.toBeInTheDocument();
+    view.rerender(
+      detail({
+        ...registry,
+        clientScopes: { ...registry.clientScopes, windsurf: "@all-enabled" },
+      }),
+    );
+    expect(access).toHaveTextContent("All enabled servers");
   });
 
   it("keeps Access enabled on the carrier and warns on Disconnect that the partner stays connected", async () => {
