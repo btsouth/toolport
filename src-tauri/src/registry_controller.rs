@@ -7856,7 +7856,17 @@ API_KEY = "synthetic-first-origin"
                     Err("injected registry write failure".into())
                 })
                 .unwrap_err();
-                assert_eq!(error, "injected registry write failure");
+                assert_eq!(
+                    error,
+                    "could not update the registry, so the keychain change was rolled back: injected registry write failure"
+                );
+                let refused = crate::secrets::tests::with_failed_write(HTTP_AUTH_KEY, || {
+                    commit_edit_storing_token(&id, editor, |_| {
+                        panic!("registry write after failed vault write")
+                    })
+                });
+                assert!(refused.is_err());
+
                 assert_eq!(
                     get_secret_result(&id, HTTP_AUTH_KEY).unwrap().as_deref(),
                     Some("previous-token")
@@ -7946,6 +7956,36 @@ API_KEY = "synthetic-first-origin"
             Some("imported-token")
         );
         assert_eq!(std::fs::read_to_string(fixture.claude()).unwrap(), original);
+    }
+
+    #[test]
+    fn remote_header_credentials_are_only_sent_as_the_declared_header() {
+        crate::secrets::tests::with_isolated_vault(|| {
+            let endpoint = HeaderEndpoint::new();
+            let mut fields = fields("remote", "http");
+            fields.url = Some(endpoint.url.clone());
+            let extras = EntryExtras {
+                kept_fields: serde_json::from_value(serde_json::json!({
+                    "headerKeys": [{"key": "X-Api-Key", "env": "API_TOKEN"}]
+                }))
+                .unwrap(),
+                ..Default::default()
+            };
+            let added = add_server_with_values(
+                fields,
+                vec![row("API_TOKEN", "synthetic-header", true)],
+                extras,
+            )
+            .unwrap();
+            crate::remote::connect_remote(&added.registry.servers[0]).unwrap();
+            let values = endpoint.values("X-Api-Key");
+            assert!(!values.is_empty());
+            assert!(
+                values.iter().all(|value| value == "synthetic-header"),
+                "{values:?}"
+            );
+            assert!(endpoint.values("Authorization").is_empty());
+        });
     }
 
     #[test]

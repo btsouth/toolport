@@ -15901,13 +15901,14 @@ fn open_server_editor_prefilled(
                     section.section.set_visible(true);
                     run_late(&section.edited);
                 }
-                if let Some(row) = section
+                let value = section
                     .rows
                     .borrow()
                     .iter()
                     .find(|row| row.key.text().trim().eq_ignore_ascii_case("authorization"))
-                {
-                    row.value.grab_focus();
+                    .map(|row| row.value.clone());
+                if let Some(value) = value {
+                    value.grab_focus();
                 }
             }
         });
