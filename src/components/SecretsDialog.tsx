@@ -1183,10 +1183,7 @@ export function SecretsDialog({
           {/* Extra env secrets are an advanced case; collapse them unless they're
               the only option (a stdio server that declared no keys). */}
           {!isRemote && (
-            <details
-              className="mt-1 border-t pt-3"
-              open={secretKeys.length === 0 && !isRemote}
-            >
+            <details className="mt-1 border-t pt-3" open={secretKeys.length === 0}>
               <summary className="cursor-pointer text-meta text-muted-foreground select-none">
                 {t("Add another environment secret ")}
               </summary>

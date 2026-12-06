@@ -158,6 +158,93 @@ describe("ServerDialog", () => {
     expect(token).toHaveValue("Bearer synthetic-new");
   });
 
+  it("adds a new bearer to a remote edit without calling setSecret after saving", async () => {
+    const user = userEvent.setup();
+    const registry = savedRegistry("demo");
+    const initial: ServerEntry = {
+      ...registry.servers[0],
+      transport: "http",
+      command: null,
+      url: "https://example.com/mcp",
+      env: [],
+    };
+    const onSaved = vi.fn();
+    api.updateServer.mockResolvedValueOnce(registry);
+    render(<ServerDialog autoOpen editId="demo" initial={initial} onSaved={onSaved} />);
+    await user.click(screen.getByRole("button", { name: "Bearer token" }));
+    await user.type(screen.getByPlaceholderText("value"), "Bearer synthetic-new");
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(onSaved).toHaveBeenCalledWith(registry));
+    expect(api.updateServer).toHaveBeenCalledWith(
+      expect.objectContaining({
+        env: [{ key: "Authorization", value: "Bearer synthetic-new", secret: true }],
+      }),
+    );
+    expect(api.setSecret).not.toHaveBeenCalled();
+  });
+
+  it("accepts the declared names of header credentials when duplicating a remote server", async () => {
+    const user = userEvent.setup();
+    const registry = savedRegistry("demo");
+    const initial: ServerEntry = {
+      ...registry.servers[0],
+      transport: "http",
+      command: null,
+      url: "https://example.com/mcp",
+      headerKeys: [{ key: "X-Custom" }, { key: "X-Api-Key", env: "HEADER_TOKEN" }],
+      env: [
+        { key: "X-Custom", secret: true, value: null },
+        { key: "HEADER_TOKEN", secret: true, value: null },
+      ],
+    };
+    const onSaved = vi.fn();
+    api.addServerWithRows.mockResolvedValueOnce(rowsResult(registry));
+    render(<ServerDialog autoOpen initial={initial} onSaved={onSaved} />);
+    const values = screen.getAllByPlaceholderText("•••• (saved)");
+    await user.type(values[0], "synthetic-header");
+    await user.type(values[1], "synthetic-alias");
+    await user.click(screen.getByRole("button", { name: "Add" }));
+    await waitFor(() => expect(onSaved).toHaveBeenCalledWith(registry));
+    expect(api.addServerWithRows).toHaveBeenCalledWith(
+      expect.objectContaining({
+        headerKeys: initial.headerKeys,
+        env: [
+          { key: "X-Custom", secret: true, value: "synthetic-header" },
+          { key: "HEADER_TOKEN", secret: true, value: "synthetic-alias" },
+        ],
+      }),
+    );
+  });
+
+  it("saves a stdio Authorization secret under its original name", async () => {
+    const user = userEvent.setup();
+    const registry = savedRegistry("demo");
+    const initial: ServerEntry = {
+      ...registry.servers[0],
+      env: [{ key: "Authorization", secret: true, value: null }],
+    };
+    api.updateServer.mockResolvedValueOnce(registry);
+    api.setSecret.mockResolvedValueOnce(registry);
+    render(<ServerDialog autoOpen editId="demo" initial={initial} onSaved={vi.fn()} />);
+    await user.type(
+      screen.getByPlaceholderText("•••• (saved)"),
+      "synthetic-local-secret",
+    );
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() =>
+      expect(api.setSecret).toHaveBeenCalledWith(
+        "demo",
+        "Authorization",
+        "synthetic-local-secret",
+      ),
+    );
+    expect(api.updateServer).toHaveBeenCalledWith(
+      expect.objectContaining({
+        env: [{ key: "Authorization", secret: true, value: null }],
+      }),
+    );
+  });
+
   it("waits for each field to blur before showing its validation error", async () => {
     const user = userEvent.setup();
     render(<ServerDialog autoOpen onSaved={vi.fn()} />);
