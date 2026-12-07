@@ -221,6 +221,8 @@ impl CliCheck {
     /// [`FETCH_TIMEOUT`] after [`CliCheck::start`], and not at all once that has passed.
     /// A fetch still running is left behind; it ends with the process.
     pub fn finish(self, current: &str, advice: &str) -> Option<String> {
+        // Detached, never joined: the command must not wait on the network.
+        drop(self.worker);
         let fresh = self.pending.and_then(|rx| {
             let left = self.deadline.saturating_duration_since(Instant::now());
             rx.recv_timeout(left).ok()
