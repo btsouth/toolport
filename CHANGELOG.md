@@ -6,6 +6,13 @@ Entries before the rename below shipped under the project's former name, Conduit
 
 ## [Unreleased]
 
+## [2.4.7] - 2026-12-07
+
+Toolport 2.4.7 improves the command line. The scan now finds API keys stored
+in plain text in a project's MCP files and tells you when a newer release is
+out. Each release also includes a standalone Linux gateway. The desktop apps
+are unchanged.
+
 ### Added
 
 - `toolport` and `toolport scan` now say when a newer Toolport release is
@@ -21,6 +28,9 @@ Entries before the rename below shipped under the project's former name, Conduit
   and `.vscode/mcp.json` for credentials stored in plain text, with the same
   rules as agent configs, and `scan --check` now fails on a plaintext key in one
   of them. Values are never printed, and `toolport fix` leaves these files alone.
+- The first `toolport scan` in a terminal prints one line asking for a GitHub
+  star. It shows once, contacts nothing, and `TOOLPORT_NO_UPDATE_CHECK=1` turns
+  it off.
 
 ## [2.4.6] - 2026-12-06
 
