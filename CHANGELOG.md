@@ -11,7 +11,7 @@ Entries before the rename below shipped under the project's former name, Conduit
 Toolport 2.4.7 improves the command line. The scan now finds API keys stored
 in plain text in a project's MCP files and tells you when a newer release is
 out. Each release also includes a standalone Linux gateway. The desktop apps
-are unchanged.
+get a security update to their JSON parser and no other changes.
 
 ### Added
 
