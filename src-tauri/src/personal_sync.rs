@@ -8,6 +8,14 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashSet};
 
 const STATE: &str = "personalSyncState";
+/// A local edit publishes once it is this old, so a burst of edits goes out together.
+pub(crate) const PUBLISH_SETTLE_MS: i64 = 750;
+/// How long an unchanged "last synced" time may go without being saved to disk.
+/// This process keeps the exact time in memory, so the shells always show it.
+const SYNCED_SAVE_MS: i64 = 10 * 60 * 1000;
+/// Status path, connection, last synced time and when it was last saved.
+type SyncedAt = (std::path::PathBuf, Value, i64, i64);
+static LAST_SYNCED: std::sync::Mutex<Option<SyncedAt>> = std::sync::Mutex::new(None);
 thread_local! { static APPLYING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
 pub(crate) fn remote_update<T>(f: impl FnOnce() -> T) -> T {
     struct Restore(bool);
@@ -68,7 +76,14 @@ pub fn state(reg: &Registry) -> Result<SyncState, String> {
         .unwrap_or_else(|| Ok(SyncState::default()))?;
     if let Some(team) = &reg.team {
         if let Some(path) = status_path() {
-            if let Ok(value) = std::fs::read(&path).and_then(|bytes| {
+            if let Some((_, _, at, _)) = LAST_SYNCED
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_ref()
+                .filter(|(p, key, _, _)| *p == path && *key == connection_key(team))
+            {
+                state.last_synced_at = Some(*at);
+            } else if let Ok(value) = std::fs::read(&path).and_then(|bytes| {
                 serde_json::from_slice::<Value>(&bytes).map_err(std::io::Error::other)
             }) {
                 if value["connection"] == connection_key(team) {
@@ -87,10 +102,28 @@ fn connection_key(team: &crate::registry::TeamConnection) -> Value {
 }
 fn mark_synced(team: &crate::registry::TeamConnection, at: i64) -> Result<(), String> {
     let path = status_path().ok_or("Could not resolve sync status path")?;
+    let key = connection_key(team);
+    let mut last = LAST_SYNCED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let saved = last
+        .as_ref()
+        .filter(|(p, k, _, _)| *p == path && *k == key)
+        .map(|(_, _, _, saved)| *saved);
+    if let Some(saved) = saved.filter(|saved| at.saturating_sub(*saved) < SYNCED_SAVE_MS) {
+        *last = Some((path, key, at, saved));
+        return Ok(());
+    }
     crate::registry::atomic_write(
         &path,
-        &json!({"connection":connection_key(team),"lastSyncedAt":at}).to_string(),
-    )
+        &json!({"connection":key,"lastSyncedAt":at}).to_string(),
+    )?;
+    *last = Some((path, key, at, at));
+    Ok(())
+}
+/// A background wait found nothing to sync in either direction.
+pub(crate) fn note_synced(team: &crate::registry::TeamConnection) -> Result<(), String> {
+    mark_synced(team, now())
 }
 fn save(reg: &mut Registry, state: &SyncState) -> Result<(), String> {
     let mut state = state.clone();
@@ -2514,7 +2547,7 @@ fn prepare_push(st: &mut SyncState, remote: &Value) -> Result<(Value, Sent), Str
     let ready: BTreeMap<_, _> = st
         .pending
         .iter()
-        .filter(|(_, m)| now() - m.at >= 750)
+        .filter(|(_, m)| now() - m.at >= PUBLISH_SETTLE_MS)
         .filter(|(id, m)| {
             if let Some(error) = m.after.as_ref().and_then(publish_error) {
                 errors.insert((*id).clone(), error);
@@ -3659,6 +3692,28 @@ mod tests {
         restore_local(&mut s, &old);
         assert_eq!(s.args, old.args);
         assert_eq!(s.url, old.url);
+    }
+    /// A repeated "last synced" time stays in memory; another connection's is saved.
+    #[test]
+    fn last_synced_is_saved_for_a_new_connection_but_not_on_every_poll() {
+        let _data = crate::registry::DataDirTestEnv::new("solo-synced-save");
+        let reg = machine();
+        crate::registry::save(&reg).unwrap();
+        let path = status_path().unwrap();
+        let one = reg.team.clone().unwrap();
+        mark_synced(&one, 1_000).unwrap();
+        let saved = std::fs::read(&path).unwrap();
+        mark_synced(&one, 2_000).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), saved);
+        assert_eq!(state(&reg).unwrap().last_synced_at, Some(2_000));
+        let mut two = one.clone();
+        two.reporting_device_id = "other".into();
+        mark_synced(&two, 3_000).unwrap();
+        let stored: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(stored["connection"], connection_key(&two));
+        assert_eq!(stored["lastSyncedAt"], 3_000);
+        // The first connection no longer reads the other one's time.
+        assert_eq!(state(&reg).unwrap().last_synced_at, None);
     }
     #[test]
     fn idle_polls_keep_registry_bytes_mtime_and_backup_journal() {
