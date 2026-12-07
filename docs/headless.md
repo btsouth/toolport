@@ -6,6 +6,26 @@ HTTP and stdio use the same gateway binary. Desktop approval prompts require a
 running desktop app; unattended servers should choose their safety policy
 explicitly (see below).
 
+## Install the gateway only (Linux x86_64, prebuilt)
+
+Releases after v2.4.6 include `toolport-gateway-linux-x86_64.tar.gz`, the same
+build as the Docker image. It needs glibc 2.35 or newer (Ubuntu 22.04, Debian 12,
+Fedora 36 or later; not RHEL 9) and the D-Bus client library, which minimal
+images often leave out (`libdbus-1-3` on Debian/Ubuntu, `dbus-libs` on Fedora).
+It does not link OpenSSL.
+
+```bash
+base=https://github.com/btsouth/toolport/releases/latest/download
+curl -fLO "$base/toolport-gateway-linux-x86_64.tar.gz"
+curl -fLO "$base/toolport-gateway-linux-x86_64.tar.gz.sha256"
+sha256sum -c toolport-gateway-linux-x86_64.tar.gz.sha256
+tar -xzf toolport-gateway-linux-x86_64.tar.gz toolport-gateway
+install -Dm755 toolport-gateway "$HOME/.local/bin/toolport-gateway"
+"$HOME/.local/bin/toolport-gateway" --version
+```
+
+For other architectures or older systems, build from source as below.
+
 ## Install the gateway only (Linux, from source)
 
 Use stable Rust and Git. On Debian/Ubuntu, install the build dependencies:
