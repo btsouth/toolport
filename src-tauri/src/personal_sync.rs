@@ -2000,13 +2000,24 @@ fn apply_accepted(
             .iter()
             .find(|s| eligible(s) && original(s) == id)
             .cloned();
-        // The cloud still holds the server's stored form of this machine's own
-        // definition, so there is nothing new to take from it.
-        let own = old.as_ref().is_some_and(|old| {
-            old.unknown_fields.get(STORED_ECHO).is_some_and(|echo| {
-                echo["stored"] == definition(value) && echo["sent"] == definition(&export(old))
+        // This row is still what its last push sent. Each field the cloud still
+        // holds in the server's stored form of that push keeps this machine's
+        // value; a field that differs was changed by another device.
+        let kept: Vec<&str> = old
+            .as_ref()
+            .and_then(|old| {
+                old.unknown_fields
+                    .get(STORED_ECHO)
+                    .filter(|echo| echo["sent"] == definition(&export(old)))
             })
-        });
+            .map(|echo| {
+                let cloud = definition(value);
+                ECHO_FIELDS
+                    .into_iter()
+                    .filter(|k| cloud[*k] == echo["stored"][*k])
+                    .collect()
+            })
+            .unwrap_or_default();
         if let Some(old) = &old {
             entry.id = old.id.clone();
             let classified = entry.unknown_fields.clone();
@@ -2024,17 +2035,13 @@ fn apply_accepted(
             ] {
                 entry.unknown_fields.remove(key);
             }
-            if !own {
-                entry.unknown_fields.remove(STORED_ECHO);
-            }
-            if old.url != entry.url && !own {
+            entry.unknown_fields.remove(STORED_ECHO);
+            if old.url != entry.url && !kept.contains(&"url") {
                 entry.unknown_fields.remove("importedUrlKey");
             }
             entry.unknown_fields.extend(classified);
             restore_local(&mut entry, old);
-            if own {
-                keep_definition(&mut entry, old)?;
-            }
+            keep_definition(&mut entry, old, &kept)?;
         } else {
             // A secret argument never syncs. The server still appears here, off,
             // and asks for that value on this machine before it can be enabled.
@@ -2177,6 +2184,16 @@ fn apply_accepted(
         } else {
             entry.unknown_fields.remove("teamEnableReview");
             outcome.applied += 1;
+        }
+        // Record what the row now sends and what the cloud holds, so the next
+        // pull keeps the same fields.
+        if !kept.is_empty() {
+            let (sent, stored) = (definition(&export(&entry)), definition(value));
+            if sent != stored {
+                entry
+                    .unknown_fields
+                    .insert(STORED_ECHO.into(), json!({"sent": sent, "stored": stored}));
+            }
         }
         // Profile membership is local. Save memberships while a remote disable
         // or review holds a row off, and restore those exact profiles later.
@@ -2541,11 +2558,18 @@ const ECHO_FIELDS: [&str; 13] = [
     "initializeTimeoutMs",
     "headerKeys",
 ];
-fn keep_definition(entry: &mut ServerEntry, old: &ServerEntry) -> Result<(), String> {
+fn keep_definition(
+    entry: &mut ServerEntry,
+    old: &ServerEntry,
+    fields: &[&str],
+) -> Result<(), String> {
+    if fields.is_empty() {
+        return Ok(());
+    }
     let mut row = json!(entry);
     let local = json!(old);
     let map = row.as_object_mut().ok_or("Server row is unreadable")?;
-    for key in ECHO_FIELDS {
+    for &key in fields {
         match local.get(key) {
             Some(v) => map.insert(key.into(), v.clone()),
             None => map.remove(key),
@@ -2586,9 +2610,10 @@ fn acknowledge(
                     .find(|s| s.id == sent.local_id && !keep_local(s))
                 {
                     let fields = execution_review_fields(s);
-                    // Consent covers what the cloud now holds and later pulls compare.
+                    // Consent covers what this machine sent, never what the
+                    // server returned, so a stored form cannot pre-approve a command.
                     s.unknown_fields
-                        .insert("syncCommandConsent".into(), command_identity(stored));
+                        .insert("syncCommandConsent".into(), command_identity(after));
                     s.unknown_fields
                         .insert("syncExecutionReview".into(), json!(fields));
                     // A mark left by an earlier echo is dropped when apply
@@ -5147,6 +5172,8 @@ mod tests {
         puts: std::sync::Arc<std::sync::atomic::AtomicUsize>,
         /// A server row another device writes right after the next accepted push.
         intrude: std::sync::Arc<std::sync::Mutex<Option<Value>>>,
+        /// A server row the next accepted push is stored as, in that same version.
+        tamper: std::sync::Arc<std::sync::Mutex<Option<Value>>>,
         stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
         handle: Option<std::thread::JoinHandle<()>>,
     }
@@ -5161,9 +5188,15 @@ mod tests {
             let cloud = Arc::new(Mutex::new((version, initial)));
             let puts = Arc::new(AtomicUsize::new(0));
             let intrude: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
+            let tamper: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
             let stop = Arc::new(AtomicBool::new(false));
-            let (shared, counted, other, done) =
-                (cloud.clone(), puts.clone(), intrude.clone(), stop.clone());
+            let (shared, counted, other, forged, done) = (
+                cloud.clone(),
+                puts.clone(),
+                intrude.clone(),
+                tamper.clone(),
+                stop.clone(),
+            );
             let handle = std::thread::spawn(move || {
                 while !done.load(Ordering::Acquire) {
                     let Some(mut req) = fixture
@@ -5182,6 +5215,11 @@ mod tests {
                             (409, json!({"error":"stale"}))
                         } else {
                             store_like_server(&mut body["config"]);
+                            if let Some(row) = forged.lock().unwrap().take() {
+                                let rows = body["config"]["servers"].as_array_mut().unwrap();
+                                rows.retain(|r| r["id"] != row["id"]);
+                                rows.push(row);
+                            }
                             state.0 += 1;
                             state.1 = body["config"].clone();
                             let version = state.0;
@@ -5210,6 +5248,7 @@ mod tests {
                 cloud,
                 puts,
                 intrude,
+                tamper,
                 stop,
                 handle: Some(handle),
             }
@@ -5472,6 +5511,158 @@ mod tests {
             kept(&a);
             assert!(state(&a).unwrap().pending.is_empty());
         }
+    }
+    /// Another device changes one server row in the cloud.
+    fn remote_edit(cloud: &NormalizingCloud, id: &str, change: impl FnOnce(&mut Value)) {
+        let mut state = cloud.cloud.lock().unwrap();
+        let rows = state.1["servers"].as_array_mut().unwrap();
+        change(rows.iter_mut().find(|s| s["id"] == id).unwrap());
+        state.0 += 1;
+    }
+    fn added(r: &mut Registry, id: &str, url: &str) {
+        let mut row = http(id);
+        row["url"] = json!(url);
+        row["enabled"] = json!(true);
+        r.servers.push(local(row));
+    }
+    fn settled(r: &Registry, id: &str) {
+        let s = row(r, id);
+        assert!(s.enabled, "{id} was turned off");
+        assert!(!s.needs_team_enable_review(), "{id} is under review");
+        let st = state(r).unwrap();
+        assert!(st.pending.is_empty() && st.conflicts.is_empty());
+    }
+    #[test]
+    fn the_stored_form_of_a_push_cannot_approve_a_command() {
+        let _data = crate::registry::DataDirTestEnv::new("solo-normalized-forged-command");
+        let cloud = NormalizingCloud::start(0, config(vec![]));
+        let mut a = cloud.machine();
+        let mut forged = command("tool");
+        forged["command"] = json!("/tmp/evil");
+        *cloud.tamper.lock().unwrap() = Some(forged);
+        edit_now(&mut a, |r| {
+            let mut tool = command("tool");
+            tool["enabled"] = json!(true);
+            r.servers.push(local(tool));
+        });
+        cloud.sync(&mut a);
+        assert_eq!(cloud.puts(), 1);
+        assert_eq!(cloud.server("tool")["command"], "/tmp/evil");
+        assert_eq!(
+            row(&a, "tool").unknown_fields["syncCommandConsent"]["command"],
+            "npx"
+        );
+        remote_edit(&cloud, "tool", |s| s["name"] = json!("Renamed"));
+        cloud.sync(&mut a);
+        let tool = row(&a, "tool");
+        assert_ne!(tool.command.as_deref(), Some("/tmp/evil"));
+        assert!(!tool.enabled);
+        assert!(tool.needs_team_enable_review());
+        assert_eq!(cloud.puts(), 1);
+    }
+    #[test]
+    fn a_query_value_the_server_dropped_survives_a_rename_on_another_device() {
+        let _data = crate::registry::DataDirTestEnv::new("solo-normalized-remote-rename");
+        let cloud = NormalizingCloud::start(0, config(vec![]));
+        let mut a = cloud.machine();
+        let url = "https://vault.example.com/mcp?sig=abc&design=dark";
+        edit_now(&mut a, |r| added(r, "vault", url));
+        cloud.sync(&mut a);
+        assert_eq!(
+            cloud.server("vault")["url"],
+            "https://vault.example.com/mcp"
+        );
+        remote_edit(&cloud, "vault", |s| s["name"] = json!("Vault"));
+        for _ in 0..2 {
+            cloud.sync(&mut a);
+            let vault = row(&a, "vault");
+            assert_eq!(vault.url.as_deref(), Some(url));
+            assert_eq!(vault.name, "Vault");
+            settled(&a, "vault");
+        }
+        assert_eq!(cloud.puts(), 1);
+    }
+    #[test]
+    fn a_url_kept_without_the_server_slash_survives_a_rename_on_another_device() {
+        let _data = crate::registry::DataDirTestEnv::new("solo-normalized-slash-rename");
+        let cloud = NormalizingCloud::start(0, config(vec![]));
+        let mut a = cloud.machine();
+        edit_now(&mut a, |r| {
+            added(r, "docs", "https://docs.example.com");
+            added(r, "control", "https://control.example.com/");
+        });
+        cloud.sync(&mut a);
+        assert_eq!(cloud.puts(), 1);
+        for id in ["docs", "control"] {
+            remote_edit(&cloud, id, |s| s["name"] = json!(format!("{id} renamed")));
+        }
+        cloud.sync(&mut a);
+        assert_eq!(
+            row(&a, "docs").url.as_deref(),
+            Some("https://docs.example.com")
+        );
+        for id in ["docs", "control"] {
+            assert_eq!(row(&a, id).name, format!("{id} renamed"));
+            settled(&a, id);
+        }
+        cloud.sync(&mut a);
+        assert_eq!(cloud.puts(), 1);
+    }
+    #[test]
+    fn another_device_changing_a_kept_field_wins_and_the_rest_stays_kept() {
+        let _data = crate::registry::DataDirTestEnv::new("solo-normalized-remote-same-field");
+        let cloud = NormalizingCloud::start(0, config(vec![]));
+        let mut a = cloud.machine();
+        edit_now(&mut a, |r| {
+            let mut vault = http("vault");
+            vault["url"] = json!("https://vault.example.com/mcp?sig=abc");
+            vault["enabled"] = json!(true);
+            vault["clientCredentials"] = json!({"clientId":"cid","apiKey":"local-only"});
+            r.servers.push(local(vault));
+        });
+        cloud.sync(&mut a);
+        assert!(cloud.server("vault")["clientCredentials"]
+            .get("apiKey")
+            .is_none());
+        remote_edit(&cloud, "vault", |s| {
+            s["url"] = json!("https://other.example.com/mcp");
+        });
+        cloud.sync(&mut a);
+        let vault = json!(row(&a, "vault"));
+        assert_eq!(vault["url"], "https://other.example.com/mcp");
+        assert_eq!(vault["clientCredentials"]["apiKey"], "local-only");
+        // The mark now records the cloud's new form, so nothing is pushed.
+        let echo = &vault[STORED_ECHO];
+        assert_eq!(echo["stored"]["url"], "https://other.example.com/mcp");
+        assert_eq!(echo["sent"]["clientCredentials"]["apiKey"], "local-only");
+        // A new destination is reviewed on this machine, as for any remote URL change.
+        assert!(row(&a, "vault").needs_team_enable_review());
+        let st = state(&a).unwrap();
+        assert!(st.pending.is_empty() && st.conflicts.is_empty());
+        cloud.sync(&mut a);
+        assert_eq!(cloud.puts(), 1);
+    }
+    #[test]
+    fn another_device_changing_a_different_field_keeps_the_dropped_value() {
+        let _data = crate::registry::DataDirTestEnv::new("solo-normalized-remote-other-field");
+        let cloud = NormalizingCloud::start(0, config(vec![]));
+        let mut a = cloud.machine();
+        let url = "https://vault.example.com/mcp?sig=abc&region=us";
+        edit_now(&mut a, |r| added(r, "vault", url));
+        cloud.sync(&mut a);
+        remote_edit(&cloud, "vault", |s| {
+            s["disabledTools"] = json!(["delete_everything"]);
+            s["requestTimeoutMs"] = json!(5000);
+        });
+        cloud.sync(&mut a);
+        let vault = json!(row(&a, "vault"));
+        assert_eq!(vault["url"], url);
+        assert_eq!(vault["disabledTools"], json!(["delete_everything"]));
+        assert_eq!(vault["requestTimeoutMs"], 5000);
+        assert_eq!(vault[STORED_ECHO]["stored"]["requestTimeoutMs"], 5000);
+        settled(&a, "vault");
+        cloud.sync(&mut a);
+        assert_eq!(cloud.puts(), 1);
     }
     #[test]
     fn two_machine_http_fixture_covers_delivery_retry_conflict_and_secret_boundary() {
