@@ -55,9 +55,20 @@ pub struct SecretFinding {
     /// The setting's name (an env var or header name, `argument 3`, `URL`). Never a value.
     pub setting: String,
     /// Toolport already holds this server (and its credentials), so only the agent's own
-    /// copy is left: connecting the agent to the gateway removes it.
+    /// copy is left: connecting the agent to the gateway removes it. Always false for a
+    /// project file, which connecting an agent doesn't change.
     pub in_toolport: bool,
+    /// `agent` (an agent's own config, which `fix --only secrets` can vault) or `project`
+    /// (an MCP file in the project folder, such as `.mcp.json`, which `fix` never edits).
+    pub source: &'static str,
 }
+
+/// The project MCP files a scan checks, with the key that holds their servers.
+pub const PROJECT_MCP_FILES: &[(&str, &str)] = &[
+    (".mcp.json", "mcpServers"),
+    (".cursor/mcp.json", "mcpServers"),
+    (".vscode/mcp.json", "servers"),
+];
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -200,7 +211,10 @@ impl Snapshot {
 
 pub fn collect(snapshot: &Snapshot, project: Option<&Path>, include_info: bool) -> ScanReport {
     let agents = agent_rows(snapshot);
-    let secrets = secret_findings(snapshot);
+    let mut secrets = secret_findings(snapshot);
+    if let Some(project) = project {
+        secrets.extend(project_secret_findings(snapshot, project));
+    }
     let drift = drift(snapshot);
     let (skills, startup) = match &snapshot.inventory {
         Some(inv) => (skills_summary(inv, include_info), budget(inv)),
@@ -415,16 +429,32 @@ pub fn server_secrets(
     server: &McpServer,
     definition: Option<&serde_json::Value>,
 ) -> Vec<SecretFinding> {
-    let finding = |kind: &'static str, setting: String| SecretFinding {
+    let base = SecretFinding {
         client_id: client.id.clone(),
         client_name: display_name(client),
         config_path: format::home_relative(Path::new(&client.config_path)),
         server: server.name.clone(),
+        kind: "",
+        setting: String::new(),
+        in_toolport: false,
+        source: "agent",
+    };
+    credentials_in(&base, server, definition)
+}
+
+/// Plaintext credentials in one server definition, reported as copies of `base` with the
+/// kind and setting filled in.
+fn credentials_in(
+    base: &SecretFinding,
+    server: &McpServer,
+    definition: Option<&serde_json::Value>,
+) -> Vec<SecretFinding> {
+    let finding = |kind: &'static str, setting: String| SecretFinding {
         kind,
         setting,
-        in_toolport: false,
+        ..base.clone()
     };
-    let entry = crate::registry_controller::server_from_detected(server, &client.id);
+    let entry = crate::registry_controller::server_from_detected(server, &base.client_id);
     let import = match crate::import_credentials::Import::prepare(entry, definition) {
         Ok(import) => import,
         Err(_) => {
@@ -503,6 +533,51 @@ pub fn secret_findings(snapshot: &Snapshot) -> Vec<SecretFinding> {
                         ..f
                     }),
             );
+        }
+    }
+    out.into_iter().collect()
+}
+
+/// Plaintext credentials in the project's own MCP files, by the same rules as agent
+/// configs. A file that is missing, unreadable, too large or malformed is skipped, as is
+/// one that is also an agent's own config (scanning from home finds `~/.cursor/mcp.json`
+/// both ways) since the agent scan already reports it.
+pub fn project_secret_findings(snapshot: &Snapshot, project: &Path) -> Vec<SecretFinding> {
+    let agent_files: BTreeSet<_> = snapshot
+        .clients
+        .iter()
+        .filter_map(|c| std::fs::canonicalize(&c.config_path).ok())
+        .collect();
+    let mut out = BTreeSet::new();
+    for (file, key) in PROJECT_MCP_FILES {
+        let path = project.join(file);
+        let Ok(real) = std::fs::canonicalize(&path) else {
+            continue;
+        };
+        if agent_files.contains(&real) {
+            continue;
+        }
+        let Some(text) = read_capped(&path) else {
+            continue;
+        };
+        let Ok(servers) = clients::project_servers(&text, key) else {
+            continue;
+        };
+        for (server, definition) in servers {
+            if clients::detected_is_gateway(&server) {
+                continue;
+            }
+            let base = SecretFinding {
+                client_id: "project".into(),
+                client_name: "project".into(),
+                config_path: format::home_relative(&path),
+                server: server.name.clone(),
+                kind: "",
+                setting: String::new(),
+                in_toolport: false,
+                source: "project",
+            };
+            out.extend(credentials_in(&base, &server, Some(&definition)));
         }
     }
     out.into_iter().collect()
@@ -726,10 +801,12 @@ fn read_capped(path: &Path) -> Option<String> {
 fn next_steps(report: &ScanReport) -> Vec<String> {
     let mut steps = Vec::new();
     let fixable = report.skills.issues.iter().filter(|i| i.fixable).count();
-    if !report.secrets.is_empty() || fixable > 0 {
+    if report.secrets.iter().any(|s| s.source == "agent") || fixable > 0 {
         steps.push("Run 'toolport fix --dry-run' to preview safe fixes".into());
     }
-    if report.drift.iter().any(|d| d.kind == "duplicate") {
+    if report.drift.iter().any(|d| d.kind == "duplicate")
+        || report.secrets.iter().any(|s| s.source == "project")
+    {
         steps.push(
             "Run 'toolport init' in a repo to keep its servers, rules and skills in one toolport.toml"
                 .into(),
@@ -834,8 +911,13 @@ pub fn render(report: &ScanReport, style: &Style, all: bool) -> String {
     )));
     if report.secrets.is_empty() {
         out.push_str(&format!(
-            "  {} No credentials sit in plain text in agent configs.\n",
-            style.mark(Severity::Ok)
+            "  {} No credentials sit in plain text in {}.\n",
+            style.mark(Severity::Ok),
+            if report.project.is_some() {
+                "agent configs or project MCP files"
+            } else {
+                "agent configs"
+            }
         ));
     } else {
         let rows: Vec<Vec<String>> = report
@@ -868,7 +950,11 @@ pub fn render(report: &ScanReport, style: &Style, all: bool) -> String {
             ],
             2,
         ));
-        if report.secrets.iter().any(|s| !s.in_toolport) {
+        if report
+            .secrets
+            .iter()
+            .any(|s| s.source == "agent" && !s.in_toolport)
+        {
             out.push_str(&format!(
                 "  {}\n",
                 style.hint(&format!(
@@ -883,6 +969,16 @@ pub fn render(report: &ScanReport, style: &Style, all: bool) -> String {
                 style.hint(&format!(
                     "Toolport already holds the ones marked in Toolport; {} removes the agents' copies (needs the Toolport app or toolport-gateway)",
                     style.cmd("toolport fix --only secrets --connect")
+                ))
+            ));
+        }
+        if report.secrets.iter().any(|s| s.source == "project") {
+            out.push_str(&format!(
+                "  {}\n",
+                style.hint(&format!(
+                    "{} doesn't edit project files: replace each value with an env var reference ({} writes a secret-free toolport.toml), and rotate the key if the file was ever committed",
+                    style.cmd("toolport fix"),
+                    style.cmd("toolport init")
                 ))
             ));
         }
@@ -1048,13 +1144,16 @@ pub fn command(ctx: &Ctx, args: &Args) -> Result<i32, CliError> {
     } else {
         super::out(&render(&report, &ctx.style, all));
     }
-    Ok(
-        if args.has("check") && report.counts.errors + report.counts.warnings > 0 {
-            EXIT_FINDINGS
-        } else {
-            EXIT_OK
-        },
-    )
+    Ok(exit_code(&report, args.has("check")))
+}
+
+/// `--check` fails on any problem or warning; without it a scan always succeeds.
+fn exit_code(report: &ScanReport, check: bool) -> i32 {
+    if check && report.counts.errors + report.counts.warnings > 0 {
+        EXIT_FINDINGS
+    } else {
+        EXIT_OK
+    }
 }
 
 #[cfg(test)]
@@ -1198,6 +1297,173 @@ pub(crate) mod tests {
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].kind, "arg");
         assert_eq!(found[0].setting, "argument 2");
+    }
+
+    fn scratch(label: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "toolport-scan-{label}-{}-{}",
+            std::process::id(),
+            super::super::now_ms()
+        ));
+        std::fs::create_dir_all(dir.join(".cursor")).unwrap();
+        std::fs::create_dir_all(dir.join(".vscode")).unwrap();
+        dir
+    }
+
+    fn empty_snapshot() -> Snapshot {
+        Snapshot {
+            clients: Vec::new(),
+            inventory: None,
+            inventory_error: None,
+            toolport: Vec::new(),
+        }
+    }
+
+    const TOKEN: &str = "ghp_scanprojecttoken1234567890abcdef";
+    const BEARER: &str = "Bearer lin_api_projectsecret0987654321zyxw";
+
+    #[test]
+    fn project_mcp_files_are_scanned_without_printing_values() {
+        let dir = scratch("project");
+        std::fs::write(
+            dir.join(".mcp.json"),
+            format!(
+                r#"{{"mcpServers":{{"github":{{"command":"npx","args":["-y","server-github"],"env":{{"GITHUB_TOKEN":"{TOKEN}","LOG_LEVEL":"debug"}}}}}}}}"#
+            ),
+        )
+        .unwrap();
+        // A reference is not a secret.
+        std::fs::write(
+            dir.join(".cursor/mcp.json"),
+            r#"{"mcpServers":{"github":{"command":"npx","env":{"GITHUB_TOKEN":"${env:GITHUB_TOKEN}"}}}}"#,
+        )
+        .unwrap();
+        // VS Code keeps servers under `servers`; a literal Authorization header counts.
+        std::fs::write(
+            dir.join(".vscode/mcp.json"),
+            format!(
+                r#"{{ // comments are allowed here
+                "servers":{{"linear":{{"type":"http","url":"https://mcp.linear.app/mcp","headers":{{"Authorization":"{BEARER}"}}}}}}}}"#
+            ),
+        )
+        .unwrap();
+
+        let report = collect(&empty_snapshot(), Some(&dir), false);
+        let shape: Vec<_> = report
+            .secrets
+            .iter()
+            .map(|s| (s.server.as_str(), s.kind, s.setting.as_str(), s.source))
+            .collect();
+        assert_eq!(
+            shape,
+            vec![
+                ("github", "env", "GITHUB_TOKEN", "project"),
+                ("linear", "header", "Authorization", "project"),
+            ]
+        );
+        assert!(report.secrets[0].config_path.ends_with(".mcp.json"));
+        assert!(!report.secrets[0].config_path.contains(".cursor"));
+        assert!(report.secrets[1]
+            .config_path
+            .ends_with(&format!(".vscode{}mcp.json", std::path::MAIN_SEPARATOR)));
+        assert!(report.secrets.iter().all(|s| !s.in_toolport));
+        assert_eq!(report.counts.errors, 2);
+        assert_eq!(exit_code(&report, true), EXIT_FINDINGS);
+        assert_eq!(exit_code(&report, false), EXIT_OK);
+
+        let text = render(&report, &Style::plain(), false);
+        let json = serde_json::to_string(&report).unwrap();
+        for out in [&text, &json] {
+            assert!(!out.contains(TOKEN) && !out.contains("ghp_"), "{out}");
+            assert!(!out.contains("lin_api"), "{out}");
+        }
+        assert!(json.contains(r#""source":"project""#));
+        // The hint names what helps; fix never edits project files.
+        assert!(text.contains("toolport fix doesn't edit project files"));
+        assert!(text.contains("toolport init"));
+        assert!(text.contains("rotate the key"));
+        assert!(!text.contains("moves them into your OS keychain"));
+        assert!(!report
+            .next_steps
+            .iter()
+            .any(|s| s.contains("fix --dry-run")));
+        assert!(report
+            .next_steps
+            .iter()
+            .any(|s| s.contains("toolport init")));
+
+        // Without a project folder the files aren't read.
+        assert!(collect(&empty_snapshot(), None, false).secrets.is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn references_and_unreadable_project_files_are_all_clear() {
+        let dir = scratch("clear");
+        std::fs::write(
+            dir.join(".mcp.json"),
+            r#"{"mcpServers":{"github":{"command":"npx","env":{"GITHUB_TOKEN":"${GITHUB_TOKEN}"}},"api":{"url":"https://api.example.com/mcp","headers":{"Authorization":"Bearer ${API_TOKEN}"}}}}"#,
+        )
+        .unwrap();
+        // Malformed: skipped quietly, never an error.
+        std::fs::write(
+            dir.join(".cursor/mcp.json"),
+            format!(r#"{{"mcpServers":{{"github":{{"env":{{"GITHUB_TOKEN":"{TOKEN}""#),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join(".vscode/mcp.json"),
+            r#"{"servers":["not","an","object"]}"#,
+        )
+        .unwrap();
+        let report = collect(&empty_snapshot(), Some(&dir), false);
+        assert!(report.secrets.is_empty(), "{:?}", report.secrets);
+        assert_eq!(report.counts.errors, 0);
+        assert_eq!(exit_code(&report, true), EXIT_OK);
+        let text = render(&report, &Style::plain(), false);
+        assert!(text.contains("agent configs or project MCP files"));
+        assert!(text.contains("All clear"));
+        assert!(!text.contains(TOKEN));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_project_file_that_is_an_agent_config_is_reported_once() {
+        let dir = scratch("agent-file");
+        let path = dir.join(".cursor/mcp.json");
+        std::fs::write(
+            &path,
+            format!(r#"{{"mcpServers":{{"github":{{"command":"npx","env":{{"GITHUB_TOKEN":"{TOKEN}"}}}}}}}}"#),
+        )
+        .unwrap();
+        assert_eq!(project_secret_findings(&empty_snapshot(), &dir).len(), 1);
+        let mut cursor = client("cursor", Vec::new());
+        cursor.config_path = path.to_string_lossy().into();
+        let snapshot = Snapshot {
+            clients: vec![cursor],
+            ..empty_snapshot()
+        };
+        assert!(project_secret_findings(&snapshot, &dir).is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn agent_findings_keep_the_keychain_hint() {
+        let c = client("cursor", vec![]);
+        let s = server("github", "npx", &[], &["GITHUB_TOKEN"]);
+        let def = serde_json::json!({"command":"npx","env":{"GITHUB_TOKEN": TOKEN}});
+        let found = server_secrets(&c, &s, Some(&def));
+        assert_eq!(found[0].source, "agent");
+        let mut report = collect(&empty_snapshot(), None, false);
+        report.secrets = found;
+        report.next_steps = next_steps(&report);
+        let text = render(&report, &Style::plain(), false);
+        assert!(text.contains("moves them into your OS keychain"));
+        assert!(!text.contains("doesn't edit project files"));
+        assert!(report
+            .next_steps
+            .iter()
+            .any(|s| s.contains("fix --dry-run")));
     }
 
     #[test]

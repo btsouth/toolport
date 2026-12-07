@@ -238,7 +238,14 @@ pub fn render(scan: &ScanReport, usage: &UsageReport, generated: &str) -> String
                 escape(&s.config_path)
             ));
         }
-        h.push_str("</table><p class=dim>Values are never shown. <code>toolport fix --only secrets</code> moves them into the OS keychain.</p>");
+        h.push_str("</table><p class=dim>Values are never shown.");
+        if scan.secrets.iter().any(|s| s.source == "agent") {
+            h.push_str(" <code>toolport fix --only secrets</code> moves agent copies into the OS keychain.");
+        }
+        if scan.secrets.iter().any(|s| s.source == "project") {
+            h.push_str(" It doesn't edit project files: replace each value with an env var reference (<code>toolport init</code> writes a secret-free toolport.toml), and rotate the key if the file was ever committed.");
+        }
+        h.push_str("</p>");
     }
     h.push_str("</section>");
 
@@ -384,6 +391,7 @@ mod tests {
                 kind: "env",
                 setting: "TOKEN".into(),
                 in_toolport: false,
+                source: "agent",
             }],
             drift: Vec::new(),
             skills: Default::default(),
