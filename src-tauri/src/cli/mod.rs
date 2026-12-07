@@ -735,11 +735,15 @@ pub fn run(host: &Host, argv: Vec<String>) -> i32 {
         "report" => report::command(&ctx, &args),
         _ => unreachable!("every command is dispatched"),
     };
-    let advice = match host.update_advice {
-        Some(advice) => format!("{} {}", advice(), crate::update_notice::RELEASES_URL),
-        None => crate::update_notice::standalone_advice(std::env::current_exe().ok().as_deref()),
-    };
-    if let Some(notice) = update_check.finish(VERSION, &advice) {
+    if let Some(latest) = update_check.newer(VERSION) {
+        // Worked out only for a notice: the packaged advice asks the package manager.
+        let advice = match host.update_advice {
+            Some(advice) => format!("{} {}", advice(), crate::update_notice::RELEASES_URL),
+            None => {
+                crate::update_notice::standalone_advice(std::env::current_exe().ok().as_deref())
+            }
+        };
+        let notice = crate::update_notice::notice_text(&latest, VERSION, &advice);
         eprintln!("\n{}", ctx.style.dim(&notice));
     }
     match result {

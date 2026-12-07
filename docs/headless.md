@@ -15,10 +15,10 @@ Docker and nothing else:
 docker pull ghcr.io/btsouth/toolport-gateway:latest
 ```
 
-It runs the HTTP endpoint or, started with `-i`, a stdio server for an MCP
-client; see [Docker](#docker). The `.deb`, `.rpm` and Arch packages also install
+It runs the HTTP endpoint or, started with `-i --entrypoint toolport-gateway`,
+a stdio server for an MCP client; see [Docker](#docker). The `.deb`, `.rpm` and Arch packages also install
 `/usr/bin/toolport-gateway`, but they are the desktop app and pull in GTK and
-WebKit. The `@toolport/cli` npm package is the `toolport` command line only; it
+libadwaita. The `@toolport/cli` npm package is the `toolport` command line only; it
 does not contain the gateway. There is no standalone gateway binary on the
 releases page yet, so for the binary on a host (for example
 `toolport-gateway --daemon` under a supervisor with `--stdio-adapter` clients),
@@ -67,8 +67,8 @@ To hear about new versions, watch the
 [releases page](https://github.com/btsouth/toolport/releases) on GitHub
 (Watch, Custom, Releases).
 
-The `toolport` command line also tells you. When you run `toolport` or
-`toolport scan` in a terminal, it checks the release manifest at most once a
+The `toolport` command line also tells you. When you run `toolport scan`
+in a terminal (or plain `toolport` from the standalone CLI), it checks the release manifest at most once a
 day (with a 2.5 second limit, sending nothing but a `toolport/<version>` user
 agent) and prints one line on stderr when a newer release exists, such as
 `Toolport 2.4.7 is available (you have 2.4.6). Update with: npm install -g @toolport/cli@latest`.

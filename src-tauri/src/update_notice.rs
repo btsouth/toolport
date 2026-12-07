@@ -58,7 +58,7 @@ pub fn is_newer(latest: &str, current: &str) -> bool {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Cache {
-    /// Unix seconds of the last finished attempt, successful or not.
+    /// Unix seconds of the last attempt, successful or not.
     pub checked_at: u64,
     /// The latest stable version seen, without a leading `v`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -84,11 +84,9 @@ fn write_cache(cache: &Cache) {
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
-    // A rename, so a run cut short never leaves half a file behind.
-    let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
-    if std::fs::write(&tmp, text).is_ok() && std::fs::rename(&tmp, &path).is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
+    // Written in place. A run cut short can leave half a file; that reads as no
+    // cache, so the next run checks again and rewrites it.
+    let _ = std::fs::write(&path, text);
 }
 
 fn now_secs() -> u64 {
@@ -191,6 +189,12 @@ impl CliCheck {
         let mut worker = None;
         let pending = is_due(cached.as_ref(), now).then(|| {
             let previous = cached.as_ref().and_then(|c| c.latest.clone());
+            // Record the attempt before the fetch. A fetch that hangs is cut off when
+            // the command exits, and must not make every later run try again.
+            write_cache(&Cache {
+                checked_at: now,
+                latest: previous.clone(),
+            });
             let (tx, rx) = mpsc::channel();
             let spawned = std::thread::Builder::new()
                 .name("toolport-update-check".into())
@@ -217,10 +221,16 @@ impl CliCheck {
         }
     }
 
-    /// The notice line, if a newer version is known. Waits for a running fetch only until
+    /// The notice line, if a newer version is known. See [`CliCheck::newer`].
+    pub fn finish(self, current: &str, advice: &str) -> Option<String> {
+        self.newer(current)
+            .map(|latest| notice_text(&latest, current, advice))
+    }
+
+    /// The newer version, if one is known. Waits for a running fetch only until
     /// [`FETCH_TIMEOUT`] after [`CliCheck::start`], and not at all once that has passed.
     /// A fetch still running is left behind; it ends with the process.
-    pub fn finish(self, current: &str, advice: &str) -> Option<String> {
+    pub fn newer(self, current: &str) -> Option<String> {
         // Detached, never joined: the command must not wait on the network.
         drop(self.worker);
         let fresh = self.pending.and_then(|rx| {
@@ -228,7 +238,7 @@ impl CliCheck {
             rx.recv_timeout(left).ok()
         });
         let latest = fresh.or(self.cached)?.latest?;
-        is_newer(&latest, current).then(|| notice_text(&latest, current, advice))
+        is_newer(&latest, current).then_some(latest)
     }
 }
 
@@ -403,6 +413,15 @@ mod tests {
             Ok("2.9.0".into())
         });
         let worker = check.worker.take().expect("a fetch is due");
+        // The attempt is on record before the fetch answers, so a fetch cut off by
+        // the command's exit is not tried again on the next run.
+        assert_eq!(
+            read_cache(),
+            Some(Cache {
+                checked_at: 10 * DAY,
+                latest: Some("2.4.7".into()),
+            })
+        );
         let started = Instant::now();
         let notice = check.finish("2.4.6", "a");
         let waited = started.elapsed();
