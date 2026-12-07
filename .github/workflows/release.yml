@@ -545,3 +545,39 @@ jobs:
           fi
           echo "--- latest.json ---"; cat latest.json
           gh release upload "$TAG" latest.json --repo "$REPO" --clobber
+
+  # Standalone x86_64 gateway for headless Linux hosts, built by the same workflow
+  # as the GHCR image. Nothing else needs these jobs, so a failure here leaves the
+  # installers, packages and latest.json untouched.
+  gateway-binary:
+    needs: version-check
+    permissions:
+      contents: read
+    uses: ./.github/workflows/gateway-binary.yml
+
+  gateway-binary-upload:
+    name: Attach standalone gateway to draft
+    # agent-plugin finishes in seconds and creates the draft with the changelog
+    # body, so waiting for it means this upload never creates the release itself.
+    needs: [gateway-binary, agent-plugin]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: toolport-gateway-linux-x86_64
+          path: gateway
+      - name: Check the tarball against its checksum
+        run: cd gateway && sha256sum -c toolport-gateway-linux-x86_64.tar.gz.sha256
+      - name: Attach the gateway tarball and checksum
+        uses: softprops/action-gh-release@718ea10b132b3b2eba29c1007bb80653f286566b # v3
+        with:
+          draft: true
+          # A suffixed tag (v2.0.0-rc.1, v2.0.0-preview.9) is a pre-release at creation, so
+          # publishing the draft cannot move releases/latest and the v1 updater manifest.
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          name: Toolport ${{ github.ref_name }}
+          files: |
+            gateway/toolport-gateway-linux-x86_64.tar.gz
+            gateway/toolport-gateway-linux-x86_64.tar.gz.sha256
+          fail_on_unmatched_files: true

@@ -14,6 +14,9 @@ Entries before the rename below shipped under the project's former name, Conduit
   The gateway, daemon and stdio adapters never check; `toolport_status` repeats
   the last result the command line saw. The headless guide now leads with the
   container image and covers how each install stays up to date.
+- Each release now includes a standalone Linux x86_64 gateway,
+  `toolport-gateway-linux-x86_64.tar.gz`, with a `.sha256` checksum, so a
+  headless server can run `toolport-gateway` without Docker or a source build.
 
 ## [2.4.6] - 2026-12-06
 

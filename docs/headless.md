@@ -19,10 +19,30 @@ It runs the HTTP endpoint or, started with `-i --entrypoint toolport-gateway`,
 a stdio server for an MCP client; see [Docker](#docker). The `.deb`, `.rpm` and Arch packages also install
 `/usr/bin/toolport-gateway`, but they are the desktop app and pull in GTK and
 libadwaita. The `@toolport/cli` npm package is the `toolport` command line only; it
-does not contain the gateway. There is no standalone gateway binary on the
-releases page yet, so for the binary on a host (for example
+does not contain the gateway. For the binary on a host (for example
 `toolport-gateway --daemon` under a supervisor with `--stdio-adapter` clients),
-build it from source.
+download the prebuilt binary or build it from source.
+
+### Prebuilt binary (x86_64)
+
+Releases after v2.4.6 include `toolport-gateway-linux-x86_64.tar.gz`, built
+the same way as the Docker image's gateway. It needs glibc 2.35 or newer (Ubuntu 22.04, Debian 12,
+Fedora 36 or later; not RHEL 9) and the D-Bus client library, which minimal
+images often leave out (`libdbus-1-3` on Debian/Ubuntu, `dbus-libs` on Fedora).
+It does not link OpenSSL.
+
+```bash
+base=https://github.com/btsouth/toolport/releases/latest/download
+curl -fLO "$base/toolport-gateway-linux-x86_64.tar.gz"
+curl -fLO "$base/toolport-gateway-linux-x86_64.tar.gz.sha256"
+sha256sum -c toolport-gateway-linux-x86_64.tar.gz.sha256
+tar -xzf toolport-gateway-linux-x86_64.tar.gz toolport-gateway
+install -Dm755 toolport-gateway "$HOME/.local/bin/toolport-gateway"
+"$HOME/.local/bin/toolport-gateway" --version
+```
+
+To update, run the same commands again. For other architectures or older
+systems, build from source.
 
 ### From source
 
@@ -60,6 +80,7 @@ on the version you installed until you update it:
 | Container `latest`    | `docker compose pull && docker compose up -d --no-build`, or `docker pull` and recreate the container |
 | Container `vX.Y.Z`    | Change the tag to the new release, then pull and recreate                                             |
 | `.deb` / `.rpm`       | Download the new package from the releases page and install it over the old one                       |
+| Prebuilt binary       | Download the new tarball as above, install it over the old binary, then restart the gateway           |
 | `@toolport/cli` (npm) | `npm install -g @toolport/cli@latest`                                                                 |
 | From source           | `git fetch --tags`, check out the new tag, rebuild and reinstall as above, then restart the gateway   |
 
