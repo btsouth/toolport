@@ -44,7 +44,10 @@ Checks every agent on this machine and prints one screen:
 - **Plaintext secrets on disk**: the agent, file, server and setting name of every
   credential stored in plain text: env vars, the `Authorization` header, secrets in a
   URL, and secret arguments. Values are never printed. References such as
-  `${GITHUB_TOKEN}` or `{env:X}` are not counted.
+  `${GITHUB_TOKEN}` or `{env:X}` are not counted. The project folder's `.mcp.json`,
+  `.cursor/mcp.json` and `.vscode/mcp.json` are checked the same way. `toolport fix`
+  doesn't edit those files, so replace the value with an env var reference there and
+  rotate the key if the file was ever committed.
 - **MCP drift**: servers configured separately in several agents (duplicates), and
   servers with the same name but a different command, arguments or URL (conflicts).
 - **Skills and rules**: broken skill links, Codex entries that turn off a missing skill,

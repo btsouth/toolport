@@ -17,6 +17,10 @@ Entries before the rename below shipped under the project's former name, Conduit
 - Each release now includes a standalone Linux x86_64 gateway,
   `toolport-gateway-linux-x86_64.tar.gz`, with a `.sha256` checksum, so a
   headless server can run `toolport-gateway` without Docker or a source build.
+- `toolport scan` now also checks the project's `.mcp.json`, `.cursor/mcp.json`
+  and `.vscode/mcp.json` for credentials stored in plain text, with the same
+  rules as agent configs, and `scan --check` now fails on a plaintext key in one
+  of them. Values are never printed, and `toolport fix` leaves these files alone.
 
 ## [2.4.6] - 2026-12-06
 

@@ -5024,6 +5024,26 @@ fn parse_json(content: &str, key: &str) -> Result<Vec<McpServer>, String> {
     Ok(servers)
 }
 
+/// The servers under `key` in a project's own MCP file (`.mcp.json`, `.vscode/mcp.json`),
+/// each with its raw definition, parsed the way detection parses an agent's file.
+pub(crate) fn project_servers(
+    content: &str,
+    key: &str,
+) -> Result<Vec<(McpServer, serde_json::Value)>, String> {
+    let doc = parse_json_value(content)?;
+    Ok(parse_json(content, key)?
+        .into_iter()
+        .map(|server| {
+            let def = doc
+                .get(key)
+                .and_then(|servers| servers.get(&server.name))
+                .cloned()
+                .unwrap_or_default();
+            (server, def)
+        })
+        .collect())
+}
+
 fn parse_qwen_json(content: &str) -> Result<Vec<McpServer>, String> {
     let value = parse_json_value(content)?;
     let definitions = match value.get("mcpServers") {
