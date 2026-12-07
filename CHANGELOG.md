@@ -19,6 +19,11 @@ Entries before the rename below shipped under the project's former name, Conduit
 - Toolport no longer tells clients it supports the MCP Skills extension when a
   connected server declares it. Toolport does not relay skills yet, so those
   calls ended in "Method not found".
+- Personal sync no longer gets stuck on an edit the server stores in its own
+  form, such as a URL with a trailing slash added or a credential removed. The
+  edit used to stay "waiting to sync", come back as a conflict, and after
+  "Keep mine" be sent again on every sync. Values the server removes stay on
+  this machine. (#1505)
 
 ## [2.4.5] - 2026-11-29
 

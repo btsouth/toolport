@@ -22,6 +22,8 @@ export interface ParsedSnippetServer {
   args: string[];
   url: string | null;
   env: { key: string; value: string | null; secret?: boolean }[];
+  bearerEnv?: string;
+  skippedEnv?: string[];
 }
 
 /** Ownership of the gateway entry under our name in a client config (SOU-406). */
@@ -481,6 +483,8 @@ export interface ImportItem {
   referenceReview?: string[];
   credentials?: { key: string; secret: boolean; present: boolean; required: boolean }[];
   unsupported?: string | null;
+  /** A remote server's environment variables the import leaves out (names only). */
+  skippedEnv?: string[];
   envKeys?: string[];
   /** Opaque key used to confirm a detected-client import. Absent for shared setups. */
   key?: string;
@@ -709,6 +713,7 @@ export interface ToolOverride {
 }
 
 export interface Registry {
+  secretsGeneration?: number;
   version: number;
   servers: ServerEntry[];
   profiles: Profile[];

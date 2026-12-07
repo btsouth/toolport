@@ -316,7 +316,6 @@
   "Environment / credential keys": "Environment / credential keys",
   "Every device keeps syncing for {count} more days": "Every device keeps syncing for {count} more days",
   "Everything is included unless you uncheck it.": "Everything is included unless you uncheck it.",
-  "Existing credentials, tool settings, and newer configuration fields are preserved. Use the server card's Credentials action to add or replace secret values.": "Existing credentials, tool settings, and newer configuration fields are preserved. Use the server card's Credentials action to add or replace secret values.",
   "Expand to load definition.": "Expand to load definition.",
   "Expand to review the changed tools": "Expand to review the changed tools",
   "Export": "Export",
@@ -520,7 +519,7 @@
   "Pick which version to keep.": "Pick which version to keep.",
   "Pin for discovery": "Pin for discovery",
   "Pinned prerequisite removed.": "Pinned prerequisite removed.",
-  "Plain settings the command reads, such as a region or a feature flag. Keys and tokens belong in Credentials.": "Plain settings the command reads, such as a region or a feature flag. Keys and tokens belong in Credentials.",
+  "Plain settings the command reads, such as a region or a feature flag.": "Plain settings the command reads, such as a region or a feature flag.",
   "Point an installed AI client at Toolport. Existing client settings and unrelated MCP servers are preserved.": "Point an installed AI client at Toolport. Existing client settings and unrelated MCP servers are preserved.",
   "Preparing diagnostics…": "Preparing diagnostics…",
   "Preview selected": "Preview selected",
@@ -1211,5 +1210,9 @@
   "Paste a setup to review it.": "Paste a setup to review it.",
   "Left the team, but its access token could not be removed from the keychain: {value1}. It is not used while you are not on a team, and joining again replaces it.": "Left the team, but its access token could not be removed from the keychain: {value1}. It is not used while you are not on a team, and joining again replaces it.",
   "Runs in the folder {folder}": "Runs in the folder {folder}",
-  "{file} changed while Toolport was editing it. Nothing was written. Try again.": "{file} changed while Toolport was editing it. Nothing was written. Try again."
+  "{file} changed while Toolport was editing it. Nothing was written. Try again.": "{file} changed while Toolport was editing it. Nothing was written. Try again.",
+  "Remote servers don't read environment variables, so Toolport would send {value0} to this server as its bearer token. Remove it, or name it Authorization if it is this server's token.": "Remote servers don't read environment variables, so Toolport would send {value0} to this server as its bearer token. Remove it, or name it Authorization if it is this server's token.",
+  "Remote servers have no environment. When this server has no other token, Toolport sends the first stored value to it as its bearer token.": "Remote servers have no environment. When this server has no other token, Toolport sends the first stored value to it as its bearer token.",
+  "Not imported: {value0}. Remote servers don't read environment variables, so Toolport leaves them out rather than send one as the bearer token.": "Not imported: {value0}. Remote servers don't read environment variables, so Toolport leaves them out rather than send one as the bearer token.",
+  "{value0} has no saved value to send as this server's bearer token. Remove it and add the token again.": "{value0} has no saved value to send as this server's bearer token. Remove it and add the token again."
 }

@@ -316,7 +316,6 @@
   "Environment / credential keys": "环境变量名 / 凭证键名",
   "Every device keeps syncing for {count} more days": "所有设备还可继续同步 {count} 天",
   "Everything is included unless you uncheck it.": "除非您取消选中它，否则一切都包括在内。",
-  "Existing credentials, tool settings, and newer configuration fields are preserved. Use the server card's Credentials action to add or replace secret values.": "现有凭证、工具设置和较新的配置字段都会保留。要添加或替换机密值，请使用服务器卡片上的“凭证”操作。",
   "Expand to load definition.": "展开以加载定义。",
   "Expand to review the changed tools": "展开以查看更改的工具",
   "Export": "导出",
@@ -520,7 +519,7 @@
   "Pick which version to keep.": "选择要保留的版本。",
   "Pin for discovery": "固定到工具发现结果",
   "Pinned prerequisite removed.": "已取消固定此前置工具。",
-  "Plain settings the command reads, such as a region or a feature flag. Keys and tokens belong in Credentials.": "命令读取的普通设置，例如区域或功能开关。密钥和令牌应填写在“凭证”中。",
+  "Plain settings the command reads, such as a region or a feature flag.": "命令读取的普通设置，例如区域或功能开关。",
   "Point an installed AI client at Toolport. Existing client settings and unrelated MCP servers are preserved.": "将已安装的 AI 客户端指向Toolport。现有的客户端设置和不相关的 MCP 服务器将被保留。",
   "Preparing diagnostics…": "准备诊断...",
   "Preview selected": "预览所选内容",
@@ -1211,5 +1210,9 @@
   "Paste a setup to review it.": "粘贴设置后即可查看。",
   "Left the team, but its access token could not be removed from the keychain: {value1}. It is not used while you are not on a team, and joining again replaces it.": "已离开团队，但无法从钥匙串中移除其访问令牌：{value1}。不在团队中时不会使用它，重新加入时会被替换。",
   "Runs in the folder {folder}": "在文件夹 {folder} 中运行",
-  "{file} changed while Toolport was editing it. Nothing was written. Try again.": "Toolport 编辑期间 {file} 已被更改。未写入任何内容。请重试。"
+  "{file} changed while Toolport was editing it. Nothing was written. Try again.": "Toolport 编辑期间 {file} 已被更改。未写入任何内容。请重试。",
+  "Remote servers don't read environment variables, so Toolport would send {value0} to this server as its bearer token. Remove it, or name it Authorization if it is this server's token.": "远程服务器不读取环境变量，因此 Toolport 会把 {value0} 作为 Bearer 令牌发送给此服务器。请删除它；如果它就是此服务器的令牌，请将其命名为 Authorization。",
+  "Remote servers have no environment. When this server has no other token, Toolport sends the first stored value to it as its bearer token.": "远程服务器没有环境。如果此服务器没有其他令牌，Toolport 会把第一个保存的值作为 Bearer 令牌发送给它。",
+  "Not imported: {value0}. Remote servers don't read environment variables, so Toolport leaves them out rather than send one as the bearer token.": "未导入：{value0}。远程服务器不读取环境变量，因此 Toolport 会将其排除，而不是将其作为 Bearer 令牌发送。",
+  "{value0} has no saved value to send as this server's bearer token. Remove it and add the token again.": "{value0} 没有可作为此服务器 Bearer 令牌发送的已保存值。请删除它，然后重新添加令牌。"
 }

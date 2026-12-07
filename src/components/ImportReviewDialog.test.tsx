@@ -59,6 +59,24 @@ function renderDialog(overrides: Partial<Parameters<typeof ImportReviewDialog>[0
 }
 
 describe("ImportReviewDialog", () => {
+  it("names variables omitted from a remote import", () => {
+    renderDialog({
+      items: [
+        {
+          key: "remote",
+          name: "example",
+          transport: "http",
+          command: null,
+          args: [],
+          url: "https://example.com/mcp",
+          isNew: true,
+          skippedEnv: ["OTHER_KEY", "REGION"],
+        },
+      ],
+    });
+    expect(screen.getByText(/Not imported: OTHER_KEY, REGION/)).toBeVisible();
+  });
+
   it("names the saved name and marks unsupported servers for review", () => {
     renderDialog({
       items: [

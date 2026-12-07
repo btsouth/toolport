@@ -631,7 +631,13 @@ fn a_wedged_daemon_moves_clients_to_their_own_gateways() {
     // Client setup must use prepared policy even when the registry is locked.
     // Release before private initialization, which legitimately reads it.
     let registry_lock = registry::lock_at(&path).expect("hold fixture registry lock");
+    // Every process appends to gateway.log under one file lock, and a busy lock
+    // keeps the lines queued. A daemon stopped mid-append would hold it forever
+    // and hide the wedge line this test waits for, so stop it outside that lock.
+    let log_lock =
+        registry::lock_at(&fixture.dir.join("gateway.log")).expect("hold gateway log lock");
     signal(daemon_pid, "-STOP");
+    drop(log_lock);
 
     // A new client in the default role falls back to its own in-process gateway
     // instead of failing to start.

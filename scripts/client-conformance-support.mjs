@@ -1,7 +1,6 @@
 // Shared by the offline replay and opt-in real CLI probes. No ambient auth/config.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { watch } from "node:fs";
 import {
   mkdtemp,
   mkdir,
@@ -29,6 +28,7 @@ export const profiles = JSON.parse(
   await readFile(path.join(repo, "test/client-conformance/profiles.json"), "utf8"),
 ).profiles;
 export const deadlineMs = 20_000;
+const transcriptPollMs = 20;
 // One intentional restart: probe rechecks 8s + election 20s + descriptor lock 5s
 // + ready 10s + lifetime headers 6s + handshake 10s, plus normal RPC 20s.
 // Round 79s to 80s. Ordinary RPCs retain 20s; this is only a fixture budget.
@@ -372,8 +372,10 @@ export class Fixture {
   }
   async records() {
     try {
-      return (await readFile(this.transcript, "utf8"))
-        .trim()
+      // Polling can read while a line is being appended; leave it for the next read.
+      const raw = await readFile(this.transcript, "utf8");
+      return raw
+        .slice(0, raw.lastIndexOf("\n") + 1)
         .split("\n")
         .filter(Boolean)
         .map(JSON.parse);
@@ -382,52 +384,29 @@ export class Fixture {
       throw e;
     }
   }
-  async dispatched(predicate) {
-    return this.untilRecords((records) => records.some(predicate));
+  async dispatched(predicate, label, timeoutMs) {
+    return this.untilRecords((records) => records.some(predicate), label, timeoutMs);
   }
-  async untilRecords(predicate) {
-    // Subscribe first, then read: no fixed sleeps or gaps between readiness checks.
-    await new Promise((resolve, reject) => {
-      let checking = false,
-        dirty = false,
-        finished = false;
-      const end = (error) => {
-        if (finished) return;
-        finished = true;
-        clearTimeout(timer);
-        watcher.close();
-        if (error) reject(error);
-        else resolve();
-      };
-      const check = async () => {
-        if (checking) {
-          dirty = true;
-          return;
-        }
-        checking = true;
-        try {
-          do {
-            dirty = false;
-            if (predicate(await this.records())) {
-              end();
-              break;
-            }
-          } while (dirty && !finished);
-        } catch (error) {
-          end(error);
-        }
-        checking = false;
-      };
-      const watcher = watch(this.data, () => {
-        void check();
-      });
-      watcher.on("error", end);
-      const timer = setTimeout(
-        () => end(new Error("downstream dispatch deadline")),
-        deadlineMs,
-      );
-      void check();
-    });
+  // Re-read the transcript on a short interval. A directory watcher is not a
+  // reliable wakeup: on macOS libuv shares one FSEvents stream per process and
+  // rebuilds it, dropping events, whenever any watcher opens or closes, so
+  // parallel fixtures lost each other's last record.
+  async untilRecords(predicate, label, timeoutMs = deadlineMs) {
+    const end = performance.now() + timeoutMs;
+    let records = await this.records();
+    while (!predicate(records)) {
+      if (performance.now() >= end) {
+        const tail = records
+          .slice(-5)
+          .map((r) => `  ${JSON.stringify(r).slice(0, 300)}`)
+          .join("\n");
+        throw new Error(
+          `${this.diagnosticsKey ?? this.id}: downstream dispatch deadline after ${timeoutMs} ms waiting for ${label ?? "transcript condition"}; ${records.length} records, last:\n${tail || "  (none)"}`,
+        );
+      }
+      await delay(transcriptPollMs);
+      records = await this.records();
+    }
   }
   async descriptors() {
     let names;
