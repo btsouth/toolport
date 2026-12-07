@@ -8,6 +8,8 @@ Entries before the rename below shipped under the project's former name, Conduit
 
 ### Added
 
+- Support for AiderDesk (`aiderdesk`), managing its `~/.aider-desk/mcp-servers.json` configuration. (#1484)
+
 - Support for VS Code Insiders (`vscode-insiders`), reading and writing its `Code - Insiders/User/mcp.json` configuration. (#1477)
 
 ### Fixed

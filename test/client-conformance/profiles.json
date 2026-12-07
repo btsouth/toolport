@@ -2431,6 +2431,43 @@
       }
     },
     {
+      "id": "aiderdesk",
+      "evidence": "documentation only",
+      "initialize": null,
+      "initialMethods": [],
+      "listChanged": {
+        "supported": null,
+        "detail": "unverified"
+      },
+      "source": "https://github.com/hotpotman/aider-desk",
+      "observedSessionKind": null,
+      "clientVersion": null,
+      "recordedAt": null,
+      "uncaptured": {
+        "recordedAt": "2026-11-29",
+        "clientVersion": null,
+        "reason": "No headless CLI command available for automated capture; desktop app configuration documented at https://github.com/hotpotman/aider-desk."
+      },
+      "evidenceLevel": "documentation only",
+      "features": {
+        "roots": {
+          "status": "unverified"
+        },
+        "sampling": {
+          "status": "unverified"
+        },
+        "elicitation": {
+          "status": "unverified"
+        },
+        "resources": {
+          "status": "unverified"
+        },
+        "prompts": {
+          "status": "unverified"
+        }
+      }
+    },
+    {
       "id": "tabnine",
       "evidence": "documentation only",
       "initialize": null,

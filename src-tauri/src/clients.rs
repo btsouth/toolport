@@ -1129,6 +1129,7 @@ fn resolve_client_config_path(
         "workbuddy" => home.join(".workbuddy").join("mcp.json"),
         "workbuddy-ai" => home.join(".workbuddy-ai").join("mcp.json"),
         "codebuddy-code" => home.join(".codebuddy").join(".mcp.json"),
+        "aiderdesk" => home.join(".aider-desk").join("mcp-servers.json"),
         "tabnine" => home.join(".tabnine").join("mcp_servers.json"),
         "tabnine-cli" => home.join(".tabnine").join("agent").join("settings.json"),
         "lm-studio" => home.join(".lmstudio").join("mcp.json"),
@@ -1832,6 +1833,7 @@ fn resolve_client_config_path_linux_in(
         "workbuddy" => home.join(".workbuddy").join("mcp.json"),
         "workbuddy-ai" => home.join(".workbuddy-ai").join("mcp.json"),
         "codebuddy-code" => home.join(".codebuddy").join(".mcp.json"),
+        "aiderdesk" => home.join(".aider-desk").join("mcp-servers.json"),
         "tabnine" => home.join(".tabnine").join("mcp_servers.json"),
         "tabnine-cli" => home.join(".tabnine").join("agent").join("settings.json"),
         "lm-studio" => home.join(".lmstudio").join("mcp.json"),
@@ -2800,6 +2802,49 @@ fn codebuddy_path() -> Option<PathBuf> {
     Some(resolve_codebuddy_path(&home()?, &client_path_env))
 }
 
+/// Validate that a folder name is a non-empty, single normal directory name without traversal or path separators.
+fn is_valid_single_dir_name(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let p = Path::new(trimmed);
+    let mut components = p.components();
+    match (components.next(), components.next()) {
+        (Some(std::path::Component::Normal(name)), None) => {
+            let s = name.to_string_lossy();
+            !s.contains('/') && !s.contains('\\') && s != "." && s != ".."
+        }
+        _ => false,
+    }
+}
+
+/// AiderDesk's config folder: an absolute `AIDER_DESK_HOME_DIR`, else `~/<AIDER_DESK_DIR>`
+/// when `AIDER_DESK_DIR` is a valid single directory name under home, else `~/.aider-desk`.
+fn aiderdesk_dir_from(home: &Path, env: &dyn Fn(&str) -> Option<std::ffi::OsString>) -> PathBuf {
+    if let Some(home_dir) = absolute_trimmed(env, "AIDER_DESK_HOME_DIR") {
+        return home_dir;
+    }
+    if let Some(dir_name) = env("AIDER_DESK_DIR").and_then(|v| v.into_string().ok()) {
+        let trimmed = dir_name.trim();
+        if is_valid_single_dir_name(trimmed) {
+            return home.join(trimmed);
+        }
+    }
+    home.join(".aider-desk")
+}
+
+fn resolve_aiderdesk_path(
+    home: &Path,
+    env: &dyn Fn(&str) -> Option<std::ffi::OsString>,
+) -> PathBuf {
+    aiderdesk_dir_from(home, env).join("mcp-servers.json")
+}
+
+fn aiderdesk_path() -> Option<PathBuf> {
+    Some(resolve_aiderdesk_path(&home()?, &client_path_env))
+}
+
 fn lm_studio_path() -> Option<PathBuf> {
     Some(resolve_lm_studio_home(&home()?).join("mcp.json"))
 }
@@ -3703,6 +3748,20 @@ fn defs() -> Vec<ClientDef> {
             // first existing of `mcp.json` there and `~/.codebuddy.json`; `CODEBUDDY_CONFIG_DIR`
             // moves all three. Project `.mcp.json` files are left alone.
             path: codebuddy_path,
+            plugin_scan: None,
+        },
+        ClientDef {
+            location: None,
+            id: "aiderdesk",
+            discovery: discovery::capabilities("aiderdesk"),
+            tool_names: None,
+            name: "AiderDesk",
+            format: Format::JsonMcpServers,
+            uses_connectors: false,
+            // AiderDesk's user-scope MCP config: `~/.aider-desk/mcp-servers.json` (`mcpServers`).
+            // Relocated by an absolute `AIDER_DESK_HOME_DIR` or a single directory name in
+            // `AIDER_DESK_DIR`.
+            path: aiderdesk_path,
             plugin_scan: None,
         },
         ClientDef {
@@ -17427,6 +17486,7 @@ command = "npx"
             "workbuddy",
             "workbuddy-ai",
             "codebuddy-code",
+            "aiderdesk",
             "tabnine",
         ] {
             let d = defs()
@@ -18846,6 +18906,9 @@ rules:
             }),
             ("codebuddy-code", |home, _| {
                 home.join(".codebuddy").join(".mcp.json")
+            }),
+            ("aiderdesk", |home, _| {
+                home.join(".aider-desk").join("mcp-servers.json")
             }),
             ("tabnine", |home, _| {
                 home.join(".tabnine").join("mcp_servers.json")

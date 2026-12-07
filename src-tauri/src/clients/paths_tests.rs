@@ -148,6 +148,9 @@ const CLIENT_PATHS: &[(&str, &str, Expect)] = &[
     ("codebuddy-code", "JsonMcpServers", |h, _| {
         h.join(".codebuddy/.mcp.json")
     }),
+    ("aiderdesk", "JsonMcpServers", |h, _| {
+        h.join(".aider-desk/mcp-servers.json")
+    }),
     ("tabnine", "JsonMcpServers", |h, _| {
         h.join(".tabnine/mcp_servers.json")
     }),
@@ -1997,4 +2000,131 @@ fn codebuddy_code_disconnect_cleans_earlier_candidate_after_switch() {
     finish_uninstall("codebuddy-code", &outcome).unwrap();
     assert_eq!(std::fs::read_to_string(&primary).unwrap(), primary_original);
     assert_eq!(std::fs::read_to_string(&legacy).unwrap(), legacy_original);
+}
+
+#[test]
+fn aiderdesk_path_resolution_and_env_overrides() {
+    let fixture = Fixture::new("aiderdesk-paths");
+    let home = &fixture.home;
+    let empty_env = |_: &str| None;
+
+    // 1. Default path
+    assert_eq!(
+        resolve_aiderdesk_path(home, &empty_env),
+        home.join(".aider-desk").join("mcp-servers.json")
+    );
+
+    // 2. AIDER_DESK_HOME_DIR absolute override
+    let custom_home = fixture.data.dir.join("custom-aiderdesk");
+    let home_override = |k: &str| {
+        if k == "AIDER_DESK_HOME_DIR" {
+            Some(custom_home.as_os_str().to_os_string())
+        } else {
+            None
+        }
+    };
+    assert_eq!(
+        resolve_aiderdesk_path(home, &home_override),
+        custom_home.join("mcp-servers.json")
+    );
+
+    // 3. AIDER_DESK_HOME_DIR relative path is rejected (falls back to default)
+    let relative_override = |k: &str| {
+        if k == "AIDER_DESK_HOME_DIR" {
+            Some(std::ffi::OsString::from("relative/path"))
+        } else {
+            None
+        }
+    };
+    assert_eq!(
+        resolve_aiderdesk_path(home, &relative_override),
+        home.join(".aider-desk").join("mcp-servers.json")
+    );
+
+    // 4. AIDER_DESK_DIR valid single folder name override
+    let dir_override = |k: &str| {
+        if k == "AIDER_DESK_DIR" {
+            Some(std::ffi::OsString::from(".custom-aider"))
+        } else {
+            None
+        }
+    };
+    assert_eq!(
+        resolve_aiderdesk_path(home, &dir_override),
+        home.join(".custom-aider").join("mcp-servers.json")
+    );
+
+    // 5. AIDER_DESK_DIR path traversal / separators are rejected (falls back to default)
+    for invalid in [
+        "../escape",
+        "..\\escape",
+        "..",
+        ".",
+        "foo/bar",
+        "foo\\bar",
+        "",
+        "   ",
+    ] {
+        let invalid_override = |k: &str| {
+            if k == "AIDER_DESK_DIR" {
+                Some(std::ffi::OsString::from(invalid))
+            } else {
+                None
+            }
+        };
+        assert_eq!(
+            resolve_aiderdesk_path(home, &invalid_override),
+            home.join(".aider-desk").join("mcp-servers.json"),
+            "failed rejection for '{invalid}'"
+        );
+    }
+
+    // 6. Precedence: AIDER_DESK_HOME_DIR takes precedence over AIDER_DESK_DIR
+    let both_env = |k: &str| {
+        if k == "AIDER_DESK_HOME_DIR" {
+            Some(custom_home.as_os_str().to_os_string())
+        } else if k == "AIDER_DESK_DIR" {
+            Some(std::ffi::OsString::from(".custom-aider"))
+        } else {
+            None
+        }
+    };
+    assert_eq!(
+        resolve_aiderdesk_path(home, &both_env),
+        custom_home.join("mcp-servers.json")
+    );
+}
+
+#[test]
+fn aiderdesk_connect_and_disconnect_round_trip() {
+    let fixture = Fixture::new("aiderdesk-connect");
+    let dir = fixture.home.join(".aider-desk");
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("mcp-servers.json");
+    let original = concat!(
+        "{\n",
+        "  \"mcpServers\": {\n",
+        "    \"other-server\": {\n",
+        "      \"command\": \"npx\",\n",
+        "      \"args\": [\"-y\", \"other-mcp\"]\n",
+        "    }\n",
+        "  }\n",
+        "}\n"
+    );
+    std::fs::write(&file, original).unwrap();
+
+    let def = find_def("aiderdesk").unwrap();
+    let row = read_client(&def);
+    assert_eq!(Path::new(&row.config_path), file);
+
+    install_gateway("aiderdesk", None).unwrap();
+    let connected = std::fs::read_to_string(&file).unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(&connected).unwrap();
+    assert!(parsed["mcpServers"]["other-server"].is_object());
+    assert!(parsed["mcpServers"]["toolport"].is_object());
+
+    let outcome = uninstall_gateway("aiderdesk").unwrap();
+    finish_uninstall("aiderdesk", &outcome).unwrap();
+    let restored = std::fs::read_to_string(&file).unwrap();
+    assert_eq!(restored, original);
 }
