@@ -102,9 +102,7 @@ fn now_secs() -> u64 {
 pub fn is_due(cache: Option<&Cache>, now: u64) -> bool {
     match cache {
         None => true,
-        Some(cache) => {
-            now < cache.checked_at || now - cache.checked_at >= INTERVAL.as_secs()
-        }
+        Some(cache) => now < cache.checked_at || now - cache.checked_at >= INTERVAL.as_secs(),
     }
 }
 
@@ -125,9 +123,7 @@ pub fn cached_newer(current: &str) -> Option<String> {
 /// or says this build is current.
 pub fn status_line(current: &str) -> Option<String> {
     cached_newer(current).map(|latest| {
-        format!(
-            "Toolport {latest} is available (this gateway runs {current}). See {RELEASES_URL}"
-        )
+        format!("Toolport {latest} is available (this gateway runs {current}). See {RELEASES_URL}")
     })
 }
 
@@ -201,9 +197,7 @@ impl CliCheck {
                 .spawn(move || {
                     let latest = fetch()
                         .ok()
-                        .and_then(|v| {
-                            parse_version(&v).map(|(a, b, c)| format!("{a}.{b}.{c}"))
-                        })
+                        .and_then(|v| parse_version(&v).map(|(a, b, c)| format!("{a}.{b}.{c}")))
                         .or(previous);
                     let cache = Cache {
                         checked_at: now,
@@ -386,7 +380,10 @@ mod tests {
         });
         let notice = CliCheck::start_with(true, 3 * DAY, counting_fetch(&count, Ok("garbage")))
             .finish("2.4.6", "a");
-        assert!(notice.unwrap().contains("2.4.7"), "a bad answer keeps the old one");
+        assert!(
+            notice.unwrap().contains("2.4.7"),
+            "a bad answer keeps the old one"
+        );
         assert_eq!(read_cache().unwrap().latest.as_deref(), Some("2.4.7"));
         assert_eq!(read_cache().unwrap().checked_at, 3 * DAY);
     }
@@ -458,9 +455,8 @@ mod tests {
 
     #[test]
     fn advice_follows_the_install() {
-        let npm = std::path::Path::new(
-            "/usr/lib/node_modules/@toolport/cli-linux-x64/bin/toolport",
-        );
+        let npm =
+            std::path::Path::new("/usr/lib/node_modules/@toolport/cli-linux-x64/bin/toolport");
         assert!(standalone_advice(Some(npm)).contains("npm install -g @toolport/cli@latest"));
         let cargo = std::path::Path::new("/home/u/.cargo/bin/toolport");
         assert!(standalone_advice(Some(cargo)).contains("cargo install"));
