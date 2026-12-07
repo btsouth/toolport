@@ -18,7 +18,7 @@ test("every production gateway builder includes the model without test hooks", (
     "scripts/stage-linux-native.sh",
     "scripts/prepare-sidecar.mjs",
     "Dockerfile.source",
-    ".github/workflows/docker-publish.yml",
+    ".github/workflows/gateway-binary.yml",
   ]) {
     const commands = read(file)
       .replace(/\\\r?\n/g, " ")
@@ -33,7 +33,7 @@ test("every production gateway builder includes the model without test hooks", (
 });
 
 test("the shipped Docker gateway embeds its crate list for image scanners", () => {
-  for (const file of ["Dockerfile.source", ".github/workflows/docker-publish.yml"]) {
+  for (const file of ["Dockerfile.source", ".github/workflows/gateway-binary.yml"]) {
     const source = read(file);
     const commands = source
       .replace(/\\\r?\n/g, " ")

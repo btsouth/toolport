@@ -44,7 +44,9 @@ Releases are built by CI on a version tag (`.github/workflows/release.yml`).
 
 CI builds installers for **Windows** (NSIS), **macOS** (dmg), and **Linux**
 (GTK deb + rpm, plus the Tauri AppImage), each with the gateway bundled, plus
-`toolport-agent-plugin.zip`,
+`toolport-agent-plugin.zip` and the standalone headless gateway
+(`toolport-gateway-linux-x86_64.tar.gz` and its `.sha256`, built by
+`gateway-binary.yml` like the Docker image), 16 assets in all with `latest.json`,
 and attaches them to a **draft** release titled `Toolport vX.Y.Z` whose body is the
 changelog section. Review the draft, then click **Publish**.
 

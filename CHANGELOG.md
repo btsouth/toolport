@@ -6,6 +6,12 @@ Entries before the rename below shipped under the project's former name, Conduit
 
 ## [Unreleased]
 
+### Added
+
+- Each release now includes a standalone Linux x86_64 gateway,
+  `toolport-gateway-linux-x86_64.tar.gz`, with a `.sha256` checksum, so a
+  headless server can run `toolport-gateway` without Docker or a source build.
+
 ## [2.4.6] - 2026-12-06
 
 Toolport 2.4.6 is a bug fix and security release. Personal sync no longer

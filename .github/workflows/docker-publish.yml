@@ -24,6 +24,8 @@ on:
       - "docker-entrypoint.sh"
       - ".dockerignore"
       - ".github/workflows/docker-publish.yml"
+      - ".github/workflows/gateway-binary.yml"
+      - "scripts/package-gateway-tarball.sh"
       - "scripts/ci-apt-install.sh"
       - ".github/actions/apt-install/**"
   workflow_dispatch:
@@ -39,8 +41,8 @@ concurrency:
   cancel-in-progress: true
 
 # Least privilege at the top level: read-only. Only the publish job below is
-# granted packages:write (GHCR push); the build-gateway job just compiles and
-# uploads an artifact, so it needs no write scope.
+# granted packages:write (GHCR push); the build-gateway job (gateway-binary.yml)
+# just compiles and uploads artifacts, so it needs no write scope.
 permissions:
   contents: read
 
@@ -48,65 +50,12 @@ env:
   IMAGE: ghcr.io/btsouth/toolport-gateway
 
 jobs:
+  # The build lives in gateway-binary.yml so release.yml attaches the same build
+  # to the draft release as a standalone tarball.
   build-gateway:
-    # Backstop only - GitHub defaults to 360 minutes. Matches the Rust jobs in ci.yml: this compiles the same crate from a cold cache.
-    timeout-minutes: 30
-    name: build gateway binary
     # A registry-only dispatch lists an image that already exists.
     if: ${{ !inputs.registry_tag }}
-    runs-on: ubuntu-22.04
-    steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
-        with:
-          persist-credentials: false
-
-      - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable
-
-      - name: Install Linux build dependencies
-        uses: ./.github/actions/apt-install
-        with:
-          packages: build-essential libssl-dev pkg-config libdbus-1-dev
-
-      # Cache DEPENDENCY build artifacts only, never the workspace's own crates.
-      # History: a naive actions/cache of all of `src-tauri/target` keyed on Cargo.lock
-      # once served a stale local-crate compile that cargo trusted (the crate recompiled 0
-      # times), so v0.3.12/v0.3.13 shipped signed binaries missing a command. docker-publish
-      # still used that shape (SBS-926): a source change that did not touch the lockfile
-      # could restore `src-tauri/target` and upload a stale toolport-gateway to GHCR.
-      # Swatinem/rust-cache is the same class of fix as release.yml: before saving it
-      # evicts workspace members (the crate + bins) from the cache, so they ALWAYS
-      # recompile from the current commit, while third-party deps are restored. Do NOT
-      # replace this with a plain actions/cache of `target/`. `key` isolates this job
-      # from release.yml's Linux rust-cache (empty matrix.target), which builds a
-      # different feature set. cache-bin: false keeps ~/.cargo/bin (which rust-cache
-      # caches by default) out of this cache; cargo-auditable is reinstalled each run.
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          workspaces: src-tauri
-          prefix-key: v1-rust
-          key: docker-gateway
-          cache-bin: "false"
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-
-      # Binary tests link the library without the library's `cfg(test)`, so
-      # release-profile tests need the test-support hooks. Rebuild without the
-      # feature afterwards so the uploaded artifact is a production binary.
-      - name: Test toolport-gateway
-        run: cargo test --release --bin toolport-gateway --manifest-path src-tauri/Cargo.toml --no-default-features --features test-support,search-static
-
-      # cargo auditable embeds the crate list in the binary so image scanners
-      # (Trivy, Grype, cargo audit bin) can see the Rust dependencies in GHCR.
-      - name: Install cargo-auditable
-        run: cargo install cargo-auditable --locked --version 0.7.7
-
-      - name: Rebuild production gateway binary
-        run: cargo auditable build --release --locked --bin toolport-gateway --manifest-path src-tauri/Cargo.toml --no-default-features --features search-static
-
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: toolport-gateway-bin
-          path: src-tauri/target/release/toolport-gateway
-          retention-days: 1
+    uses: ./.github/workflows/gateway-binary.yml
 
   publish:
     # Backstop only - GitHub defaults to 360 minutes. Multi-arch buildx and a registry push, both network-bound.
