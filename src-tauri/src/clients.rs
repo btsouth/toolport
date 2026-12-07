@@ -58,6 +58,7 @@ mod paths_tests;
 pub mod recovery;
 mod relocate;
 mod restore;
+pub(crate) mod shared;
 mod toml_preservation;
 #[cfg(test)]
 mod typed_entries_tests;
@@ -150,6 +151,19 @@ pub struct DetectedClient {
     /// The T3 Code provider instances that use this config. Empty without T3 Code.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub t3_code: Vec<T3CodeUse>,
+    /// Set when this client's config file holds one Toolport entry for several clients.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shared: Option<SharedEntry>,
+}
+
+/// A joined client shows whose entry it uses; the carrier lists who stays on it.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SharedEntry {
+    pub joined: bool,
+    pub with: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub carrier_id: Option<String>,
 }
 
 fn serialize_config_error<S: serde::Serializer>(
@@ -3975,10 +3989,12 @@ pub struct ParsedSnippetServer {
     /// with one are refused rather than saved without it.
     #[serde(skip)]
     pub unsupported_headers: bool,
-    /// The paste sets environment variables. A remote server cannot use them,
-    /// and a vaulted one would go out as its bearer token, so it is refused.
-    #[serde(skip)]
-    pub plain_env: bool,
+    /// A native setting that explicitly names the bearer token variable.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bearer_env: Option<String>,
+    /// Remote environment rows omitted from the paste.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub skipped_env: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -4017,8 +4033,9 @@ fn json_server_with_values(name: &str, def: &serde_json::Value) -> ParsedSnippet
     // ownership matching and import need both visible as env_keys). Tabnine nests
     // remote headers under `requestInit.headers`, the MCP SDK transport option.
     let mut env: Vec<SnippetEnvVar> = Vec::new();
-    push_new_env(&mut env, def.get("env"));
-    let plain_env = !env.is_empty();
+    for field in ["env", "environment", "envs"] {
+        push_new_env(&mut env, def.get(field));
+    }
     let unsupported_headers = fold_headers(def, &mut env);
     // `type` is the common hint key (VS Code, Droid); Kimi Code marks legacy
     // SSE endpoints with `transport: "sse"` instead. Both mean the same thing
@@ -4027,8 +4044,9 @@ fn json_server_with_values(name: &str, def: &serde_json::Value) -> ParsedSnippet
     // (the value never sits in the file). Surface the var NAME as a value-less
     // env key so import vaults the token and remote connects send it as
     // `Authorization: Bearer` (see `remote::first_vaulted_secret`).
-    if let Some(var) = def.get("bearerTokenEnvVar").and_then(|v| v.as_str()) {
-        if !var.is_empty() && !env.iter().any(|e| e.key == var) {
+    let bearer_env = crate::import_credentials::bearer_env(def).map(String::from);
+    if let Some(var) = &bearer_env {
+        if !env.iter().any(|e| &e.key == var) {
             env.push(SnippetEnvVar {
                 key: var.to_string(),
                 value: None,
@@ -4048,7 +4066,8 @@ fn json_server_with_values(name: &str, def: &serde_json::Value) -> ParsedSnippet
         url,
         env,
         unsupported_headers,
-        plain_env,
+        bearer_env,
+        skipped_env: Vec::new(),
     }
 }
 
@@ -4221,8 +4240,6 @@ fn refused_header(servers: &[ParsedSnippetServer]) -> Option<claude_add::PasteEr
     let remote = || servers.iter().filter(|server| server.transport != "stdio");
     if remote().any(|server| server.unsupported_headers) {
         Some(claude_add::PasteError::CustomHeader)
-    } else if remote().any(|server| server.plain_env) {
-        Some(claude_add::PasteError::EnvOnRemote)
     } else {
         None
     }
@@ -4248,12 +4265,54 @@ pub fn parse_snippet_for_user(content: &str) -> Result<Vec<ParsedSnippetServer>,
     if let Err(error) = claude_add::parse(content.trim()) {
         return Err(SnippetError(SnippetErrorKind::Command(error)));
     }
-    let servers =
+    let mut servers =
         parse_snippet_formats(content).map_err(|_| SnippetError(SnippetErrorKind::Unreadable))?;
-    match refused_header(&servers) {
-        Some(error) => Err(SnippetError(SnippetErrorKind::Command(error))),
-        None => Ok(servers),
+    if let Some(error) = refused_header(&servers) {
+        return Err(SnippetError(SnippetErrorKind::Command(error)));
     }
+    for server in &mut servers {
+        filter_remote_snippet(server);
+    }
+    if let [server] = servers.as_mut_slice() {
+        // A single paste goes through the editor's typed-row save.
+        if !server.skipped_env.is_empty() {
+            return Err(SnippetError(SnippetErrorKind::Command(
+                claude_add::PasteError::EnvOnRemote,
+            )));
+        }
+        if let Some(bearer) = &server.bearer_env {
+            let has_header = server
+                .env
+                .iter()
+                .any(|row| row.key.eq_ignore_ascii_case("authorization"));
+            if has_header {
+                server.env.retain(|row| {
+                    &row.key != bearer || row.key.eq_ignore_ascii_case("authorization")
+                });
+            } else if let Some(row) = server.env.iter_mut().find(|row| &row.key == bearer) {
+                row.key = "Authorization".into();
+            }
+        }
+    }
+    Ok(servers)
+}
+
+fn filter_remote_snippet(server: &mut ParsedSnippetServer) {
+    if server.transport == "stdio" {
+        return;
+    }
+    server.env.retain(|row| {
+        let keep = crate::import_credentials::remote_row_allowed(
+            &row.key,
+            false,
+            None,
+            server.bearer_env.as_deref(),
+        );
+        if !keep {
+            server.skipped_env.push(row.key.clone());
+        }
+        keep
+    });
 }
 
 /// Parse a pasted config snippet, auto-detecting the format.
@@ -4265,11 +4324,19 @@ pub fn parse_snippet_for_user(content: &str) -> Result<Vec<ParsedSnippetServer>,
 /// Unlike `detect_clients`, this includes env-var values because the user
 /// explicitly pasted them.
 pub fn parse_snippet(content: &str) -> Result<Vec<ParsedSnippetServer>, String> {
-    let servers = parse_snippet_formats(content)?;
-    match refused_header(&servers) {
-        Some(error) => Err(error.message()),
-        None => Ok(servers),
+    let mut servers = parse_snippet_formats(content)?;
+    if let Some(error) = refused_header(&servers) {
+        return Err(error.message());
     }
+    for server in &mut servers {
+        filter_remote_snippet(server);
+    }
+    if let [server] = servers.as_slice() {
+        if !server.skipped_env.is_empty() {
+            return Err(claude_add::PasteError::EnvOnRemote.message());
+        }
+    }
+    Ok(servers)
 }
 
 /// [`parse_snippet`] before the header check.
@@ -4735,7 +4802,6 @@ fn parse_toml_snippet(content: &str) -> Result<Vec<ParsedSnippetServer>, String>
                 })
                 .unwrap_or_default();
             let type_hint = def.get("type").and_then(|t| t.as_str());
-            let plain_env = !env.is_empty();
             let unsupported_headers =
                 fold_headers(&serde_json::to_value(def).unwrap_or_default(), &mut env);
             let transport = classify(&command, &url, type_hint);
@@ -4747,7 +4813,8 @@ fn parse_toml_snippet(content: &str) -> Result<Vec<ParsedSnippetServer>, String>
                 url,
                 env,
                 unsupported_headers,
-                plain_env,
+                bearer_env: None,
+                skipped_env: Vec::new(),
             }
         })
         .collect();
@@ -4815,7 +4882,6 @@ fn parse_yaml_snippet(content: &str) -> Result<Vec<ParsedSnippetServer>, String>
                             .collect()
                     })
                     .unwrap_or_default();
-                let plain_env = !env.is_empty();
                 let unsupported_headers = yaml_fold_headers(def, &mut env);
                 let transport = classify(&command, &url, str_of("type").as_deref());
                 Some(ParsedSnippetServer {
@@ -4826,7 +4892,8 @@ fn parse_yaml_snippet(content: &str) -> Result<Vec<ParsedSnippetServer>, String>
                     url,
                     env,
                     unsupported_headers,
-                    plain_env,
+                    bearer_env: None,
+                    skipped_env: Vec::new(),
                 })
             })
             .collect();
@@ -4865,7 +4932,6 @@ fn parse_yaml_snippet(content: &str) -> Result<Vec<ParsedSnippetServer>, String>
                             .collect()
                     })
                     .unwrap_or_default();
-                let plain_env = !env.is_empty();
                 let unsupported_headers = yaml_fold_headers(def, &mut env);
                 let transport = classify(&command, &url, str_of("type").as_deref());
                 Some(ParsedSnippetServer {
@@ -4876,7 +4942,8 @@ fn parse_yaml_snippet(content: &str) -> Result<Vec<ParsedSnippetServer>, String>
                     url,
                     env,
                     unsupported_headers,
-                    plain_env,
+                    bearer_env: None,
+                    skipped_env: Vec::new(),
                 })
             })
             .collect();
@@ -4924,7 +4991,6 @@ fn parse_yaml_snippet(content: &str) -> Result<Vec<ParsedSnippetServer>, String>
                     })
                     .unwrap_or_default();
 
-                let plain_env = !env.is_empty();
                 let unsupported_headers = yaml_fold_headers(def, &mut env);
                 let transport = classify(&command, &url, str_of("type").as_deref());
 
@@ -4936,7 +5002,8 @@ fn parse_yaml_snippet(content: &str) -> Result<Vec<ParsedSnippetServer>, String>
                     url,
                     env,
                     unsupported_headers,
-                    plain_env,
+                    bearer_env: None,
+                    skipped_env: Vec::new(),
                 })
             })
             .collect();
@@ -5014,6 +5081,26 @@ fn parse_json(content: &str, key: &str) -> Result<Vec<McpServer>, String> {
     }
     servers.sort_by_key(|s| s.name.to_lowercase());
     Ok(servers)
+}
+
+/// The servers under `key` in a project's own MCP file (`.mcp.json`, `.vscode/mcp.json`),
+/// each with its raw definition, parsed the way detection parses an agent's file.
+pub(crate) fn project_servers(
+    content: &str,
+    key: &str,
+) -> Result<Vec<(McpServer, serde_json::Value)>, String> {
+    let doc = parse_json_value(content)?;
+    Ok(parse_json(content, key)?
+        .into_iter()
+        .map(|server| {
+            let def = doc
+                .get(key)
+                .and_then(|servers| servers.get(&server.name))
+                .cloned()
+                .unwrap_or_default();
+            (server, def)
+        })
+        .collect())
 }
 
 fn parse_qwen_json(content: &str) -> Result<Vec<McpServer>, String> {
@@ -5131,10 +5218,6 @@ fn opencode_server_with_values(
     }
     env.sort_by(|left, right| left.key.cmp(&right.key));
     env.dedup_by(|left, right| left.key == right.key);
-    let plain_env = obj
-        .get("environment")
-        .and_then(|environment| environment.as_object())
-        .is_some_and(|environment| !environment.is_empty());
     let unsupported_headers = obj
         .get("headers")
         .and_then(|headers| headers.as_object())
@@ -5156,7 +5239,8 @@ fn opencode_server_with_values(
         url,
         env,
         unsupported_headers,
-        plain_env,
+        bearer_env: None,
+        skipped_env: Vec::new(),
     }))
 }
 
@@ -5420,6 +5504,7 @@ fn read_client(def: &ClientDef) -> DetectedClient {
             error,
             claude_profile: None,
             t3_code: Vec::new(),
+            shared: None,
         }
     };
 
@@ -5577,6 +5662,7 @@ fn config_error_row(id: &str, name: &str, path: String, error: String) -> Detect
         error: Some(error),
         claude_profile: None,
         t3_code: Vec::new(),
+        shared: None,
     }
 }
 
@@ -5728,6 +5814,22 @@ fn detect_clients_for_display_in(
 }
 
 fn location_launch_id(format: Format, name: &str, text: &str) -> Result<Option<String>, String> {
+    entry_env_value_with_legacy(
+        format,
+        name,
+        text,
+        crate::brand::CLIENT_ID,
+        crate::brand::CLIENT_ID_LEGACY,
+    )
+}
+
+fn entry_env_value_with_legacy(
+    format: Format,
+    name: &str,
+    text: &str,
+    key: &str,
+    legacy: &str,
+) -> Result<Option<String>, String> {
     let value = mutation::value(format, Some(text))?;
     let container = moved::server_container(format, &value);
     let entry = if matches!(format, Format::YamlMcpServersList) {
@@ -5745,8 +5847,8 @@ fn location_launch_id(format: Format, name: &str, text: &str) -> Result<Option<S
     Ok(entry
         .and_then(|entry| {
             entry[env_key]
-                .get(crate::brand::CLIENT_ID)
-                .or_else(|| entry[env_key].get(crate::brand::CLIENT_ID_LEGACY))
+                .get(key)
+                .or_else(|| entry[env_key].get(legacy))
         })
         .and_then(|value| value.as_str())
         .map(str::to_string))
@@ -5808,6 +5910,7 @@ pub fn client_metadata() -> Vec<DetectedClient> {
                 error: None,
                 claude_profile: None,
                 t3_code: Vec::new(),
+                shared: None,
             }
         })
         .collect()
@@ -5973,6 +6076,7 @@ pub fn apply_entry_states(clients: &mut [DetectedClient], managed: &HashMap<Stri
         // Keep gateway_installed aligned with identity presence (not ownership).
         client.gateway_installed = client.entry_state != GatewayEntryState::Absent;
     }
+    shared::classify(clients, managed);
 }
 
 // ---------------------------------------------------------------------------
@@ -6013,6 +6117,23 @@ pub struct WriteOutcome {
     pub existed_before: bool,
 }
 
+impl WriteOutcome {
+    /// An outcome for `path` that wrote nothing.
+    pub(crate) fn unchanged(path: &Path) -> Self {
+        Self {
+            existed_before: true,
+            path: path.display().to_string(),
+            backup: None,
+            managed: None,
+            restored: Vec::new(),
+            used_move_record: false,
+            revision: None,
+            warnings: Vec::new(),
+            recovery_path: None,
+        }
+    }
+}
+
 fn revision_outcome(
     client_id: &str,
     path: &Path,
@@ -6021,6 +6142,9 @@ fn revision_outcome(
     let existed_before = mutation::exists(path);
     let mut outcome = write()?;
     outcome.existed_before = existed_before;
+    if let Some(managed) = outcome.managed.as_mut() {
+        managed.config_path = Some(path.to_string_lossy().into_owned());
+    }
     let path = Path::new(&outcome.path);
     outcome.recovery_path = Some(restore::record_path(client_id, path)?);
     outcome.revision = if mutation::exists(path) {
@@ -10220,8 +10344,9 @@ fn backfill_gateway_identity(
     path: &Path,
     entry_name: &str,
     id: &str,
+    writer: &str,
 ) -> Result<(), String> {
-    backup_file(id, path)?;
+    backup_file(writer, path)?;
     moved::backfill_identity(def.format, path, entry_name, id)
 }
 
@@ -10398,6 +10523,9 @@ fn uninstall_gateway_inner(client_id: &str) -> Result<WriteOutcome, String> {
         });
     }
     let mut outcome = install_or_remove(client_id, None)?;
+    if shared::discarded(client_id, &path) {
+        outcome.warnings.push(crate::i18n::tr("Toolport removed its entry. The file from before Toolport is no longer saved, because its recovery file was discarded."));
+    }
     if let Some(restored) = restored {
         // A rollback must undo the restore too, so point at the copy taken before it.
         if let Some(backup) = restored.backup {
@@ -11058,6 +11186,27 @@ fn cleanup_legacy_gateway_copies(current: &Path, dir: &Path, references: Option<
     }
 }
 
+/// The launch repair pass without its binary checks: relocation (with the old
+/// file read or not), then the re-point.
+#[cfg(test)]
+pub(crate) fn repoint_for_test(
+    current: &str,
+    managed: &HashMap<String, ManagedEntry>,
+    unread: bool,
+) -> RepointOutcome {
+    relocate::STATUS_OVERRIDE.with(|status| {
+        status.set(unread.then_some(relocate::OldFile::Unread("test")));
+    });
+    let relocated = relocate::relocate_all(current, managed);
+    relocate::STATUS_OVERRIDE.with(|status| status.set(None));
+    let mut managed = managed.clone();
+    managed.extend(relocated.repointed.iter().cloned());
+    let mut outcome = repoint_stale_gateways_in(current, detect_clients(), &managed);
+    outcome.repointed.splice(0..0, relocated.repointed);
+    outcome.failed.extend(relocated.failed);
+    outcome
+}
+
 fn repoint_stale_gateways_in(
     current: &str,
     clients: Vec<DetectedClient>,
@@ -11092,6 +11241,32 @@ fn repoint_stale_gateways_in(
         if !client.config_exists || client.error.is_some() {
             continue;
         }
+        // A shared entry is written once, by its carrier against the owner's
+        // receipt (section 6.8). A joined member never writes.
+        let path_lock = if shared::shares_entry_with(&client.id).is_empty() {
+            Ok(None)
+        } else {
+            shared::lock_client(&client.id)
+        };
+        let _path_lock = match path_lock {
+            Ok(lock) => lock,
+            Err(error) => {
+                outcome.failed.push((client.id.clone(), error));
+                continue;
+            }
+        };
+        let group = shared::derive(&client.id, managed).ok().flatten();
+        let carrier = group.as_ref().and_then(|group| group.carrier.clone());
+        if carrier
+            .as_ref()
+            .is_some_and(|carrier| *carrier != client.id)
+        {
+            continue;
+        }
+        let writer = group
+            .and_then(|group| group.owner)
+            .filter(|_| carrier.is_some())
+            .unwrap_or_else(|| client.id.clone());
         // Find our entry by identity (recognizes the legacy `conduit` name too), so
         // a pre-rename entry is migrated rather than missed.
         let entry = gateway_entry_for_client(&client.id, &client.servers);
@@ -11192,7 +11367,7 @@ fn repoint_stale_gateways_in(
             .ok_or("Unknown client".to_string())
             .and_then(|def| {
                 let path = resolved_definition_path(&def)?;
-                mutation::run(&client.id, &path, def.format, || {
+                mutation::run(&writer, &path, def.format, || {
                     let fresh = read_client(&def);
                     if entry_state_for(
                         gateway_entry_for_client(&client.id, &fresh.servers),
@@ -11224,7 +11399,7 @@ fn repoint_stale_gateways_in(
                             managed.get(&client.id),
                         )
                     {
-                        backfill_gateway_identity(&def, &path, entry_name, &client.id)?;
+                        backfill_gateway_identity(&def, &path, entry_name, &client.id, &writer)?;
                         let mut updated =
                             repair_gateway_entry(def.format, &path, entry_name, &client.id)?;
                         updated.command = Some(current.to_string());
@@ -11298,7 +11473,17 @@ fn repoint_stale_gateways_in(
                                 managed.get(&client.id),
                             )
                         });
-                        let mut write = install_or_remove(&client.id, Some(&entry))?;
+                        let mut write = if writer == client.id {
+                            install_or_remove(&client.id, Some(&entry))?
+                        } else {
+                            shared::write_entry(
+                                Some(&writer),
+                                &client.id,
+                                &path,
+                                def.format,
+                                &entry,
+                            )?
+                        };
                         // Owned, but not a value this Toolport wrote, so never stale.
                         if kept_pin {
                             if let Some(record) = write.managed.as_mut() {
@@ -14381,6 +14566,7 @@ bad = "not-a-table"
                 url: Some("http://127.0.0.1:8765/mcp".into()),
                 updated_at: 1,
                 codex_settings: Vec::new(),
+                config_path: None,
                 unknown_fields: Default::default(),
             };
             // Even an old ownership record must not authorize a startup conversion.
@@ -14420,6 +14606,7 @@ bad = "not-a-table"
             error: None,
             claude_profile: None,
             t3_code: Vec::new(),
+            shared: None,
         }
     }
 
@@ -14535,6 +14722,7 @@ bad = "not-a-table"
             url: None,
             updated_at: 1,
             codex_settings: Vec::new(),
+            config_path: None,
             unknown_fields: Default::default(),
         };
         let matching = McpServer {
@@ -14600,6 +14788,7 @@ bad = "not-a-table"
             url: None,
             updated_at: 0,
             codex_settings: Vec::new(),
+            config_path: None,
             unknown_fields: Default::default(),
         }
     }
@@ -15411,7 +15600,7 @@ command = "npx"
                     (profile, tools)
                 };
                 let before = read_env();
-                backfill_gateway_identity(&def, &path, GATEWAY_ENTRY_NAME, def.id).unwrap();
+                backfill_gateway_identity(&def, &path, GATEWAY_ENTRY_NAME, def.id, def.id).unwrap();
                 let after = read_env();
                 assert_eq!(
                     effective_launch(&before),
@@ -19493,6 +19682,18 @@ mcpServers:
         let json = r#"{"mcpServers":{"one":{"command":"npx","args":["a"]},"two":{"command":"node","args":["b"]}}}"#;
         let servers = parse_snippet(json).unwrap();
         assert_eq!(servers.len(), 2);
+    }
+
+    #[test]
+    fn single_remote_snippet_rejects_unsupported_environment() {
+        let json =
+            r#"{"mcpServers":{"remote":{"url":"https://example.com/mcp","env":{"REGION":"eu"}}}}"#;
+        assert_eq!(
+            parse_snippet(json).unwrap_err(),
+            claude_add::PasteError::EnvOnRemote.message()
+        );
+        let json = r#"{"mcpServers":{"local":{"command":"npx","env":{"REGION":"eu"}}}}"#;
+        assert_eq!(parse_snippet(json).unwrap()[0].env[0].key, "REGION");
     }
 
     #[test]

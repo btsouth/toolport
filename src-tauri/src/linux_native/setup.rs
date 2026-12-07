@@ -1162,6 +1162,22 @@ pub(super) fn review_with_notice(
         error_chip.set_visible(false);
         row.add_suffix(&error_chip);
         rows.append(&check);
+        if !item.skipped_env.is_empty() {
+            let skipped = gtk::Label::builder()
+                .wrap(true)
+                .xalign(0.0)
+                .margin_start(16)
+                .margin_end(16)
+                .margin_bottom(8)
+                .css_classes(["dim-label", "caption"])
+                .build();
+            l10n::bind_formatted_label(
+                &skipped,
+                "Not imported: {value0}. Remote servers don't read environment variables, so Toolport leaves them out rather than send one as the bearer token.",
+                &[("value0", &item.skipped_env.join(", "))],
+            );
+            rows.append(&skipped);
+        }
         let row_error = gtk::Label::builder()
             .wrap(true)
             .xalign(0.0)
@@ -1665,8 +1681,10 @@ pub(super) fn connect_step(
         let id = client_id.clone();
         let flag = step.keyring_quiet.clone();
         let quiet = quiet_try(&flag, step.retried);
+        let preview_profile = profile.clone();
         let preview = gtk::gio::spawn_blocking(move || {
-            let review = crate::registry_controller::preview_step(&id, quiet);
+            let review =
+                crate::registry_controller::preview_step(&id, preview_profile.as_deref(), quiet);
             if let Err(error) = &review {
                 note_keyring(&flag, error);
             }
@@ -1686,6 +1704,10 @@ pub(super) fn connect_step(
                         ("value1", &preview.backup_dir.to_string()),
                     ],
                 );
+                let disclosure = match &preview.shared_notice {
+                    Some(shared) => format!("{shared}\n{disclosure}"),
+                    None => disclosure,
+                };
                 let notice = gateway_settings_notice(&client_name, &preview.gateway_settings);
                 // The step's first connect follows the batch's keyring flag; a Retry the
                 // user chooses may ask.
@@ -2655,6 +2677,7 @@ mod tests {
                     present: true,
                     required: true,
                 }],
+                skipped_env: Vec::new(),
                 unsupported: None,
                 updates: Vec::new(),
                 source_name: None,
@@ -2730,6 +2753,7 @@ mod tests {
                     present: false,
                     required: false,
                 }],
+                skipped_env: Vec::new(),
                 unsupported: None,
                 updates: vec![],
                 source_name: None,
@@ -2777,6 +2801,7 @@ mod tests {
             env_keys: Vec::new(),
             is_new: true,
             credentials: Vec::new(),
+            skipped_env: Vec::new(),
             unsupported: unsupported.map(str::to_string),
             updates: Vec::new(),
             source_name: source.map(str::to_string),
@@ -2884,6 +2909,7 @@ mod tests {
             env_keys: Vec::new(),
             is_new: true,
             credentials: Vec::new(),
+            skipped_env: Vec::new(),
             unsupported: unsupported.map(str::to_string),
             updates: Vec::new(),
             source_name: None,
@@ -3036,6 +3062,7 @@ mod tests {
                     present: false,
                     required: true,
                 }],
+                skipped_env: Vec::new(),
                 unsupported: None,
                 updates: vec!["Environment".into(), "Launch settings".into()],
                 source_name: None,
@@ -3274,6 +3301,7 @@ mod tests {
                 } else {
                     Vec::new()
                 },
+                skipped_env: Vec::new(),
                 unsupported: None,
                 updates: Vec::new(),
                 source_name: None,
@@ -3479,6 +3507,7 @@ mod tests {
             env_keys: vec![],
             is_new: true,
             credentials: vec![],
+            skipped_env: Vec::new(),
             unsupported: None,
             updates: vec![],
         };

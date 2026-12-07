@@ -59,9 +59,11 @@ Turn-0 context  rules + skill listings each agent loads before your first prompt
 
 What it finds:
 
-- **Plaintext secrets** in MCP server configs. `toolport fix --only secrets` copies
-  them into your OS keychain; add `--connect` with the gateway installed to remove the
-  plaintext copies as well.
+- **Plaintext secrets** in MCP server configs, including the project's own `.mcp.json`,
+  `.cursor/mcp.json` and `.vscode/mcp.json`. `toolport fix --only secrets` copies the
+  agents' ones into your OS keychain; add `--connect` with the gateway installed to
+  remove the plaintext copies as well. It leaves project files alone: swap the value for
+  an env var reference there and rotate the key if the file was ever committed.
 - **MCP drift**: the same server set up differently in two agents, or set up again
   in every one.
 - **Broken skills and rules**: links to missing folders, skills you turned off in one

@@ -39,6 +39,9 @@ pub struct Host {
     pub version_detail: Option<String>,
     /// A section printed after the main help, such as how to open the desktop app.
     pub help_footer: Option<fn(&Style) -> String>,
+    /// How to update this copy, for the "newer version" notice. `None` guesses from the
+    /// executable's path (npm, cargo) and otherwise points at the releases page.
+    pub update_advice: Option<fn() -> &'static str>,
 }
 
 /// Whether `args` (without the program name) are a CLI command line rather than a
@@ -227,10 +230,12 @@ pub const COMMANDS: &[Command] = &[
     Command {
         name: "usage",
         summary: "See where your tokens go across Claude Code, Codex and OpenCode",
-        usage: "toolport usage [--days N] [--client claude|codex|opencode|all]",
+        usage: "toolport usage [--days N] [--client claude|codex|opencode|all] [--by-project] [--windows]",
         flags: &[
             valued("days", "N", "Look back N days (default 30)"),
             valued("client", "NAME", "claude, codex, opencode or all (default all)"),
+            switch("by-project", "Show every project with its cache hit rate and top resident driver"),
+            switch("windows", "Show rolling usage by client and the peak 5-hour block"),
             switch("no-cache", "Read every transcript again instead of the summary cache"),
         ],
         positionals: (0, 0),
@@ -708,6 +713,15 @@ pub fn run(host: &Host, argv: Vec<String>) -> i32 {
         project,
         interactive: std::io::stdin().is_terminal() && std::io::stderr().is_terminal(),
     };
+    // Only `scan`, the command a person runs to look at their setup, checks for a newer
+    // release, and only on a terminal outside CI. See `crate::update_notice`.
+    let notices = command.name == "scan"
+        && !ctx.json
+        && crate::update_notice::allowed(
+            |name| std::env::var(name).ok(),
+            std::io::stdout().is_terminal() || std::io::stderr().is_terminal(),
+        );
+    let update_check = crate::update_notice::CliCheck::start(notices);
     let result = match command.name {
         "scan" => scan::command(&ctx, &args),
         "usage" => usage::command(&ctx, &args),
@@ -720,6 +734,22 @@ pub fn run(host: &Host, argv: Vec<String>) -> i32 {
         "report" => report::command(&ctx, &args),
         _ => unreachable!("every command is dispatched"),
     };
+    if let Some(latest) = update_check.newer(VERSION) {
+        // Worked out only for a notice: the packaged advice asks the package manager.
+        let advice = match host.update_advice {
+            Some(advice) => format!("{} {}", advice(), crate::update_notice::RELEASES_URL),
+            None => {
+                crate::update_notice::standalone_advice(std::env::current_exe().ok().as_deref())
+            }
+        };
+        let notice = crate::update_notice::notice_text(&latest, VERSION, &advice);
+        eprintln!("\n{}", ctx.style.dim(&notice));
+    }
+    if notices && result.is_ok() {
+        if let Some(line) = star_line_once() {
+            eprintln!("\n{}", ctx.style.dim(line));
+        }
+    }
     match result {
         Ok(code) => code,
         Err(error) => {
@@ -734,6 +764,22 @@ pub fn run(host: &Host, argv: Vec<String>) -> i32 {
             }
         }
     }
+}
+
+const STAR_MARKER: &str = "star-asked";
+const STAR_LINE: &str = "Toolport is free and open source. If this helped, a star helps others find it: https://github.com/btsouth/toolport";
+
+/// The "star us" line, once per data folder. It is spent when shown: the marker is
+/// created first, and a marker that exists or can't be written means no line.
+fn star_line_once() -> Option<&'static str> {
+    let dir = crate::registry::conduit_dir()?;
+    std::fs::create_dir_all(&dir).ok()?;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dir.join(STAR_MARKER))
+        .ok()?;
+    Some(STAR_LINE)
 }
 
 fn report_error(style: &Style, error: &CliError) -> i32 {
@@ -850,6 +896,20 @@ mod tests {
 
     fn argv(s: &str) -> Vec<String> {
         s.split_whitespace().map(String::from).collect()
+    }
+
+    #[test]
+    fn the_star_line_shows_once_and_never_when_it_cannot_be_recorded() {
+        let env = crate::registry::DataDirTestEnv::new("star-line");
+        assert_eq!(star_line_once(), Some(STAR_LINE));
+        assert!(env.dir.join(STAR_MARKER).exists());
+        assert_eq!(star_line_once(), None, "asked once");
+
+        // A data folder that can't hold the marker: a file sits where the folder would be.
+        let blocked = env.dir.join("blocked");
+        std::fs::write(&blocked, "").unwrap();
+        let _inner = crate::registry::DataDirOverride::set(&blocked);
+        assert_eq!(star_line_once(), None, "unrecorded means unasked");
     }
 
     #[test]

@@ -32,6 +32,7 @@ export function clientDiscovery(client: DetectedClient, registry: Registry | nul
     (registry?.legacyLazyDiscovery ? "lazy" : "");
   const autoMode = chosenGlobal || client.discovery?.autoMode || "lazy";
   const autoFullMax = chosenGlobal ? null : (client.discovery?.autoFullMaxTools ?? null);
-  const clientMode = chosenDiscoveryMode(registry?.clientDiscovery?.[client.id]);
+  const owner = client.shared?.joined ? client.shared.carrierId : client.id;
+  const clientMode = chosenDiscoveryMode(registry?.clientDiscovery?.[owner]);
   return { autoMode, autoFullMax, clientMode, effectiveMode: clientMode || autoMode };
 }

@@ -316,7 +316,6 @@
   "Environment / credential keys": "Environnement / clés d'identification",
   "Every device keeps syncing for {count} more days": "Chaque appareil continue de se synchroniser pendant {count} jours supplémentaires",
   "Everything is included unless you uncheck it.": "Tout est inclus sauf si vous le décochez.",
-  "Existing credentials, tool settings, and newer configuration fields are preserved. Use the server card's Credentials action to add or replace secret values.": "Les informations d'identification existantes, les réglages des outils et les champs de configuration plus récents sont conservés. Utilisez l'action Informations d'identification de la carte du serveur pour ajouter ou remplacer des secrets.",
   "Expand to load definition.": "Développez pour charger la définition.",
   "Expand to review the changed tools": "Développer pour passer en revue les outils modifiés",
   "Export": "Exporter",
@@ -520,7 +519,7 @@
   "Pick which version to keep.": "Choisissez la version à conserver.",
   "Pin for discovery": "Épingler pour la découverte",
   "Pinned prerequisite removed.": "Condition préalable épinglée supprimée.",
-  "Plain settings the command reads, such as a region or a feature flag. Keys and tokens belong in Credentials.": "Paramètres simples que la commande lit, tels qu'une région ou un indicateur de fonctionnalité. Les clés et les jetons appartiennent aux informations d'identification.",
+  "Plain settings the command reads, such as a region or a feature flag.": "Paramètres simples que la commande lit, tels qu'une région ou un indicateur de fonctionnalité.",
   "Point an installed AI client at Toolport. Existing client settings and unrelated MCP servers are preserved.": "Pointez un client AI installé sur Toolport. Les paramètres client existants et les serveurs MCP non liés sont conservés.",
   "Preparing diagnostics…": "Préparation du diagnostic…",
   "Preview selected": "Aperçu sélectionné",
@@ -1211,5 +1210,9 @@
   "Paste a setup to review it.": "Collez une configuration pour la vérifier.",
   "Left the team, but its access token could not be removed from the keychain: {value1}. It is not used while you are not on a team, and joining again replaces it.": "Vous avez quitté l'équipe, mais son jeton d'accès n'a pas pu être retiré du trousseau : {value1}. Il n'est pas utilisé tant que vous n'êtes dans aucune équipe, et il est remplacé si vous la rejoignez à nouveau.",
   "Runs in the folder {folder}": "S'exécute dans le dossier {folder}",
-  "{file} changed while Toolport was editing it. Nothing was written. Try again.": "{file} a changé pendant que Toolport le modifiait. Rien n'a été écrit. Réessayez."
+  "{file} changed while Toolport was editing it. Nothing was written. Try again.": "{file} a changé pendant que Toolport le modifiait. Rien n'a été écrit. Réessayez.",
+  "Remote servers don't read environment variables, so Toolport would send {value0} to this server as its bearer token. Remove it, or name it Authorization if it is this server's token.": "Les serveurs distants ne lisent pas les variables d'environnement : Toolport enverrait donc {value0} à ce serveur comme jeton bearer. Supprimez-la, ou nommez-la Authorization s'il s'agit du jeton de ce serveur.",
+  "Remote servers have no environment. When this server has no other token, Toolport sends the first stored value to it as its bearer token.": "Les serveurs distants n'ont pas d'environnement. Si ce serveur n'a pas d'autre jeton, Toolport lui envoie la première valeur enregistrée comme jeton bearer.",
+  "Not imported: {value0}. Remote servers don't read environment variables, so Toolport leaves them out rather than send one as the bearer token.": "Non importé : {value0}. Les serveurs distants ne lisent pas les variables d'environnement, donc Toolport les ignore au lieu d'en envoyer une comme jeton Bearer.",
+  "{value0} has no saved value to send as this server's bearer token. Remove it and add the token again.": "{value0} n'a aucune valeur enregistrée à envoyer comme jeton bearer de ce serveur. Supprimez-la et ajoutez de nouveau le jeton."
 }

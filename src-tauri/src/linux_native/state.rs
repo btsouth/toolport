@@ -550,6 +550,16 @@ pub(super) fn name_order(
 }
 
 impl ClientView {
+    pub(super) fn shared(&self) -> Option<&crate::clients::SharedEntry> {
+        self.detected.as_ref()?.shared.as_ref()
+    }
+
+    pub(super) fn entry_owner_id(&self) -> &str {
+        self.shared()
+            .and_then(|shared| shared.carrier_id.as_deref())
+            .unwrap_or(&self.id)
+    }
+
     fn from_detected(client: crate::clients::DetectedClient) -> Self {
         Self {
             detected: Some(ClientDetailData::new(client.clone())),
@@ -721,16 +731,29 @@ pub(super) fn detect_client_views() -> Result<ClientSnapshot, String> {
         .into_iter()
         .map(ClientView::from_detected)
         .collect::<Vec<_>>();
+    let all_access_id = registry.all_access_id();
+    let default_access_id = registry.default_access_id();
     for client in &mut clients {
         apply_import_state(client, &registry);
         client.shared_http = shared_http_clients.contains(&client.id);
+        let scope_owner = client.entry_owner_id();
+        let discovery_mode = registry.client_discovery.get(scope_owner).cloned();
         client.scope_id = registry
             .client_scopes
-            .get(&client.id)
-            .filter(|scope| !scope.is_empty())
-            .cloned();
+            .get(scope_owner)
+            .filter(|scope| {
+                !scope.is_empty()
+                    && !(scope.starts_with("@default-access:") && **scope == default_access_id)
+            })
+            .map(|scope| {
+                if *scope == all_access_id {
+                    crate::registry::ALL_ENABLED_ACCESS.to_string()
+                } else {
+                    scope.clone()
+                }
+            });
         client.scope_name = Some(client_access_label(&registry, client.scope_id.as_deref()));
-        client.discovery_mode = registry.client_discovery.get(&client.id).cloned();
+        client.discovery_mode = discovery_mode;
         client.inherited_discovery = registry.chosen_global_discovery_mode().map(str::to_string);
     }
     clients.sort_by(client_order);
@@ -1173,6 +1196,7 @@ pub(super) mod tests {
             error: None,
             claude_profile: None,
             t3_code: Vec::new(),
+            shared: None,
         }
     }
 
@@ -1584,6 +1608,7 @@ pub(super) mod tests {
             error: None,
             claude_profile: None,
             t3_code: Vec::new(),
+            shared: None,
         };
 
         let view = ClientView::from_detected(detected);

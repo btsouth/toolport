@@ -1,7 +1,7 @@
 // Check guard: flags pull requests that change the checks that judge them.
 //
-// Runs from the base branch through pull_request_target, so a PR cannot edit
-// the rules it is judged by. It never checks out or runs PR code: it reads the
+// Runs from the PR's base commit (the workflow checks it out), so a PR cannot
+// edit the rules it is judged by. It never checks out or runs PR code: it reads the
 // changed file list and patches from the API and the PR body from the event.
 //
 // A flagged PR passes once its body has a line starting "Check changes:" that

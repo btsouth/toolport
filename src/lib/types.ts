@@ -22,6 +22,8 @@ export interface ParsedSnippetServer {
   args: string[];
   url: string | null;
   env: { key: string; value: string | null; secret?: boolean }[];
+  bearerEnv?: string;
+  skippedEnv?: string[];
 }
 
 /** Ownership of the gateway entry under our name in a client config (SOU-406). */
@@ -71,6 +73,10 @@ export interface DetectedClient {
   unconfirmedServers?: McpServer[];
   /** Connection keys of `unconfirmedServers`, as review items carry them. */
   unconfirmedKeys?: string[];
+  /** One Toolport entry shared through one config file: `joined` uses the entry
+   * `with` names; otherwise `with` lists the clients that stay on it. */
+  shared?:
+    { joined: true; with: string; carrierId: string } | { joined: false; with: string };
 }
 
 /** A T3 Code instance that uses a client row (src-tauri/src/clients/t3code.rs). */
@@ -135,6 +141,8 @@ export interface ClientSetupReview {
   gatewaySettings?: string[];
   /** Reading this review asked to unlock the keyring and the ask was dismissed. */
   keyringAsked?: boolean;
+  /** Set when this Connect uses another client's entry in a shared file. */
+  sharedNotice?: string;
 }
 
 export interface MigrateResult {
@@ -475,6 +483,8 @@ export interface ImportItem {
   referenceReview?: string[];
   credentials?: { key: string; secret: boolean; present: boolean; required: boolean }[];
   unsupported?: string | null;
+  /** A remote server's environment variables the import leaves out (names only). */
+  skippedEnv?: string[];
   envKeys?: string[];
   /** Opaque key used to confirm a detected-client import. Absent for shared setups. */
   key?: string;
@@ -703,6 +713,7 @@ export interface ToolOverride {
 }
 
 export interface Registry {
+  secretsGeneration?: number;
   version: number;
   servers: ServerEntry[];
   profiles: Profile[];

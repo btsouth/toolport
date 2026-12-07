@@ -80,7 +80,28 @@ fn all_with_clients(
             Some((client.id, client.config_path))
         }
     });
+    // Section 6.12: joined members leave before the client carrying a shared
+    // entry, and without a registry only the receipt owner restores the file.
+    let mut targets: Vec<_> = targets.collect();
+    targets.sort_by_key(|(id, _)| {
+        shared::derive(id, &current.client_managed_entries)
+            .ok()
+            .flatten()
+            .is_some_and(|group| group.carrier.as_deref() == Some(id.as_str()))
+    });
+    let restored_with = if recovery_only {
+        shared::restored_with(&targets.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>())
+    } else {
+        HashMap::new()
+    };
     let mut results = run(targets, dry_run, |id, path| {
+        if let Some(owner) = restored_with.get(id) {
+            let owner = shared::name(owner);
+            return Ok(vec![crate::i18n::trf(
+                "Restored with {owner}.",
+                &[("owner", &owner)],
+            )]);
+        }
         if recovery_only {
             // Global removal can use the independent client snapshots without
             // loading, migrating or overwriting a corrupt registry.
@@ -156,28 +177,32 @@ fn all_with_clients(
     Ok(results)
 }
 
-pub(super) fn restore_path(
+/// Restore `path` from `id`'s receipt and move record without releasing them,
+/// so a failed registry write can still roll the file back from the backup.
+pub(super) fn restore_write(
     id: &str,
     path: &Path,
     format: Format,
     managed: Option<&ManagedEntry>,
-) -> Result<Vec<String>, String> {
-    with_disconnect_read_limit(|| restore_path_bounded(id, path, format, managed))
+) -> Result<WriteOutcome, String> {
+    with_disconnect_read_limit(|| restore_write_bounded(id, path, format, managed))
 }
 
-fn restore_path_bounded(
+fn restore_write_bounded(
     id: &str,
     path: &Path,
     format: Format,
     managed: Option<&ManagedEntry>,
-) -> Result<Vec<String>, String> {
+) -> Result<WriteOutcome, String> {
     backup_storage::reset_missing();
     recovery_values::reset_progress();
-    let (revision, used_move_record) = restore::run(id, path, format, || {
+    let outcome = restore::run(id, path, format, || {
+        let mut outcome = WriteOutcome::unchanged(path);
+        outcome.existed_before = mutation::exists(path);
         mutation::disconnecting();
         restore::prepare_disconnect(id, path)?;
         if !restore::pending_values(id, path)? {
-            backup_file(id, path)?;
+            outcome.backup = backup_file(id, path)?.map(|p| p.display().to_string());
         }
         let (handled, adopted) = restore::apply_adopting(id, format, path)?;
         if !handled {
@@ -187,11 +212,13 @@ fn restore_path_bounded(
         } else if adopted || restore::needs_moved(id, path)? {
             moved::restore(id, format, path)?;
         }
-        let revision = mutation::read(path)
+        outcome.revision = mutation::read(path)
             .flatten()
             .as_deref()
             .map(crate::registry::sha256_hex);
-        Ok((revision, moved::matches_path(id, path)?))
+        outcome.used_move_record = moved::matches_path(id, path)?;
+        outcome.recovery_path = Some(restore::record_path(id, path)?);
+        Ok(outcome)
     })?;
     #[cfg(test)]
     AFTER_RESTORE.with(|slot| {
@@ -199,30 +226,29 @@ fn restore_path_bounded(
             hook(path);
         }
     });
-    let mut warnings = disconnect_warnings(format, path)
-        .map_err(|error| {
-            eprintln!(
-                "toolport: could not inspect disconnect warnings at {}: {error}",
-                path.display()
-            )
-        })
-        .unwrap_or_default();
-    let recovery_warnings = finish_uninstall_with_warnings(
-        id,
-        &WriteOutcome {
-            existed_before: true,
-            path: path.to_string_lossy().into_owned(),
-            backup: None,
-            managed: None,
-            restored: Vec::new(),
-            used_move_record,
-            revision,
-            warnings: Vec::new(),
-            recovery_path: None,
-        },
-    )?;
-    warnings.extend(recovery_warnings);
-    Ok(warnings)
+    Ok(outcome)
+}
+
+pub(super) fn restore_path(
+    id: &str,
+    path: &Path,
+    format: Format,
+    managed: Option<&ManagedEntry>,
+) -> Result<Vec<String>, String> {
+    with_disconnect_read_limit(|| {
+        let outcome = restore_write(id, path, format, managed)?;
+        let mut warnings = disconnect_warnings(format, path)
+            .map_err(|error| {
+                eprintln!(
+                    "toolport: could not inspect disconnect warnings at {}: {error}",
+                    path.display()
+                )
+            })
+            .unwrap_or_default();
+        let recovery_warnings = finish_uninstall_with_warnings(id, &outcome)?;
+        warnings.extend(recovery_warnings);
+        Ok(warnings)
+    })
 }
 
 fn run(
@@ -521,6 +547,7 @@ mod tests {
             error: None,
             claude_profile: None,
             t3_code: Vec::new(),
+            shared: None,
             location_removable: false,
             location_kept_by_t3_code: false,
         };
@@ -580,6 +607,7 @@ mod tests {
             error: None,
             claude_profile: None,
             t3_code: Vec::new(),
+            shared: None,
             location_removable: false,
             location_kept_by_t3_code: false,
         };

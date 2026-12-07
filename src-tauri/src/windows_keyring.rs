@@ -1259,6 +1259,13 @@ mod backup_cleanup_tests {
     use super::*;
     /// #1450: a chunked backup missing a chunk is damage (recovery heals
     /// around it), never "unavailable", which would block Connect for good.
+    ///
+    /// The middle chunk is never written rather than written and then deleted.
+    /// Windows does not keep a delete when another process writes to Credential
+    /// Manager around it: the delete succeeds and a read right after finds
+    /// nothing, yet the credential can come back moments later. Under nextest
+    /// other test processes write constantly, so a deleted chunk sometimes
+    /// returned before the read and the backup read back whole.
     #[test]
     fn windows_backup_with_a_missing_chunk_reads_as_corrupt() {
         let _data = crate::registry::DataDirTestEnv::new("windows-missing-chunk-backup");
@@ -1278,21 +1285,28 @@ mod backup_cleanup_tests {
                 }
             }
         }
-        // Before the first write, so a failure anywhere leaves nothing behind.
-        let mut cleanup = Cleanup(vec![account(&id, "payload")]);
+        let base = account(&id, "payload");
         let value = "x".repeat(CHUNK_UTF16_UNITS * 3);
-        let written = set_secret(&id, "payload", &value);
-        if let Ok(Some(raw)) = read_entry(&account(&id, "payload")) {
-            if let Ok(Some(manifest)) = parse_manifest(&raw) {
-                cleanup.0.extend((0..manifest.count).map(|index| {
-                    chunk_account(&account(&id, "payload"), &manifest.generation, index)
-                }));
-            }
+        let chunks = split_utf16(&value);
+        assert_eq!(chunks.len(), 3);
+        let manifest = ChunkManifest {
+            generation: new_generation().unwrap(),
+            count: chunks.len(),
+            checksum: checksum(&value),
+        };
+        let accounts: Vec<String> = (0..manifest.count)
+            .map(|index| chunk_account(&base, &manifest.generation, index))
+            .collect();
+        // Before the first write, so a failure anywhere leaves nothing behind.
+        let _cleanup = Cleanup(
+            std::iter::once(base.clone())
+                .chain(accounts.clone())
+                .collect(),
+        );
+        for index in [0, 2] {
+            set_raw_account_for_test(&accounts[index], &chunks[index]).unwrap();
         }
-        written.unwrap();
-        let accounts = raw_entries_for_test(&id, "payload").unwrap();
-        assert!(accounts.len() > 2, "{accounts:?}");
-        delete_raw_account_for_test(&accounts[2]).unwrap();
+        set_raw_account_for_test(&base, &manifest_value(&manifest)).unwrap();
         assert_eq!(
             get_backup_secret_status(&id, "payload"),
             Err(super::super::BackupSecretError::Corrupt)

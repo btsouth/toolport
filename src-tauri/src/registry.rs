@@ -1488,6 +1488,10 @@ pub struct ManagedEntry {
     /// own state, never in the client's config.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub codex_settings: Vec<String>,
+    /// The config file this entry was written to. Shared files derive their
+    /// members from it; it never leaves this machine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_path: Option<String>,
     /// Fields from newer builds, preserved on every registry save.
     #[serde(flatten)]
     pub unknown_fields: serde_json::Map<String, serde_json::Value>,
@@ -1536,6 +1540,7 @@ impl ManagedEntry {
                 .map(|d| d.as_secs())
                 .unwrap_or(0),
             codex_settings: Vec::new(),
+            config_path: None,
             unknown_fields: Default::default(),
         }
     }
@@ -2182,8 +2187,13 @@ impl Registry {
             // that empties every unscoped client's catalog.
             self.active_profile_id = resolve(&active);
         }
+        // These client scopes can name built-in access without a saved profile.
+        let all_access = self.all_access_id();
+        let default_access = self.default_access_id();
         for scope in self.client_scopes.values_mut() {
-            *scope = normalize(scope);
+            if *scope != all_access && *scope != default_access {
+                *scope = normalize(scope);
+            }
         }
         for mapping in &mut self.folder_profiles {
             mapping.profile = normalize(&mapping.profile);
@@ -6589,6 +6599,7 @@ pub(crate) mod tests {
             url: None,
             updated_at: 42,
             codex_settings: Vec::new(),
+            config_path: None,
             unknown_fields: Default::default(),
         };
         r.set_client_managed_entry("claude-desktop", entry.clone());
@@ -8945,6 +8956,23 @@ pub(crate) mod tests {
                 .starts_with(INVALID_PROFILE_REF_PREFIX),
             "unknown names stay dangling instead of widening to the active profile"
         );
+    }
+
+    #[test]
+    fn normalize_preserves_current_builtin_client_scopes_only() {
+        let mut registry = Registry {
+            default_access_context_id: Some("current".into()),
+            ..Registry::default()
+        };
+        let all_access = registry.all_access_id();
+        let default_access = registry.default_access_id();
+        registry.set_client_scope("windsurf", Some(ALL_ENABLED_ACCESS));
+        registry.set_client_scope("devin-cli", Some(&default_access));
+        registry.set_client_scope("zed", Some("@all-enabled:stale"));
+        registry.normalize_profile_references();
+        assert_eq!(registry.client_scopes["windsurf"], all_access);
+        assert_eq!(registry.client_scopes["devin-cli"], default_access);
+        assert!(registry.client_scopes["zed"].starts_with(INVALID_PROFILE_REF_PREFIX));
     }
 
     #[test]

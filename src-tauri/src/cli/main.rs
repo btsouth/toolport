@@ -15,6 +15,7 @@ fn main() {
         binary: BINARY_MARKER,
         version_detail: None,
         help_footer: None,
+        update_advice: None,
     };
     std::process::exit(conduit_lib::cli::run(&host, args));
 }

@@ -114,7 +114,12 @@ export function ConnectReviewDialog({
   useEffect(() => {
     let active = true;
     const quiet = quietFirst.current && attempt === 0;
-    (quiet ? previewClientSetup(clientId, true) : previewClientSetup(clientId))
+    (profile !== undefined
+      ? previewClientSetup(clientId, quiet, profile)
+      : quiet
+        ? previewClientSetup(clientId, true)
+        : previewClientSetup(clientId)
+    )
       .then((r) => {
         if (!active) return;
         // In a batch, a review that asked to unlock and was dismissed was the run's one
@@ -135,7 +140,7 @@ export function ConnectReviewDialog({
     };
     // `noteFailure` only reads props that stay the same for this step.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [clientId, attempt]);
+  }, [clientId, profile, attempt]);
   async function connect(
     selected: string[],
     secretChoices?: Record<string, Record<string, boolean>>,
@@ -319,7 +324,10 @@ export function ConnectReviewDialog({
         value1: review.backupDir,
       })}
       notice={
-        <GatewaySettingsNotice clientName={clientName} lines={review.gatewaySettings} />
+        <>
+          {review.sharedNotice && <p>{review.sharedNotice}</p>}
+          <GatewaySettingsNotice clientName={clientName} lines={review.gatewaySettings} />
+        </>
       }
       title={t("Review and connect {value0}", { value0: clientName })}
       step={step}

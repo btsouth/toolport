@@ -128,8 +128,12 @@ struct Relay {
     to_writer: std::sync::mpsc::SyncSender<RelayMsg>,
     /// True while the reader holds bytes it has read but not yet handed on.
     busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    /// The pipe's read end, to ask how many bytes are still unread.
-    read: usize,
+    /// Set once `flush_stderr_relay` stops waiting and begins draining; stops
+    /// both relay threads so they never split the pipe or flush a held prefix.
+    discarding: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// An owned duplicate of the pipe's read end for `pipe_unread` and
+    /// `discard_relay_input`, kept independent of the reader thread's handle.
+    read: Option<std::sync::Arc<std::fs::File>>,
     /// The pipe's write end that stands in as this process's stderr handle.
     #[cfg(windows)]
     write: usize,
@@ -169,24 +173,33 @@ pub fn install_stderr_redactor() {
     // slowed the way they were before the relay existed.
     let (to_writer, from_reader) = std::sync::mpsc::sync_channel::<RelayMsg>(RELAY_QUEUE_CHUNKS);
     let busy = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let read_raw = redirect.read_raw;
+    let discarding = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let read_dup = redirect.reader.try_clone().ok().map(std::sync::Arc::new);
     let (mut reader, original) = (redirect.reader, redirect.original);
+    let writer_discarding = std::sync::Arc::clone(&discarding);
     let spawned = std::thread::Builder::new()
         .name(RELAY_THREADS[1].into())
-        .spawn(move || relay_writer(from_reader, original, done_tx));
+        .spawn(move || relay_writer(from_reader, original, done_tx, writer_discarding));
     if spawned.is_err() {
         return;
     }
     let reader_tx = to_writer.clone();
     let reader_busy = std::sync::Arc::clone(&busy);
+    let reader_discarding = std::sync::Arc::clone(&discarding);
     let spawned = std::thread::Builder::new()
         .name(RELAY_THREADS[0].into())
         .spawn(move || {
             let mut buf = vec![0u8; 8192];
             loop {
+                if reader_discarding.load(Ordering::SeqCst) {
+                    break;
+                }
                 match reader.read(&mut buf) {
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
+                        if reader_discarding.load(Ordering::SeqCst) {
+                            break;
+                        }
                         reader_busy.store(true, Ordering::SeqCst);
                         let sent = reader_tx.send(RelayMsg::Data(buf[..n].to_vec()));
                         reader_busy.store(false, Ordering::SeqCst);
@@ -202,7 +215,8 @@ pub fn install_stderr_redactor() {
             done: done_rx,
             to_writer,
             busy,
-            read: read_raw,
+            discarding,
+            read: read_dup,
             #[cfg(windows)]
             write: redirect.write,
         });
@@ -229,6 +243,7 @@ struct RelayOut {
     /// The bytes of a character not complete yet.
     partial_char: Vec<u8>,
     rotate: Rotation,
+    discarding: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// What [`RelayOut`] tracks to rotate `daemon.log` as it grows.
@@ -263,7 +278,10 @@ const REOPEN_RETRY: std::time::Duration = std::time::Duration::from_secs(1);
 const MID_LINE_ROTATE_BYTES: u64 = 2 * MAX_LOG_BYTES;
 
 impl RelayOut {
-    fn new(out: std::fs::File) -> Self {
+    fn new_with(
+        out: std::fs::File,
+        discarding: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Self {
         // A pipe or a terminal has no length; it is never rotated anyway.
         let written = out.metadata().map(|m| m.len()).unwrap_or(0);
         Self {
@@ -276,7 +294,16 @@ impl RelayOut {
                 retry_at: 0,
                 reopen_at: None,
             },
+            discarding,
         }
+    }
+
+    #[cfg(test)]
+    fn new(out: std::fs::File) -> Self {
+        Self::new_with(
+            out,
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        )
     }
 
     /// A relay into `dir`'s `daemon.log` (already opened as `out`).
@@ -331,6 +358,9 @@ impl RelayOut {
     /// last `\n` are written, the log rotated if due, and the rest written to
     /// the new file. A line that runs on past [`MID_LINE_ROTATE_BYTES`] is cut.
     fn write(&mut self, bytes: &[u8]) {
+        if self.discarding.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
         let ends = bytes.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
         let (lines, rest) = bytes.split_at(ends);
         if !lines.is_empty() {
@@ -501,9 +531,16 @@ fn relay_writer(
     from_reader: std::sync::mpsc::Receiver<RelayMsg>,
     out: std::fs::File,
     done: std::sync::mpsc::Sender<()>,
+    discarding: std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) {
-    let mut out = RelayOut::new(out);
+    let mut out = RelayOut::new_with(out, std::sync::Arc::clone(&discarding));
     for msg in from_reader {
+        if discarding.load(std::sync::atomic::Ordering::SeqCst) {
+            if let RelayMsg::Sync(ack) = msg {
+                let _ = ack.send(());
+            }
+            break;
+        }
         match msg {
             RelayMsg::Data(bytes) => {
                 out.data(&bytes);
@@ -515,7 +552,9 @@ fn relay_writer(
             }
         }
     }
-    out.drain();
+    if !discarding.load(std::sync::atomic::Ordering::SeqCst) {
+        out.drain();
+    }
     let _ = done.send(());
 }
 
@@ -532,9 +571,13 @@ pub fn sync_stderr_relay(budget: std::time::Duration) {
         return;
     }
     let Some((to_writer, busy, read)) = STDERR_RELAY.try_lock().ok().and_then(|guard| {
-        guard
-            .as_ref()
-            .map(|r| (r.to_writer.clone(), std::sync::Arc::clone(&r.busy), r.read))
+        guard.as_ref().map(|r| {
+            (
+                r.to_writer.clone(),
+                std::sync::Arc::clone(&r.busy),
+                r.read.clone(),
+            )
+        })
     }) else {
         return;
     };
@@ -561,9 +604,9 @@ pub fn sync_stderr_relay(budget: std::time::Duration) {
     // Wait until the reader has taken every written byte out of the pipe and
     // handed it on; then the sync request queues behind all of it.
     while std::time::Instant::now() < deadline {
-        if pipe_unread(read) == 0 && !busy.load(Ordering::SeqCst) {
+        if pipe_unread(read.as_deref()) == 0 && !busy.load(Ordering::SeqCst) {
             std::thread::sleep(SYNC_QUIET);
-            if pipe_unread(read) == 0 && !busy.load(Ordering::SeqCst) {
+            if pipe_unread(read.as_deref()) == 0 && !busy.load(Ordering::SeqCst) {
                 break;
             }
         }
@@ -602,10 +645,14 @@ const SYNC_QUIET: std::time::Duration = std::time::Duration::from_millis(2);
 const SYNC_QUIET: std::time::Duration = std::time::Duration::from_millis(20);
 
 #[cfg(unix)]
-fn pipe_unread(read: usize) -> usize {
+fn pipe_unread(read: Option<&std::fs::File>) -> usize {
+    use std::os::fd::AsRawFd as _;
+    let Some(file) = read else {
+        return 0;
+    };
     let mut n: libc::c_int = 0;
-    // SAFETY: FIONREAD on the relay's own pipe fd, which the reader keeps open.
-    let ok = unsafe { libc::ioctl(read as libc::c_int, libc::FIONREAD, &mut n) } == 0;
+    // SAFETY: FIONREAD on our owned duplicate of the relay pipe's read fd.
+    let ok = unsafe { libc::ioctl(file.as_raw_fd(), libc::FIONREAD, &mut n) } == 0;
     if ok {
         n.max(0) as usize
     } else {
@@ -617,12 +664,12 @@ fn pipe_unread(read: usize) -> usize {
 /// `ReadFile` on the same pipe, so it cannot be asked. The reader takes bytes
 /// as soon as they are written; [`SYNC_QUIET`] gives it the time to.
 #[cfg(windows)]
-fn pipe_unread(_read: usize) -> usize {
+fn pipe_unread(_read: Option<&std::fs::File>) -> usize {
     0
 }
 
 #[cfg(not(any(unix, windows)))]
-fn pipe_unread(_read: usize) -> usize {
+fn pipe_unread(_read: Option<&std::fs::File>) -> usize {
     0
 }
 
@@ -718,7 +765,6 @@ fn install_exit_signal_flush() {}
 struct Redirect {
     reader: std::fs::File,
     original: std::fs::File,
-    read_raw: usize,
     #[cfg(windows)]
     write: usize,
 }
@@ -749,7 +795,6 @@ fn redirect_stderr() -> Option<Redirect> {
         Some(Redirect {
             reader: std::fs::File::from_raw_fd(fds[0]),
             original: std::fs::File::from_raw_fd(original),
-            read_raw: fds[0] as usize,
         })
     }
 }
@@ -860,7 +905,6 @@ fn redirect_stderr() -> Option<Redirect> {
         Some(Redirect {
             reader: std::fs::File::from_raw_handle(read as _),
             original: std::fs::File::from_raw_handle(kept as _),
-            read_raw: read as usize,
             write: write as usize,
         })
     }
@@ -872,9 +916,13 @@ fn redirect_stderr() -> Option<Redirect> {
 }
 
 /// Point stderr somewhere harmless and close this process's write end of the
-/// relay pipe, so the relay reads end-of-file once every writer is done.
+/// relay pipe, so the relay reads end-of-file once every writer is done. True
+/// once that is done.
+///
+/// Unix: `dup2` does not wait for a write running on fd 2, so this cannot
+/// block and needs no budget.
 #[cfg(unix)]
-fn release_stderr(_relay: &Relay) {
+fn release_stderr(_relay: &Relay, _budget: std::time::Duration) -> bool {
     // SAFETY: swaps fd 2 for /dev/null, closing this process's pipe write end.
     unsafe {
         let null = libc::open(c"/dev/null".as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);
@@ -883,29 +931,46 @@ fn release_stderr(_relay: &Relay) {
             libc::close(null);
         }
     }
+    true
 }
 
+/// Windows: flushing the C streams and repointing the CRT's fd 2 take the
+/// locks a native thread holds while its C write to stderr is blocked (the
+/// relay stalled on a destination nobody reads). So the release runs on its
+/// own thread and is waited for only within `budget`; past it, exit goes on
+/// and the stalled thread ends with the process.
 #[cfg(windows)]
-fn release_stderr(relay: &Relay) {
+fn release_stderr(relay: &Relay, budget: std::time::Duration) -> bool {
     use std::os::windows::io::IntoRawHandle as _;
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Console::{SetStdHandle, STD_ERROR_HANDLE};
-    // SAFETY: the NUL handle is leaked on purpose: it stays this process's stderr
-    // until exit. The write end was ours alone once stderr no longer names it;
-    // the CRT's fd 2 duplicate is replaced (and so closed) by a NUL duplicate.
-    unsafe {
-        crt_flush();
-        if let Ok(null) = std::fs::OpenOptions::new().write(true).open("NUL") {
-            let null = null.into_raw_handle();
-            crt_point_fd2(null as _);
-            SetStdHandle(STD_ERROR_HANDLE, null as _);
-        }
-        CloseHandle(relay.write as _);
-    }
+    let write = relay.write;
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let spawned = std::thread::Builder::new()
+        .name("toolport-stderr-release".into())
+        .spawn(move || {
+            // SAFETY: the NUL handle is leaked on purpose: it stays this
+            // process's stderr until exit. The write end was ours alone once
+            // stderr no longer names it; the CRT's fd 2 duplicate is replaced
+            // (and so closed) by a NUL duplicate.
+            unsafe {
+                crt_flush();
+                if let Ok(null) = std::fs::OpenOptions::new().write(true).open("NUL") {
+                    let null = null.into_raw_handle();
+                    crt_point_fd2(null as _);
+                    SetStdHandle(STD_ERROR_HANDLE, null as _);
+                }
+                CloseHandle(write as _);
+            }
+            let _ = done_tx.send(());
+        });
+    spawned.is_ok() && done_rx.recv_timeout(budget).is_ok()
 }
 
 #[cfg(not(any(unix, windows)))]
-fn release_stderr(_relay: &Relay) {}
+fn release_stderr(_relay: &Relay, _budget: std::time::Duration) -> bool {
+    true
+}
 
 /// Drain the stderr relay before an explicit exit, so the last lines (a fatal
 /// error, a panic report) are not lost with the process. Bounded: a child still
@@ -920,11 +985,52 @@ pub fn flush_stderr_relay(budget: std::time::Duration) {
     else {
         return;
     };
-    release_stderr(&relay);
+    let released = release_stderr(&relay, budget.saturating_sub(started.elapsed()));
     drop(relay.to_writer);
-    let _ = relay
-        .done
-        .recv_timeout(budget.saturating_sub(started.elapsed()));
+    // Unreleased, the relay never reads end-of-file, so there is nothing to
+    // wait for.
+    let drained = released
+        && relay
+            .done
+            .recv_timeout(budget.saturating_sub(started.elapsed()))
+            .is_ok();
+    if !drained {
+        // The destination has stalled. A thread blocked writing into the
+        // relay holds its C stream's lock, and exit flushes every C stream
+        // under that lock (glibc's `exit`, the Windows C runtime's flush in
+        // the release). Emptying the pipe lets that write finish and the
+        // Set `discarding` before draining so the reader and writer cannot
+        // split a secret across the drain boundary or flush a held prefix in
+        // the clear, then empty the pipe so the blocked writer finishes and
+        // releases its lock.
+        relay
+            .discarding
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        discard_relay_input(relay.read);
+    }
+}
+
+/// Read and drop whatever reaches the relay pipe from now on, on a thread of
+/// its own using the relay's owned duplicate of the read end so it stays valid
+/// regardless of the reader thread's lifecycle.
+fn discard_relay_input(read: Option<std::sync::Arc<std::fs::File>>) {
+    use std::io::Read as _;
+    let Some(own) = read else {
+        return;
+    };
+    let _ = std::thread::Builder::new()
+        .name("toolport-stderr-drain".into())
+        .spawn(move || {
+            let mut buf = vec![0u8; 64 * 1024];
+            loop {
+                match (&*own).read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(_) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(_) => break,
+                }
+            }
+        });
 }
 
 /// Record every panic, on any thread, with its message and location, then run
@@ -2026,6 +2132,294 @@ mod tests {
         assert!(stdout.contains("swapped-while-held=false"), "{stdout}");
         assert!(stdout.contains("swapped-after=true"), "{stdout}");
         assert!(text.contains("relayed after release\n"), "{text}");
+    }
+
+    /// Write to stderr through C stdio until the write blocks, holding that
+    /// stream's lock from then on: a native library stuck in a C write.
+    /// Exit flushes every C stream under its lock (glibc's `exit`, the
+    /// Windows C runtime's flush), so it waits on this one.
+    #[cfg(unix)]
+    fn c_stderr_flood() {
+        let line = [b'c'; 4096];
+        // SAFETY: a stream of its own over fd 2, unbuffered, written from a
+        // live buffer; it is never closed.
+        unsafe {
+            let stream = libc::fdopen(libc::dup(2), c"w".as_ptr());
+            assert!(!stream.is_null());
+            libc::setvbuf(stream, std::ptr::null_mut(), libc::_IONBF, 0);
+            for _ in 0..FLOOD_LINES {
+                libc::fwrite(line.as_ptr().cast(), 1, line.len(), stream);
+            }
+        }
+    }
+
+    /// 4 MiB per writer: far past the relay's queue and both pipes, so each
+    /// writer blocks; and finite, so one that is let go finishes, as a real
+    /// writer does.
+    const FLOOD_LINES: usize = 1024;
+
+    /// The same through the C runtime's own stderr stream.
+    #[cfg(windows)]
+    fn c_stderr_flood() {
+        extern "C" {
+            fn __acrt_iob_func(index: u32) -> *mut std::ffi::c_void;
+            fn fwrite(
+                buffer: *const std::ffi::c_void,
+                size: usize,
+                count: usize,
+                stream: *mut std::ffi::c_void,
+            ) -> usize;
+        }
+        let line = [b'c'; 4096];
+        // SAFETY: the CRT's stderr stream, written from a live buffer.
+        unsafe {
+            let stream = __acrt_iob_func(2);
+            for _ in 0..FLOOD_LINES {
+                fwrite(line.as_ptr().cast(), 1, line.len(), stream);
+            }
+        }
+    }
+
+    /// Child half of the stalled-exit test: the relay is running and stderr's
+    /// destination is a pipe nobody reads, so a Rust writer and a C writer are
+    /// both stuck, holding their locks, when the process exits.
+    #[test]
+    fn stderr_stalled_exit_child() {
+        let Some(secret) = std::env::var_os("TOOLPORT_STDERR_STALLED_CHILD") else {
+            return;
+        };
+        let secret = secret.to_string_lossy().to_string();
+        let _ = install_stderr_redaction();
+        crate::secret_redact::register("stalled-server", "STALLED_TOKEN", &secret);
+        let state = stderr_redaction_state();
+        println!("state={state:?}");
+        assert_eq!(state, StderrRedaction::Relayed);
+        std::thread::spawn(|| {
+            let line = "r".repeat(4095);
+            for _ in 0..FLOOD_LINES {
+                eprintln!("{line}");
+            }
+        });
+        std::thread::spawn(c_stderr_flood);
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let started = std::time::Instant::now();
+        flush_stderr_relay(std::time::Duration::from_millis(500));
+        println!("flushed-ms={}", started.elapsed().as_millis());
+        // How every explicit exit ends (`telemetry::exit_with`).
+        std::process::exit(0);
+    }
+
+    /// Failure mode: with stderr's destination stalled (a client that stopped
+    /// reading it), exit waited on a C writer stuck behind it and never came:
+    /// glibc's `exit` and the Windows C runtime's flush both take the lock that
+    /// writer holds through its blocked write.
+    #[test]
+    fn exit_is_bounded_while_stderr_is_stalled() {
+        use std::io::Read as _;
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "daemon_log::tests::stderr_stalled_exit_child",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(
+                "TOOLPORT_STDERR_STALLED_CHILD",
+                "stalled-canary-2Wp6-SECRET",
+            )
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        // Held open and never read, so the relay's destination fills and stalls.
+        let stalled = child.stderr.take();
+        // A hang never ends; this only absorbs a slow start on a loaded runner.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break Some(status);
+            }
+            if std::time::Instant::now() > deadline {
+                break None;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        };
+        if status.is_none() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        let mut stdout = String::new();
+        let _ = child.stdout.take().unwrap().read_to_string(&mut stdout);
+        drop(stalled);
+        assert!(stdout.contains("state=Relayed"), "{stdout}");
+        assert!(
+            status.is_some_and(|status| status.success()),
+            "the child did not exit: {stdout}"
+        );
+        let flushed: u128 = stdout
+            .lines()
+            .find_map(|line| line.strip_prefix("flushed-ms="))
+            .and_then(|ms| ms.trim().parse().ok())
+            .unwrap_or_else(|| panic!("{stdout}"));
+        assert!(flushed < 2_000, "the flush took {flushed} ms: {stdout}");
+    }
+
+    /// Setting `discarding` before starting the drain stops `relay_writer` from
+    /// flushing a held secret prefix in the clear or writing chunks sent right
+    /// before the reader stops.
+    #[test]
+    fn discarding_drops_held_secret_prefix_and_later_chunks() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let _lock = crate::registry::data_dir_test_lock();
+        let dir = scratch("discard-held-prefix");
+        let _data = crate::registry::DataDirOverride::set(&dir);
+        let log = log_path(&dir);
+        let secret = "sk-DiscardSplitSecret99";
+        crate::secret_redact::register("discard-srv", "DISCARD_TOK", secret);
+        let discarding = std::sync::Arc::new(AtomicBool::new(false));
+        let (tx, rx) = std::sync::mpsc::sync_channel::<RelayMsg>(8);
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let file = crate::registry::open_append_private(&log).unwrap();
+        let writer_discarding = std::sync::Arc::clone(&discarding);
+        let handle = std::thread::spawn(move || {
+            relay_writer(rx, file, done_tx, writer_discarding);
+        });
+
+        tx.send(RelayMsg::Data(b"before\nlead sk-Discard".to_vec()))
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            let current = std::fs::read_to_string(&log).unwrap_or_default();
+            if current.contains("before\nlead ") {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(
+            std::fs::read_to_string(&log)
+                .unwrap_or_default()
+                .contains("before\nlead "),
+            "relay_writer should flush text before the held prefix"
+        );
+
+        discarding.store(true, Ordering::SeqCst);
+        tx.send(RelayMsg::Data(b"SplitSecret99\nfollowing line\n".to_vec()))
+            .unwrap();
+        drop(tx);
+        done_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        handle.join().unwrap();
+
+        let text = std::fs::read_to_string(&log).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(text, "before\nlead ");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stderr_healthy_flush_child() {
+        if std::env::var_os("TOOLPORT_HEALTHY_FLUSH_CHILD").is_none() {
+            return;
+        }
+        let discarding = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (tx, rx) = std::sync::mpsc::sync_channel::<RelayMsg>(4);
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for msg in rx {
+                if let RelayMsg::Sync(ack) = msg {
+                    let _ = ack.send(());
+                }
+            }
+            let _ = done_tx.send(());
+        });
+        *STDERR_RELAY
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Relay {
+            done: done_rx,
+            to_writer: tx,
+            busy: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            discarding: std::sync::Arc::clone(&discarding),
+            read: None,
+        });
+        flush_stderr_relay(std::time::Duration::from_secs(5));
+        assert!(
+            !discarding.load(std::sync::atomic::Ordering::SeqCst),
+            "healthy flush must wait for the relay to drain rather than discarding"
+        );
+    }
+
+    /// Pin Unix `release_stderr`: a healthy flush must wait for the relay's
+    /// drain rather than falling through to `discarding`.
+    #[cfg(unix)]
+    #[test]
+    fn healthy_flush_waits_for_relay_before_exit() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "daemon_log::tests::stderr_healthy_flush_child",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("TOOLPORT_HEALTHY_FLUSH_CHILD", "1")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "stdout={}\nstderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stderr_stalled_flush_flag_child() {
+        if std::env::var_os("TOOLPORT_STALLED_FLUSH_FLAG_CHILD").is_none() {
+            return;
+        }
+        let discarding = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (tx, _rx) = std::sync::mpsc::sync_channel::<RelayMsg>(4);
+        let (_done_tx, done_rx) = std::sync::mpsc::channel();
+        *STDERR_RELAY
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Relay {
+            done: done_rx,
+            to_writer: tx,
+            busy: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            discarding: std::sync::Arc::clone(&discarding),
+            read: None,
+        });
+        flush_stderr_relay(std::time::Duration::from_millis(20));
+        assert!(
+            discarding.load(std::sync::atomic::Ordering::SeqCst),
+            "timed-out flush must set discarding before draining"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stalled_flush_sets_discarding_flag() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "daemon_log::tests::stderr_stalled_flush_flag_child",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("TOOLPORT_STALLED_FLUSH_FLAG_CHILD", "1")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "stdout={}\nstderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 
     /// Failure mode: every process that wants redaction starts the relay (two

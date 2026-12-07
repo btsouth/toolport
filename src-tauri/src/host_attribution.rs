@@ -15,13 +15,16 @@
 //!   gateway they start inherits it. With T3 Code's own process among the gateway's
 //!   ancestors, that names the thread too. The same holds for anything else running in a
 //!   T3 Code thread's process tree with that variable, which is where it runs.
-//! * Codex strips the environment it gives MCP servers (it keeps an allow-list such as
-//!   `HOME` and `PATH`), so a Codex gateway has neither. T3 Code starts `codex app-server`
-//!   itself, so the gateway's parent is `codex` and its grandparent is T3 Code's own
-//!   process (or npm's Node launcher, then T3 Code). That says "via T3 Code" but not which thread: one app-server serves many
-//!   threads, T3 Code puts the thread id only in Codex's shell environment, and the
-//!   `threadId` Codex sends in tool call `_meta` is Codex's own id, not T3 Code's.
-//! * OpenCode is the same: T3 Code starts one `opencode serve` per instance, which serves
+//! * Codex strips most environment variables it gives MCP servers (it keeps an allow-list
+//!   such as `HOME` and `PATH`), so without an explicit server override a Codex gateway
+//!   has neither. Current T3 Code injects `T3CODE_THREAD_ID` per thread into each stdio
+//!   server's Codex env config (except dotted server names or resumes without a cwd),
+//!   which the first rule picks up. Otherwise T3 Code starts `codex app-server` itself,
+//!   so the gateway's parent is `codex` and its grandparent is T3 Code's own process (or
+//!   npm's Node launcher, then T3 Code). That fallback says "via T3 Code" without a
+//!   thread; the `threadId` Codex sends in tool call `_meta` is Codex's own id, not
+//!   T3 Code's.
+//! * Like Codex's fallback: T3 Code starts one `opencode serve` per instance, which serves
 //!   every thread of it and starts MCP servers as its own children. Antigravity's `agy acp`
 //!   (installed as `agy` or `antigravity`) starts them as its children too; when T3 Code
 //!   passes it the thread, the first rule names it.
@@ -100,9 +103,10 @@ pub fn is_t3_code_process_on(name: &str, os: Os) -> bool {
     }
 }
 
-/// Providers T3 Code starts itself whose MCP servers may not get its thread: one process
-/// serves many threads (Codex's `app-server`, OpenCode's `serve`), or T3 Code gives it a
-/// filtered environment (Antigravity's `agy acp`).
+/// Providers T3 Code starts itself whose MCP servers may lack its thread: one process
+/// serves many threads (Codex's `app-server` when no per-thread env override was passed,
+/// OpenCode's `serve`), or T3 Code gives it a filtered environment (Antigravity's
+/// `agy acp`).
 const PROVIDER_STEMS: [&str; 4] = ["codex", "opencode", "agy", "antigravity"];
 
 fn stem(name: &str) -> String {
@@ -412,6 +416,20 @@ mod tests {
         )
         .unwrap();
         assert_eq!(host.thread.as_deref(), Some("thread:0f8e2c1a-9b7d"));
+        // Codex stdio MCP servers receive T3CODE_THREAD_ID per thread from T3 Code.
+        for chain in [
+            vec!["codex".into(), "t3code".into()],
+            vec!["codex".into(), "node".into(), "t3code".into()],
+        ] {
+            let codex = detect_with(
+                env(&[("T3CODE_THREAD_ID", "thread:codex-9b7d")]),
+                || true,
+                || chain,
+            )
+            .unwrap();
+            assert_eq!(codex.host, T3_CODE);
+            assert_eq!(codex.thread.as_deref(), Some("thread:codex-9b7d"));
+        }
         // An invalid thread id is not a signal at all.
         assert_eq!(
             detect_with(

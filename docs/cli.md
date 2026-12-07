@@ -44,7 +44,10 @@ Checks every agent on this machine and prints one screen:
 - **Plaintext secrets on disk**: the agent, file, server and setting name of every
   credential stored in plain text: env vars, the `Authorization` header, secrets in a
   URL, and secret arguments. Values are never printed. References such as
-  `${GITHUB_TOKEN}` or `{env:X}` are not counted.
+  `${GITHUB_TOKEN}` or `{env:X}` are not counted. The project folder's `.mcp.json`,
+  `.cursor/mcp.json` and `.vscode/mcp.json` are checked the same way. `toolport fix`
+  doesn't edit those files, so replace the value with an env var reference there and
+  rotate the key if the file was ever committed.
 - **MCP drift**: servers configured separately in several agents (duplicates), and
   servers with the same name but a different command, arguments or URL (conflicts).
 - **Skills and rules**: broken skill links, Codex entries that turn off a missing skill,
@@ -256,9 +259,18 @@ names and paths, never secret values.
 | `TOOLPORT_DATA_DIR`               | Toolport's data folder (registry, activity log, backups) |
 | `TOOLPORT_CACHE_DIR`              | Where `usage` keeps its transcript summaries             |
 | `TOOLPORT_CLI_BIN`                | The binary the npm launcher runs                         |
+| `TOOLPORT_NO_UPDATE_CHECK`        | Any non-empty value turns off the update check           |
 | `CLAUDE_CONFIG_DIR`, `CODEX_HOME` | Agent folders, as the agents themselves read them        |
 
 ## Privacy
 
-Every command reads local files only. `import` fetches a setup only when you give it a
-Toolport share link. Nothing the CLI prints or writes contains a secret value.
+Every command reads local files only, with two exceptions. `import` fetches a setup only
+when you give it a Toolport share link. `toolport` and `toolport scan`, run in a terminal
+outside CI, read the latest version from Toolport's release manifest on GitHub at most
+once a day, sending only a `toolport/<version>` user agent, and print one line on stderr
+when a newer release exists. The answer is cached in the data folder, and
+`TOOLPORT_NO_UPDATE_CHECK=1` turns the check off. Nothing the CLI prints or writes
+contains a secret value.
+
+The first such scan also prints one line asking for a GitHub star. It is shown once per
+data folder, contacts nothing, and the same variable turns it off.

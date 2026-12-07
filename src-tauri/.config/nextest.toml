@@ -46,6 +46,14 @@ platform = 'cfg(target_os = "windows")'
 filter = "binary_id(conduit) and test(=clients::backup_storage::tests::platform_native_backup_vault_round_trip)"
 test-group = "windows-credential-manager"
 
+# The backup cleanup cases write and delete real credentials too. A delete is not
+# reliable while another process writes, so they run one at a time with the
+# other Credential Manager cases.
+[[profile.default.overrides]]
+platform = 'cfg(target_os = "windows")'
+filter = "binary_id(conduit) and test(/^secrets::platform::backup_cleanup_tests::/)"
+test-group = "windows-credential-manager"
+
 [[profile.default.overrides]]
 filter = "binary_id(conduit::one_gateway_conformance)"
 test-group = "one-gateway-conformance"

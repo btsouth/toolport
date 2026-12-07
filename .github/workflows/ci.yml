@@ -439,6 +439,11 @@ jobs:
           # Cargo target folder above its own test binary.
           cargo build --manifest-path src-tauri/Cargo.toml --no-default-features \
             --features gtk-desktop,test-support --bin mock-mcp-server
+          xvfb-run -a dbus-run-session -- cargo test \
+            --manifest-path src-tauri/Cargo.toml --no-default-features \
+            --features gtk-desktop,test-support --lib \
+            linux_native::details::tests::shared_client_details_track_carrier_access_and_translate_disconnect \
+            -- --exact
           # Resolve the compiled lib test binary once instead of re-invoking
           # Cargo 38 times, and run isolated Xvfb+D-Bus processes in parallel
           # with disjoint display numbers so xvfb-run never races on :99.
@@ -451,6 +456,7 @@ jobs:
             teams::tests::member_review_native_keeps_remaining_decisions_open
             teams::tests::share_preview_explains_each_selection_and_its_route
             tests::editor_validation_clears_feedback_and_keeps_test_result_outside_scroll
+            tests::removing_a_saved_bearer_clears_it_from_the_keychain
             tests::a_refused_paste_leaves_the_form_and_shows_only_the_refusal
             tests::closed_server_editors_are_freed
             teams::tests::share_preview_widgets_show_allowlisted_definitions
@@ -710,10 +716,10 @@ jobs:
           --test chaos_faulty_servers --test chaos_process_kill --test chaos_registry
 
   cross-platform-rust:
-    # Waits for the cheap Linux gates so a push that fails them never takes a
-    # macOS or Windows runner. The matrix comes from ci-policy.mjs headlessMatrix:
-    # drafts get the two Linux entries only.
-    needs: [changes, frontend, clippy, rustfmt]
+    # Start as soon as check selection finishes so the macOS/Windows test leg is
+    # not delayed behind frontend/clippy. Those checks still gate merge-gate.
+    # The matrix comes from ci-policy.mjs headlessMatrix: drafts get Linux only.
+    needs: [changes]
     if: needs.changes.outputs.rust == 'true'
     name: Headless Rust tests (${{ matrix.os }}, ${{ matrix.group }})
     # Hang backstops, not targets. Linux and Windows run core and integration
@@ -748,6 +754,7 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 24
+          cache: npm
 
       # The signature tests compile their output with the repository's tsc and
       # fail in CI when it is missing.

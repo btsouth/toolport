@@ -1674,7 +1674,7 @@ fn apply_up(ctx: &Ctx, manifest: &Manifest, project: &Path, report: &mut UpRepor
                 if !report.gateway_available {
                     continue;
                 }
-                match crate::clients::install_gateway(&agent_id, None) {
+                match crate::registry_controller::connect_client_stdio(&agent_id, None, false) {
                     Ok(_) => report
                         .applied
                         .push(format!("connected {agent} to the gateway")),
@@ -1933,7 +1933,10 @@ pub fn up_command(ctx: &Ctx, args: &Args) -> Result<i32, CliError> {
         e
     })?;
     let project_str = project.to_string_lossy().into_owned();
-    let snapshot = Snapshot::read(Some(&project_str));
+    let mut snapshot = Snapshot::read(Some(&project_str));
+    if let Ok(registry) = crate::registry::load() {
+        crate::clients::apply_entry_states(&mut snapshot.clients, &registry.client_managed_entries);
+    }
     let wanted = args.list("agents");
     let mut report = UpReport {
         file: format::home_relative(&file),
@@ -2010,6 +2013,71 @@ pub fn up_command(ctx: &Ctx, args: &Args) -> Result<i32, CliError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn manifest_connect_joins_supported_clients_and_refuses_other_shared_writers() {
+        crate::secrets::tests::with_isolated_vault(|| {
+            let _env = crate::clients::env_test_lock();
+            let project = crate::registry::conduit_dir().unwrap();
+            let _home = crate::clients::TestHome::set(&project);
+            let _xdg = crate::clients::EnvRestore::set("XDG_CONFIG_HOME", &project);
+            let path = PathBuf::from(
+                crate::clients::detect_client("windsurf")
+                    .unwrap()
+                    .config_path,
+            );
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(
+                &path,
+                r#"{"mcpServers": {"native": {"command": "native"}}}"#,
+            )
+            .unwrap();
+            let _cline = crate::clients::EnvRestore::set("CLINE_MCP_SETTINGS_PATH", &path);
+            let manifest = load("version = 1\nname = \"demo\"\n").unwrap();
+            let ctx = Ctx {
+                json: false,
+                style: super::super::format::Style::plain(),
+                project: Some(project.clone()),
+                interactive: false,
+            };
+            let connect = |id: &str| {
+                let mut report = UpReport {
+                    gateway_available: true,
+                    steps: vec![Step::Connect {
+                        agent_id: id.into(),
+                        agent: id.into(),
+                    }],
+                    ..UpReport::default()
+                };
+                apply_up(&ctx, &manifest, &project, &mut report);
+                report
+            };
+
+            assert_eq!(connect("windsurf").applied.len(), 1);
+            let before = std::fs::read(&path).unwrap();
+            let joined = connect("devin-cli");
+            assert!(joined.failed.is_empty(), "{:?}", joined.failed);
+            assert_eq!(joined.applied.len(), 1);
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+            let rejected = connect("cline");
+            assert!(rejected.applied.is_empty());
+            assert_eq!(rejected.failed.len(), 1);
+            assert!(
+                rejected.failed[0].contains("already uses"),
+                "{:?}",
+                rejected.failed
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+            let records = crate::registry::load().unwrap().client_managed_entries;
+            let mut clients = [crate::clients::detect_client("devin-cli").unwrap()];
+            crate::clients::apply_entry_states(&mut clients, &records);
+            assert!(clients[0]
+                .shared
+                .as_ref()
+                .is_some_and(|shared| shared.joined));
+            assert!(!records.contains_key("cline"));
+        });
+    }
 
     const GOOD: &str = r#"
 version = 1

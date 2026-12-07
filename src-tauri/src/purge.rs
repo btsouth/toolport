@@ -887,6 +887,8 @@ const DATA_FILES: &[&str] = &[
     "rate_limit_counters.json",
     "downstream_backoff.json",
     "team-sync-status.json",
+    "update-check.json",
+    "star-asked",
     "http-bridge-update-resume.json",
     "gtk-security-dismissed.json",
     "gtk-window-state.json",
