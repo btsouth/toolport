@@ -25,8 +25,8 @@ download the prebuilt binary or build it from source.
 
 ### Prebuilt binary (x86_64)
 
-Releases after v2.4.6 include `toolport-gateway-linux-x86_64.tar.gz`, the same
-build as the Docker image. It needs glibc 2.35 or newer (Ubuntu 22.04, Debian 12,
+Releases after v2.4.6 include `toolport-gateway-linux-x86_64.tar.gz`, built
+the same way as the Docker image's gateway. It needs glibc 2.35 or newer (Ubuntu 22.04, Debian 12,
 Fedora 36 or later; not RHEL 9) and the D-Bus client library, which minimal
 images often leave out (`libdbus-1-3` on Debian/Ubuntu, `dbus-libs` on Fedora).
 It does not link OpenSSL.
