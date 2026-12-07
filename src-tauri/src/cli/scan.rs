@@ -451,6 +451,25 @@ fn headers(definition: Option<&serde_json::Value>) -> impl Iterator<Item = (&Str
         .filter_map(|(k, v)| Some((k, v.as_str()?)))
 }
 
+/// The credential in a header value: for `Authorization`, what follows the scheme word.
+/// Empty when the header holds only a scheme, so a placeholder check sees nothing there.
+fn header_credential<'a>(key: &str, value: &'a str) -> &'a str {
+    let value = value.trim();
+    if !key.eq_ignore_ascii_case("authorization") {
+        return value;
+    }
+    match value.split_once(char::is_whitespace) {
+        Some((_, rest)) => rest.trim(),
+        None if ["bearer", "basic", "token"]
+            .iter()
+            .any(|scheme| value.eq_ignore_ascii_case(scheme)) =>
+        {
+            ""
+        }
+        None => value,
+    }
+}
+
 /// Plaintext credentials in one server definition, reported as copies of `base` with the
 /// kind and setting filled in.
 fn credentials_in(
@@ -479,7 +498,10 @@ fn credentials_in(
                 .into_iter()
                 .collect();
             for (key, value) in headers(definition) {
-                if !is_reference(value) && reportable(key, Some(value)) {
+                if crate::import_credentials::provided(header_credential(key, value))
+                    && !is_reference(value)
+                    && reportable(key, Some(value))
+                {
                     let setting = if key.eq_ignore_ascii_case("authorization") {
                         "Authorization".into()
                     } else {
@@ -825,12 +847,23 @@ pub fn budget(inv: &crate::skills::Inventory) -> Vec<BudgetRow> {
     rows
 }
 
+/// A regular file's text, or `None` when it is larger than the cap. A device or pipe
+/// (a project `.mcp.json` can be a link to one) reports no size and never ends, so only
+/// regular files are opened and the read itself is bounded.
 fn read_capped(path: &Path) -> Option<String> {
+    use std::io::Read as _;
+    const CAP: u64 = 2 * 1024 * 1024;
     let meta = std::fs::metadata(path).ok()?;
-    if meta.len() > 2 * 1024 * 1024 {
+    if !meta.is_file() || meta.len() > CAP {
         return None;
     }
-    std::fs::read_to_string(path).ok()
+    let mut text = String::new();
+    let read = std::fs::File::open(path)
+        .ok()?
+        .take(CAP + 1)
+        .read_to_string(&mut text)
+        .ok()?;
+    (read as u64 <= CAP).then_some(text)
 }
 
 fn next_steps(report: &ScanReport) -> Vec<String> {
@@ -1499,6 +1532,50 @@ pub(crate) mod tests {
             assert!(!out.contains("ghp_") && !out.contains("lin_api") && !out.contains("dXNlcj"));
             assert!(!out.contains("engineering"));
         }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn placeholder_and_empty_project_headers_are_not_secrets() {
+        let dir = scratch("placeholders");
+        std::fs::write(
+            dir.join(".mcp.json"),
+            format!(
+                r#"{{"mcpServers":{{
+                "docs":{{"url":"https://a.example/mcp","headers":{{"x-ref-api-key":"YOUR_API_KEY"}}}},
+                "empty":{{"url":"https://b.example/mcp","headers":{{"Authorization":""}}}},
+                "scheme":{{"url":"https://c.example/mcp","headers":{{"Authorization":"Bearer","X-Team":"eng"}}}},
+                "bearer":{{"url":"https://d.example/mcp","headers":{{"Authorization":"Bearer <your-token>","X-Team":"eng"}}}},
+                "angle":{{"url":"https://e.example/mcp","headers":{{"X-API-Key":"<your-api-key>","X-Team":"eng"}}}},
+                "real":{{"url":"https://f.example/mcp","headers":{{"X-API-Key":"{TOKEN}","X-Team":"eng"}}}}}}}}"#
+            ),
+        )
+        .unwrap();
+        let report = collect(&empty_snapshot(), Some(&dir), false);
+        let shape: Vec<_> = report
+            .secrets
+            .iter()
+            .map(|s| (s.server.as_str(), s.setting.as_str()))
+            .collect();
+        assert_eq!(shape, vec![("real", "X-API-Key")]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_project_file_that_is_a_device_or_too_large_is_skipped() {
+        let dir = scratch("device");
+        std::os::unix::fs::symlink("/dev/zero", dir.join(".mcp.json")).unwrap();
+        // One byte over the cap, with a real token inside: skipped, not read in part.
+        let big = format!(
+            r#"{{"servers":{{"s":{{"command":"npx","env":{{"GITHUB_TOKEN":"{TOKEN}"}}}}}},"pad":"{}"}}"#,
+            "x".repeat(2 * 1024 * 1024)
+        );
+        std::fs::write(dir.join(".vscode/mcp.json"), big).unwrap();
+        let report = collect(&empty_snapshot(), Some(&dir), false);
+        assert!(report.secrets.is_empty());
+        assert_eq!(read_capped(&dir.join(".mcp.json")), None);
+        assert_eq!(read_capped(&dir.join(".vscode/mcp.json")), None);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
