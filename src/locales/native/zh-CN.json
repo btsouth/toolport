@@ -1211,5 +1211,9 @@
   "Paste a setup to review it.": "粘贴设置后即可查看。",
   "Left the team, but its access token could not be removed from the keychain: {value1}. It is not used while you are not on a team, and joining again replaces it.": "已离开团队，但无法从钥匙串中移除其访问令牌：{value1}。不在团队中时不会使用它，重新加入时会被替换。",
   "Runs in the folder {folder}": "在文件夹 {folder} 中运行",
-  "{file} changed while Toolport was editing it. Nothing was written. Try again.": "Toolport 编辑期间 {file} 已被更改。未写入任何内容。请重试。"
+  "{file} changed while Toolport was editing it. Nothing was written. Try again.": "Toolport 编辑期间 {file} 已被更改。未写入任何内容。请重试。",
+  "Remote servers don't read environment variables, so Toolport would send {value0} to this server as its bearer token. Remove it, or name it Authorization if it is this server's token.": "远程服务器不读取环境变量，因此 Toolport 会把 {value0} 作为 Bearer 令牌发送给此服务器。请删除它；如果它就是此服务器的令牌，请将其命名为 Authorization。",
+  "Remote servers have no environment. When this server has no other token, Toolport sends the first stored value to it as its bearer token.": "远程服务器没有环境。如果此服务器没有其他令牌，Toolport 会把第一个保存的值作为 Bearer 令牌发送给它。",
+  "Not imported: {value0}. Remote servers don't read environment variables, so Toolport leaves them out rather than send one as the bearer token.": "未导入：{value0}。远程服务器不读取环境变量，因此 Toolport 会将其排除，而不是将其作为 Bearer 令牌发送。",
+  "{value0} has no saved value to send as this server's bearer token. Remove it and add the token again.": "{value0} 没有可作为此服务器 Bearer 令牌发送的已保存值。请删除它，然后重新添加令牌。"
 }

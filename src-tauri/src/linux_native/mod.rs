@@ -3371,6 +3371,7 @@ impl ClientPage {
                     .map(|env| env.key.clone())
                     .collect(),
                 credentials: candidate.credentials,
+                skipped_env: candidate.skipped_env,
                 unsupported: candidate.unsupported,
                 updates: Vec::new(),
                 is_new: true,
@@ -14097,6 +14098,7 @@ fn open_credentials_editor(server: state::ServerView, page: ServerPage) {
     add_actions.append(&add);
     add_row.append(&add_actions);
     add_section.append(&add_row);
+    add_section.set_visible(server.transport_id == "stdio" && server.command.is_some());
     content.append(&add_section);
 
     {
@@ -15821,8 +15823,14 @@ fn open_server_editor_prefilled(
     test.set_halign(gtk::Align::End);
     form.append(&connection);
 
-    // Plain values can only be edited once the server exists; a new server
-    // takes them from a pasted config.
+    let saved_entry = server_id.as_ref().and_then(|id| {
+        crate::registry::load()
+            .ok()?
+            .servers
+            .into_iter()
+            .find(|server| &server.id == id)
+    });
+    let removed = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
     let plain_env = editing.then(|| {
         let personal = page
             .last_snapshot
@@ -15835,8 +15843,39 @@ fn open_server_editor_prefilled(
                 .map(|server| server.plain_env.as_slice())
                 .unwrap_or_default(),
             personal,
+            transport.clone(),
             env_edited.clone(),
         );
+        if let Some(saved) = &saved_entry {
+            for row in saved.env.iter().filter(|row| crate::registry_controller::is_vaulted(row)) {
+                let line = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+                let key = gtk::Label::new(None);
+                if row.key == crate::secrets::HTTP_AUTH_KEY {
+                    l10n::bind_label(&key, crate::i18n::msg("Bearer token"));
+                } else {
+                    key.set_text(&row.key);
+                    key.add_css_class("monospace");
+                }
+                key.set_hexpand(true);
+                key.set_xalign(0.0);
+                l10n::bind_tooltip(&key, "A saved credential can't be renamed. Remove it and add a new one with the name you want.");
+                let button = gtk::Button::from_icon_name("user-trash-symbolic");
+                l10n::bind_tooltip(&button, "Remove this value");
+                let (line_for_remove, removed, stored_key, edited) = (
+                    line.downgrade(), removed.clone(), row.key.clone(), env_edited.clone()
+                );
+                button.connect_clicked(move |_| {
+                    if let Some(line) = line_for_remove.upgrade() {
+                        line.set_visible(false);
+                        removed.borrow_mut().push(stored_key.clone());
+                        run_late(&edited);
+                    }
+                });
+                line.append(&key);
+                line.append(&button);
+                section.append(&line);
+            }
+        }
         form.append(&section);
         (section, rows)
     });
@@ -15857,6 +15896,56 @@ fn open_server_editor_prefilled(
     );
     if let Some(pasted) = &pasted_env {
         form.append(&pasted.section);
+        let remote_heading = section_heading(
+            crate::i18n::msg("Bearer token"),
+            crate::i18n::msg("Remote servers have no environment. When this server has no other token, Toolport sends the first stored value to it as its bearer token."),
+        );
+        pasted.section.prepend(&remote_heading);
+        let local_heading = pasted.heading.clone();
+        let add_bearer = l10n::button("Bearer token");
+        add_bearer.set_halign(gtk::Align::Start);
+        add_bearer.add_css_class("toolport-secondary-action");
+        form.append(&add_bearer);
+        let section = pasted.downgrade();
+        let id = add_bearer.connect_clicked(move |_| {
+            if let Some(section) = section.upgrade() {
+                if section
+                    .rows
+                    .borrow()
+                    .iter()
+                    .all(|row| !row.key.text().trim().eq_ignore_ascii_case("authorization"))
+                {
+                    section.add_row("Authorization", None, true);
+                    section.section.set_visible(true);
+                    run_late(&section.edited);
+                }
+                let value = section
+                    .rows
+                    .borrow()
+                    .iter()
+                    .find(|row| row.key.text().trim().eq_ignore_ascii_case("authorization"))
+                    .map(|row| row.value.clone());
+                if let Some(value) = value {
+                    value.grab_focus();
+                    reveal_after_focus(&value);
+                }
+            }
+        });
+        editor_handlers.keep(&add_bearer, id);
+        let credentials_note = credentials.clone();
+        let rows = std::rc::Rc::downgrade(&pasted.rows);
+        let update_heading = move |transport: &gtk::DropDown| {
+            let remote = transport.selected() != 0;
+            remote_heading.set_visible(remote);
+            local_heading.set_visible(!remote);
+            add_bearer.set_visible(remote);
+            credentials_note.set_visible(
+                !remote && rows.upgrade().is_some_and(|rows| rows.borrow().is_empty()),
+            );
+        };
+        update_heading(&transport);
+        let id = transport.connect_selected_notify(update_heading);
+        editor_handlers.keep(&transport, id);
     }
     form.append(&credentials);
 
@@ -15933,7 +16022,7 @@ fn open_server_editor_prefilled(
                     if servers.len() > 1 {
                         let Some(parent) = fill.root().and_downcast::<gtk::Window>() else { return; };
                         // Snippets have no launch metadata; Import::prepare requires every env key.
-                        let items = servers.iter().enumerate().map(|(i, s)| crate::registry_controller::SetupItem {key:i.to_string(),name:s.name.clone(),transport:s.transport.clone(),command:s.command.clone(),args:s.args.clone(),url:s.url.clone(),env_keys:s.env.iter().map(|e| e.key.clone()).collect(),is_new:true,credentials:s.env.iter().map(|e|crate::registry_controller::CredentialReview{key:e.key.clone(),secret:crate::import_credentials::secret_env(&e.key,e.value.as_deref()),present:e.value.as_deref().is_some_and(crate::import_credentials::provided),required:true}).collect(),updates:Vec::new(),unsupported:None,source_name:None}).collect();
+                        let items = servers.iter().enumerate().map(|(i, s)| crate::registry_controller::SetupItem {key:i.to_string(),name:s.name.clone(),transport:s.transport.clone(),command:s.command.clone(),args:s.args.clone(),url:s.url.clone(),env_keys:s.env.iter().map(|e| e.key.clone()).collect(),is_new:true,credentials:s.env.iter().map(|e|crate::registry_controller::CredentialReview{key:e.key.clone(),secret:s.bearer_env.as_deref()==Some(e.key.as_str()) || crate::import_credentials::secret_env(&e.key,e.value.as_deref()),present:e.value.as_deref().is_some_and(crate::import_credentials::provided),required:true}).collect(),updates:Vec::new(),skipped_env:s.skipped_env.clone(),unsupported:None,source_name:None}).collect();
                         setup::review(&parent, &crate::i18n::tr("Review pasted servers"), items, &crate::i18n::tr("Review each command and URL. Credentials go to the keychain. Missing inputs stay off."), crate::i18n::msg("Add selected servers"), false, move |selected,choices,inputs| {
                             let outcome = crate::registry_controller::add_snippet_servers_inputs(&text, &selected, &choices, &inputs)?;
                             if !outcome.failed.is_empty() { return Err(crate::i18n::tr("Could not save credentials. Open Credentials and retry.")); }
@@ -15959,7 +16048,7 @@ fn open_server_editor_prefilled(
                     cwd_for_fill.set_text("");
                     env_for_fill.fill(&first.env);
                     // The rows take the values now, so the save-first note does not apply.
-                    credentials_for_fill.set_visible(first.env.is_empty());
+                    credentials_for_fill.set_visible(first.transport == "stdio" && first.env.is_empty());
                     // Re-rendered on a language change, like the error below.
                     let name = first.name.clone();
                     let count = servers.len();
@@ -16011,10 +16100,6 @@ fn open_server_editor_prefilled(
     let args_row_for_transport = args_row.clone();
     let cwd_row_for_transport = cwd_row.clone();
     let url_row_for_transport = url_row.clone();
-    let env_section = plain_env.as_ref().map(|(section, _)| section.clone());
-    if let Some(section) = &env_section {
-        section.set_visible(transport.selected() == 0);
-    }
     let id = transport.connect_selected_notify(move |transport| {
         update_editor_transport(
             transport.selected(),
@@ -16023,9 +16108,6 @@ fn open_server_editor_prefilled(
             &cwd_row_for_transport,
             &url_row_for_transport,
         );
-        if let Some(section) = &env_section {
-            section.set_visible(transport.selected() == 0);
-        }
     });
     editor_handlers.keep(&transport, id);
     let plain_env = plain_env.map(|(_, rows)| rows);
@@ -16089,6 +16171,8 @@ fn open_server_editor_prefilled(
     let busy = std::rc::Rc::new(std::cell::Cell::new(false));
     let validate: std::rc::Rc<dyn Fn()> = {
         let busy = busy.clone();
+        let feedback = feedback.clone();
+        let showing_refusal = std::cell::Cell::new(false);
         let (name, command, url, transport, timeout, save, test) = (
             name.clone(),
             command.clone(),
@@ -16097,6 +16181,12 @@ fn open_server_editor_prefilled(
             timeout.clone(),
             save.clone(),
             test.clone(),
+        );
+        let (saved_entry, removed, plain_env, pasted_env) = (
+            saved_entry.clone(),
+            removed.clone(),
+            plain_env.clone(),
+            pasted_env.clone(),
         );
         let validation_errors = validation_errors.clone();
         std::rc::Rc::new(move || {
@@ -16127,8 +16217,35 @@ fn open_server_editor_prefilled(
                     "The URL must start with http:// or https://."
                 },
             );
-            save.set_sensitive(valid && !busy.get());
-            test.set_sensitive(valid && !busy.get());
+            let refusal = remote
+                .then(|| {
+                    let typed = pasted_env
+                        .as_ref()
+                        .map(PastedEnvSection::collect)
+                        .unwrap_or_default();
+                    let plain = plain_env
+                        .as_ref()
+                        .map(collect_plain_env)
+                        .unwrap_or_default();
+                    crate::registry_controller::editor_remote_env_refusal(
+                        saved_entry.as_ref(),
+                        &plain,
+                        &typed,
+                        &removed.borrow(),
+                    )
+                })
+                .flatten();
+            let showed_refusal = showing_refusal.replace(refusal.is_some());
+            if let Some(refusal) = &refusal {
+                feedback.set_label(refusal);
+                feedback.remove_css_class("success");
+                feedback.add_css_class("error");
+                feedback.set_visible(true);
+            } else if showed_refusal {
+                feedback.set_visible(false);
+            }
+            save.set_sensitive(valid && refusal.is_none() && !busy.get());
+            test.set_sensitive(valid && refusal.is_none() && !busy.get());
         })
     };
     {
@@ -16279,6 +16396,8 @@ fn open_server_editor_prefilled(
     let launch_definition_for_test = original_launch.clone();
     let original_command_for_test = original_command.clone();
     let original_args_for_test = original_args.clone();
+    let removed_for_test = removed.clone();
+    let pasted_env_for_test = pasted_env.clone();
     let plain_env_for_test = plain_env.clone();
     let exact_args_for_test = exact_args.clone();
     let busy_for_test = busy.clone();
@@ -16326,6 +16445,11 @@ fn open_server_editor_prefilled(
             .collect::<Vec<_>>();
         let launch_definition = launch_definition_for_test.clone();
         let env_edits = plain_env_for_test.as_ref().map(collect_plain_env);
+        let removed = removed_for_test.borrow().clone();
+        let pasted = pasted_env_for_test
+            .as_ref()
+            .map(PastedEnvSection::collect)
+            .unwrap_or_default();
         // Plain environment rows come and go, so they are compared instead.
         let (started, env_at_start, plain_env) = (
             generation_for_test.get(),
@@ -16347,10 +16471,10 @@ fn open_server_editor_prefilled(
                 let mut entry = crate::registry_controller::server_entry_for_probe(
                     server_id.as_deref(),
                     fields,
+                    env_edits,
+                    &removed,
+                    &pasted,
                 )?;
-                if let Some(edits) = env_edits {
-                    crate::registry_controller::apply_plain_env(&mut entry, edits)?;
-                }
                 if !binding_changed {
                     if entry.launch.is_none() {
                         entry.launch = launch_definition;
@@ -16367,18 +16491,19 @@ fn open_server_editor_prefilled(
                         }
                     }
                 }
-                Ok::<_, String>(crate::server_runtime::probe_one_bounded(&entry))
+                Ok::<_, String>(crate::server_runtime::probe_editor_bounded(&entry))
             })
             .await;
             busy.set(false);
-            validate();
             // Like React, a result for settings edited since is discarded.
             if generation.get() != started
                 || plain_env.as_ref().map(collect_plain_env) != env_at_start
             {
                 feedback.set_visible(false);
+                validate();
                 return;
             }
+            validate();
             feedback.set_visible(true);
             // The result replaces whatever showed meanwhile, such as a paste
             // refusal, so only connection edits make it stale again.
@@ -16487,6 +16612,7 @@ fn open_server_editor_prefilled(
             .map(PastedEnvSection::collect)
             .unwrap_or_default();
         let env_edits = plain_env.as_ref().map(collect_plain_env);
+        let removed = removed.borrow().clone();
         let page = page.clone();
         let busy = busy_for_save.clone();
         let validate = validate_for_save.clone();
@@ -16511,8 +16637,8 @@ fn open_server_editor_prefilled(
                 match server_id {
                     Some(server_id) => {
                         let mut registry =
-                            crate::registry_controller::update_server_fields_and_env(
-                                &server_id, fields, env_edits,
+                            crate::registry_controller::update_server_fields_and_env_removing(
+                                &server_id, fields, env_edits, &removed,
                             )?;
                         if !binding_changed {
                             registry = save_launch_entries(&server_id, &launch_values, registry)?;
@@ -17171,6 +17297,7 @@ fn section_heading(title: &'static str, subtitle: &'static str) -> gtk::Box {
 #[derive(Clone)]
 struct PastedEnvSection {
     section: gtk::Box,
+    heading: gtk::Box,
     list: gtk::Box,
     notice: gtk::Label,
     rows: std::rc::Rc<std::cell::RefCell<Vec<PastedEnvRow>>>,
@@ -17186,6 +17313,7 @@ struct PastedEnvSection {
 /// dialog would leave the widgets and the pasted values alive.
 struct WeakPastedEnvSection {
     section: gtk::glib::WeakRef<gtk::Box>,
+    heading: gtk::glib::WeakRef<gtk::Box>,
     list: gtk::glib::WeakRef<gtk::Box>,
     notice: gtk::glib::WeakRef<gtk::Label>,
     rows: std::rc::Weak<std::cell::RefCell<Vec<PastedEnvRow>>>,
@@ -17198,6 +17326,7 @@ impl WeakPastedEnvSection {
     fn upgrade(&self) -> Option<PastedEnvSection> {
         Some(PastedEnvSection {
             section: self.section.upgrade()?,
+            heading: self.heading.upgrade()?,
             list: self.list.upgrade()?,
             notice: self.notice.upgrade()?,
             rows: self.rows.upgrade()?,
@@ -17321,6 +17450,7 @@ fn pasted_env_section(edited: LateAction) -> PastedEnvSection {
     section.append(&list);
     PastedEnvSection {
         section,
+        heading,
         list,
         notice,
         rows: std::rc::Rc::new(std::cell::RefCell::new(Vec::new())),
@@ -17333,6 +17463,7 @@ impl PastedEnvSection {
     fn downgrade(&self) -> WeakPastedEnvSection {
         WeakPastedEnvSection {
             section: self.section.downgrade(),
+            heading: self.heading.downgrade(),
             list: self.list.downgrade(),
             notice: self.notice.downgrade(),
             rows: std::rc::Rc::downgrade(&self.rows),
@@ -17665,24 +17796,55 @@ type PlainEnvRows = std::rc::Rc<std::cell::RefCell<Vec<PlainEnvRow>>>;
 fn plain_env_section(
     values: &[state::PlainEnvView],
     personal: bool,
+    transport: gtk::DropDown,
     edited: LateAction,
 ) -> (gtk::Box, PlainEnvRows) {
     let section = gtk::Box::new(gtk::Orientation::Vertical, 8);
     section.add_css_class("toolport-form-section");
-    section.append(&section_heading(crate::i18n::msg("Environment"), crate::i18n::msg("Plain settings the command reads, such as a region or a feature flag. Keys and tokens belong in Credentials.")));
+    let local_heading = section_heading(crate::i18n::msg("Environment"), crate::i18n::msg("Plain settings the command reads, such as a region or a feature flag. Keys and tokens belong in Credentials."));
+    let remote_heading = section_heading(crate::i18n::msg("Bearer token"), crate::i18n::msg("Remote servers have no environment. When this server has no other token, Toolport sends the first stored value to it as its bearer token."));
+    section.append(&local_heading);
+    section.append(&remote_heading);
+    let update_heading = move |transport: &gtk::DropDown| {
+        local_heading.set_visible(transport.selected() == 0);
+        remote_heading.set_visible(transport.selected() != 0);
+    };
+    update_heading(&transport);
+    transport.connect_selected_notify(update_heading);
     let list = gtk::Box::new(gtk::Orientation::Vertical, 8);
     section.append(&list);
     let rows: PlainEnvRows = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
     for saved in values {
-        add_plain_env_row(&list, &rows, Some(saved.clone()), personal, &edited);
+        add_plain_env_row(
+            &list,
+            &rows,
+            Some(saved.clone()),
+            personal,
+            &transport,
+            &edited,
+        );
     }
     let add = l10n::button("Add value");
     add.add_css_class("toolport-secondary-action");
     add.set_halign(gtk::Align::Start);
     let list_for_add = list.clone();
     let rows_for_add = rows.clone();
+    let transport = transport.downgrade();
     add.connect_clicked(move |_| {
-        let key = add_plain_env_row(&list_for_add, &rows_for_add, None, personal, &edited);
+        let Some(transport) = transport.upgrade() else {
+            return;
+        };
+        let key = add_plain_env_row(
+            &list_for_add,
+            &rows_for_add,
+            None,
+            personal,
+            &transport,
+            &edited,
+        );
+        if transport.selected() != 0 {
+            key.set_text("Authorization");
+        }
         key.grab_focus();
         run_late(&edited);
     });
@@ -17695,6 +17857,7 @@ fn add_plain_env_row(
     rows: &PlainEnvRows,
     saved: Option<state::PlainEnvView>,
     personal: bool,
+    transport: &gtk::DropDown,
     edited: &LateAction,
 ) -> gtk::Entry {
     let row = gtk::Box::new(gtk::Orientation::Vertical, 4);
@@ -17715,6 +17878,30 @@ fn add_plain_env_row(
         l10n::bind_placeholder(&widget, "Value");
         widget
     };
+    let visibility = {
+        let (key, value, transport) = (key.downgrade(), value.downgrade(), transport.downgrade());
+        move || {
+            if let (Some(key), Some(value), Some(transport)) =
+                (key.upgrade(), value.upgrade(), transport.upgrade())
+            {
+                let name = key.text();
+                let bearer = name.trim().eq_ignore_ascii_case("authorization")
+                    || name.trim() == crate::secrets::HTTP_AUTH_KEY;
+                value.set_visibility(transport.selected() == 0 || !bearer);
+            }
+        }
+    };
+    visibility();
+    let visibility_for_key = visibility.clone();
+    key.connect_changed(move |_| visibility_for_key());
+    let handler = transport.connect_selected_notify(move |_| visibility());
+    let transport = transport.downgrade();
+    let handler = std::cell::Cell::new(Some(handler));
+    row.connect_destroy(move |_| {
+        if let (Some(transport), Some(handler)) = (transport.upgrade(), handler.take()) {
+            transport.disconnect(handler);
+        }
+    });
     let remove = gtk::Button::builder()
         .icon_name("user-trash-symbolic")
         .tooltip_text(crate::i18n::tr("Remove this value"))
@@ -18603,7 +18790,12 @@ mod tests {
             value: "eu".into(),
             portable: None,
         };
-        let (plain, rows) = plain_env_section(&[saved], true, edited);
+        let (plain, rows) = plain_env_section(
+            &[saved],
+            true,
+            gtk::DropDown::from_strings(&["stdio"]),
+            edited,
+        );
         window.set_child(Some(&plain));
         window.present();
         let row = rows.borrow()[0].clone();
@@ -23117,6 +23309,123 @@ mod tests {
         drop(editor);
     }
 
+    /// Removing a saved bearer in Edit server and saving takes it out of the
+    /// keychain too, so the server stops sending it. The row is labeled, not
+    /// shown by its internal slot name.
+    #[test]
+    #[ignore = "requires an isolated GTK desktop; run in omabox"]
+    fn removing_a_saved_bearer_clears_it_from_the_keychain() {
+        use super::*;
+        adw::init().unwrap();
+        crate::secrets::tests::with_isolated_vault(|| {
+            let bearer = crate::secrets::HTTP_AUTH_KEY;
+            let added =
+                crate::registry_controller::add_server(crate::registry_controller::ServerFields {
+                    name: "remote".into(),
+                    transport: "http".into(),
+                    command: None,
+                    args: Vec::new(),
+                    url: Some("https://example.com/mcp".into()),
+                    cwd: None,
+                    inherit_env: None,
+                    hide_prompts: None,
+                    prefer_modern: None,
+                    sync_local_only: false,
+                    initialize_timeout_ms: None,
+                })
+                .unwrap();
+            let id = added.servers[0].id.clone();
+            crate::registry_controller::set_server_secret(&id, "Authorization", "Bearer typed")
+                .unwrap();
+            // An older remote row keeps its own name.
+            crate::registry::update(|registry| {
+                registry.servers[0].env.push(crate::registry::EnvVar {
+                    key: "LEGACY_TOKEN".into(),
+                    value: None,
+                    secret: true,
+                    unknown_fields: Default::default(),
+                });
+                Ok(())
+            })
+            .unwrap();
+            let saved = crate::registry::load().unwrap();
+            assert_eq!(saved.servers[0].env[0].key, bearer);
+            let view = state::RegistrySnapshot::from_registry(saved)
+                .servers
+                .remove(0);
+            let app = adw::Application::builder()
+                .application_id("com.tsout.Toolport.RemoveBearerRegression")
+                .flags(gtk::gio::ApplicationFlags::NON_UNIQUE)
+                .build();
+            app.register(gtk::gio::Cancellable::NONE).unwrap();
+            let parent = adw::ApplicationWindow::builder().application(&app).build();
+            let (content, page, _) = build_content(&app, crate::approval_broker::start_native());
+            parent.set_content(Some(&content));
+            parent.present();
+            let editor =
+                open_server_editor_prefilled(Some(view), Some(id.clone()), page, None).unwrap();
+            fn widgets(widget: &gtk::Widget, out: &mut Vec<gtk::Widget>) {
+                out.push(widget.clone());
+                let mut child = widget.first_child();
+                while let Some(node) = child {
+                    child = node.next_sibling();
+                    widgets(&node, out);
+                }
+            }
+            let mut all = Vec::new();
+            widgets(editor.upcast_ref(), &mut all);
+            let labels = all
+                .iter()
+                .filter_map(|w| w.downcast_ref::<gtk::Label>())
+                .map(|l| l.label().to_string())
+                .collect::<Vec<_>>();
+            assert!(!labels.iter().any(|l| l == bearer), "{labels:?}");
+            let remove = all
+                .iter()
+                .filter_map(|w| w.downcast_ref::<gtk::Button>())
+                .find(|b| b.tooltip_text().as_deref() == Some("Remove this value"))
+                .unwrap()
+                .clone();
+            let row_label = remove.prev_sibling().and_downcast::<gtk::Label>().unwrap();
+            assert_eq!(row_label.label(), "Bearer token");
+            assert!(!row_label.has_css_class("monospace"));
+            let legacy = all
+                .iter()
+                .filter_map(|w| w.downcast_ref::<gtk::Label>())
+                .find(|l| l.label() == "LEGACY_TOKEN")
+                .unwrap();
+            assert!(legacy.has_css_class("monospace"));
+            let save = all
+                .iter()
+                .filter_map(|w| w.downcast_ref::<gtk::Button>())
+                .find(|b| b.label().as_deref() == Some("Save"))
+                .unwrap()
+                .clone();
+            remove.emit_clicked();
+            save.emit_clicked();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while crate::registry::load().unwrap().servers[0]
+                .env
+                .iter()
+                .any(|row| row.key == bearer)
+            {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the save did not finish"
+                );
+                gtk::glib::MainContext::default().iteration(false);
+            }
+            assert_eq!(
+                crate::secrets::get_secret_result(&id, bearer).unwrap(),
+                None
+            );
+            let kept = crate::registry::load().unwrap().servers[0].env.clone();
+            assert_eq!(kept.len(), 1);
+            assert_eq!(kept[0].key, "LEGACY_TOKEN");
+            drop(editor);
+        });
+    }
+
     #[test]
     #[ignore = "requires an isolated GTK desktop; run in omabox"]
     fn editor_validation_clears_feedback_and_keeps_test_result_outside_scroll() {
@@ -25945,6 +26254,7 @@ mod setup_import_share_tests {
             args: vec!["linear".into()],
             url: None,
             credentials: Vec::new(),
+            skipped_env: Vec::new(),
             unsupported: None,
             source_name: None,
             connection: "linear".into(),

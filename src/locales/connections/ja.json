@@ -1153,5 +1153,6 @@
   "{other} already uses {file}. Toolport can connect only one of them to that file for now. Disconnect {other} first, or point one of them at another file.": "{other} がすでに {file} を使用しています。現在、Toolport がこのファイルに接続できるのはどちらか一方だけです。先に {other} を切断するか、どちらかを別のファイルに向けてください。",
   "Toolport removed its entry. The file from before Toolport is no longer saved, because its recovery file was discarded.": "Toolport はエントリを削除しました。復元ファイルが破棄されたため、Toolport 導入前のファイルはもう保存されていません。",
   "Restored with {owner}.": "{owner} と一緒に復元しました。",
-  "Stays in the file": "ファイルに残ります"
+  "Stays in the file": "ファイルに残ります",
+  "A saved credential can't be renamed. Remove it and add a new one with the name you want.": "保存済みの認証情報は名前を変更できません。削除してから、使いたい名前で新しく追加してください。"
 }

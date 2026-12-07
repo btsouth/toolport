@@ -456,6 +456,7 @@ jobs:
             teams::tests::member_review_native_keeps_remaining_decisions_open
             teams::tests::share_preview_explains_each_selection_and_its_route
             tests::editor_validation_clears_feedback_and_keeps_test_result_outside_scroll
+            tests::removing_a_saved_bearer_clears_it_from_the_keychain
             tests::a_refused_paste_leaves_the_form_and_shows_only_the_refusal
             tests::closed_server_editors_are_freed
             teams::tests::share_preview_widgets_show_allowlisted_definitions

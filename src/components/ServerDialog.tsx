@@ -144,6 +144,7 @@ export function ServerDialog({
       secret?: boolean;
       portable?: boolean;
       source?: { ref: string };
+      stored?: boolean;
     }[]
   >(
     initial?.env.map((e) => ({
@@ -152,6 +153,7 @@ export function ServerDialog({
       secret: e.secret,
       source: e.source,
       portable: e.portable,
+      stored: e.secret || !!e.source,
     })) ?? [],
   );
   // Keys a paste brought in without a value (a `$TOKEN` it could not read, or a
@@ -262,6 +264,7 @@ export function ServerDialog({
           secret: e.secret,
           source: e.source,
           portable: e.portable,
+          stored: e.secret || !!e.source,
         })) ?? [],
       );
       setLaunch(initial?.launch ?? null);
@@ -297,7 +300,7 @@ export function ServerDialog({
     clearTest();
   }
   function addEnvRow() {
-    setEnvRows((rows) => [...rows, { key: "", value: "" }]);
+    setEnvRows((rows) => [...rows, { key: isStdio ? "" : "Authorization", value: "" }]);
     clearTest();
   }
   function removeEnvRow(i: number) {
@@ -366,6 +369,18 @@ export function ServerDialog({
     }
   }
 
+  const headerRow = (key: string) =>
+    initial?.headerKeys?.some((header) => header.key === key || header.env === key);
+  const bearerRow = (key: string) =>
+    !isStdio &&
+    !headerRow(key) &&
+    (key.toLowerCase() === "authorization" || key === "__http_auth__");
+  // The bearer slot's own name is internal. A saved one is shown by what it is.
+  const savedBearerSlot = (row: (typeof envRows)[number]) =>
+    editing && row.stored && row.key === "__http_auth__";
+  const rowName = (row: (typeof envRows)[number]) =>
+    savedBearerSlot(row) ? t("Bearer token") : row.key;
+
   // Build the entry from the form. For a real save the secret values are vaulted
   // separately (never written to the registry); for a connection test they ride
   // along on `env` so the probe can actually launch/authenticate the server.
@@ -403,7 +418,9 @@ export function ServerDialog({
       env: declared.map((r) => ({
         key: r.key.trim(),
         value:
-          !r.source && (withSecretValues || r.secret === false) && r.value
+          !r.source &&
+          (withSecretValues || r.secret === false || bearerRow(r.key.trim())) &&
+          r.value
             ? r.value
             : null,
         secret: r.source ? true : r.secret !== false,
@@ -480,6 +497,33 @@ export function ServerDialog({
     visibleErrors.push(message);
   }
   const ownName = editing ? initial?.name?.trim().toLowerCase() : undefined;
+  let remoteEnvError = "";
+  if (!isStdio) {
+    const refused = envRows.find((row) => {
+      const key = row.key.trim();
+      if (
+        !key ||
+        bearerRow(key) ||
+        headerRow(key) ||
+        (key === "__imported_endpoint_url__" && !row.source)
+      ) {
+        return false;
+      }
+      return editing && !initialUsesLocalCommand
+        ? !initial?.env.some(
+            (old) =>
+              old.key === key && (old.secret || old.source || row.secret === false),
+          )
+        : true;
+    });
+    if (refused) {
+      remoteEnvError = t(
+        "Remote servers don't read environment variables, so Toolport would send {value0} to this server as its bearer token. Remove it, or name it Authorization if it is this server's token.",
+        { value0: refused.key.trim() },
+      );
+      errors.push(remoteEnvError);
+    }
+  }
   const duplicateName =
     !!nameTrim &&
     nameTrim.toLowerCase() !== ownName &&
@@ -543,7 +587,8 @@ export function ServerDialog({
       const failedKeys: string[] = [];
       if (id) {
         for (const r of declared) {
-          if (r.source || !r.value || r.secret === false) continue;
+          if (r.source || !r.value || r.secret === false || bearerRow(r.key.trim()))
+            continue;
           const key = r.key.trim();
           try {
             result = await setSecret(id, key, r.value);
@@ -622,7 +667,7 @@ export function ServerDialog({
           envKeys: s.env.map((e) => e.key),
           credentials: s.env.map((e) => ({
             key: e.key,
-            secret: e.secret ?? true,
+            secret: s.bearerEnv === e.key || (e.secret ?? true),
             present: !!e.value && !/^\$\{[^}]+\}$/.test(e.value),
             // Snippets have no launch metadata; Import::prepare requires every env key.
             required: true,
@@ -1023,17 +1068,23 @@ export function ServerDialog({
           </div>
 
           <div className="flex flex-col gap-2">
-            <Label>{t("Environment variables")}</Label>
+            <Label>{isStdio ? t("Environment variables") : t("Bearer token")}</Label>
             <p className="-mt-1 text-meta text-muted-foreground">
-              <Trans
-                message={
-                  "API keys and other secrets the server needs (e.g.{value1}{value2}). Values are stored in your OS keychain, never in the config."
-                }
-                values={{
-                  value1: " ",
-                  value2: <code className="font-mono">{t("RESEND_API_KEY")}</code>,
-                }}
-              />
+              {isStdio ? (
+                <Trans
+                  message={
+                    "API keys and other secrets the server needs (e.g.{value1}{value2}). Values are stored in your OS keychain, never in the config."
+                  }
+                  values={{
+                    value1: " ",
+                    value2: <code className="font-mono">{t("RESEND_API_KEY")}</code>,
+                  }}
+                />
+              ) : (
+                t(
+                  "Remote servers have no environment. When this server has no other token, Toolport sends the first stored value to it as its bearer token.",
+                )
+              )}
             </p>
             {missingPasted.length > 0 && (
               <p role="status" className="text-meta text-warning">
@@ -1047,14 +1098,22 @@ export function ServerDialog({
               <div key={i} className="flex flex-wrap items-center gap-2">
                 <Input
                   placeholder={t("ENV_NAME")}
-                  className="font-mono"
-                  value={row.key}
+                  className={savedBearerSlot(row) ? undefined : "font-mono"}
+                  value={rowName(row)}
+                  readOnly={editing && row.stored}
+                  title={
+                    editing && row.stored
+                      ? t(
+                          "A saved credential can't be renamed. Remove it and add a new one with the name you want.",
+                        )
+                      : undefined
+                  }
                   onChange={(e) => setEnvRow(i, "key", e.target.value)}
                 />
                 {row.secret !== false && (
                   <select
                     aria-label={t("Key source for {value1}", {
-                      value1: row.key || "variable",
+                      value1: rowName(row) || "variable",
                     })}
                     className="rounded border bg-background p-1 text-xs"
                     value={row.source ? "reference" : "paste"}
@@ -1093,7 +1152,11 @@ export function ServerDialog({
                   />
                 ) : (
                   <Input
-                    type={row.secret === false ? "text" : "password"}
+                    type={
+                      row.secret === false && !bearerRow(row.key.trim())
+                        ? "text"
+                        : "password"
+                    }
                     placeholder={
                       initial?.env.some((e) => e.key === row.key)
                         ? t("•••• (saved)")
@@ -1107,7 +1170,7 @@ export function ServerDialog({
                   <input
                     type="checkbox"
                     aria-label={t("Keep {value1} in keychain", {
-                      value1: row.key || "variable",
+                      value1: rowName(row) || "variable",
                     })}
                     checked={row.secret !== false}
                     onChange={(e) => {
@@ -1171,10 +1234,17 @@ export function ServerDialog({
               className="self-start"
               onClick={addEnvRow}
             >
-              <Trans
-                message={"{value1}Add variable"}
-                values={{ value1: <Plus className="size-4" /> }}
-              />
+              {isStdio ? (
+                <Trans
+                  message={"{value1}Add variable"}
+                  values={{ value1: <Plus className="size-4" /> }}
+                />
+              ) : (
+                <>
+                  <Plus className="size-4" />
+                  {t("Bearer token")}
+                </>
+              )}
             </Button>
           </div>
 
@@ -1217,7 +1287,7 @@ export function ServerDialog({
           )}
         </div>
         <DialogFooter className="sm:justify-between">
-          {footerError && (
+          {(footerError || remoteEnvError) && (
             // GTK's editor feedback (`.toolport-feedback.error`): the same danger
             // callout, 3px bar, tint and radius.
             <Callout
@@ -1225,7 +1295,7 @@ export function ServerDialog({
               role="alert"
               className="w-full [overflow-wrap:anywhere]"
             >
-              {footerError}
+              {remoteEnvError || footerError}
             </Callout>
           )}
           <Button
