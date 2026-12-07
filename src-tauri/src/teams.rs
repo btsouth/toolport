@@ -12225,10 +12225,9 @@ mod background_pace_tests {
     }
 
     /// An edit the service stores in another form (here a URL with a trailing
-    /// slash) stays pending after it is published. The wait must not take it
-    /// for a new edit on every step.
+    /// slash) is published once and accepted. The steps after it are idle.
     #[test]
-    fn an_edit_that_stays_pending_after_publishing_does_not_wake_each_step() {
+    fn an_edit_the_service_stores_in_another_form_does_not_wake_each_step() {
         crate::secrets::tests::with_isolated_vault(|| {
             let fixture = Fixture::start(true, Duration::from_millis(40));
             fixture.change(|s| s.rewrite_urls = true);
@@ -12255,7 +12254,7 @@ mod background_pace_tests {
             let pending = crate::personal_sync::state(&crate::registry::load().unwrap())
                 .unwrap()
                 .pending;
-            assert!(!pending.is_empty(), "the edit must stay pending here");
+            assert!(pending.is_empty(), "the stored form was not accepted");
             const IDLE_STEPS: usize = 4;
             for _ in 0..IDLE_STEPS {
                 step(&pace).unwrap();
