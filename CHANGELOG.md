@@ -6,6 +6,15 @@ Entries before the rename below shipped under the project's former name, Conduit
 
 ## [Unreleased]
 
+### Added
+
+- `toolport` and `toolport scan` now say when a newer Toolport release is
+  available, with how to update this copy. They check at most once a day, only
+  in a terminal and outside CI; set `TOOLPORT_NO_UPDATE_CHECK=1` to turn it off.
+  The gateway, daemon and stdio adapters never check; `toolport_status` repeats
+  the last result the command line saw. The headless guide now leads with the
+  container image and covers how each install stays up to date.
+
 ## [2.4.6] - 2026-12-06
 
 Toolport 2.4.6 is a bug fix and security release. Personal sync no longer

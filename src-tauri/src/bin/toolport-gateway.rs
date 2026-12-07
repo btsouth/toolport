@@ -3878,19 +3878,28 @@ fn add_search_signatures(entries: &mut [Value], source: &[&Value]) {
 
 /// Append this process's health notes, such as a client moved to a private
 /// gateway, so an agent sees why its gateway behaves differently.
+/// Also says when the `toolport` CLI's cached update check saw a newer release; the
+/// gateway itself never checks.
 fn with_status_notes(summary: String) -> String {
     let mut notes = conduit_lib::daemon::status_notes();
     if let Some(notice) = conduit_lib::telemetry::health().notice() {
         notes.push(notice);
     }
     notes.extend(conduit_lib::secret_redact::status_notes());
-    if notes.is_empty() {
+    let update = conduit_lib::update_notice::status_line(conduit_lib::update_notice::CURRENT);
+    if notes.is_empty() && update.is_none() {
         return summary;
     }
     let mut out = summary.trim_end().to_string();
-    out.push_str("\n\nGateway health:\n");
-    for note in notes {
-        out.push_str(&format!("- {note}\n"));
+    if !notes.is_empty() {
+        out.push_str("\n\nGateway health:\n");
+        for note in notes {
+            out.push_str(&format!("- {note}\n"));
+        }
+    }
+    if let Some(update) = update {
+        out.truncate(out.trim_end().len());
+        out.push_str(&format!("\n\nUpdate: {update}\n"));
     }
     out
 }
@@ -24774,6 +24783,34 @@ mod tests {
         // An invalid port is reported before the configured secrets are
         // preloaded, so the value may be a secret the redactor does not know.
         super::gateway_main(vec!["--http-proxy".into(), secret]);
+    }
+
+    /// `toolport_status` reports a newer release only from the CLI's cache, and says
+    /// nothing about updates without one.
+    #[test]
+    fn status_notes_report_a_cached_newer_release_only() {
+        let data = DataDirTestEnv::new("status_update_notice");
+        let text = super::with_status_notes("Servers: none".into());
+        assert!(!text.contains("is available"), "{text}");
+        assert!(!data.dir.join("update-check.json").exists());
+        std::fs::write(
+            data.dir.join("update-check.json"),
+            r#"{"checkedAt":0,"latest":"999.0.0"}"#,
+        )
+        .unwrap();
+        let text = super::with_status_notes("Servers: none".into());
+        assert!(
+            text.contains(&format!(
+                "Update: Toolport 999.0.0 is available (this gateway runs {})",
+                conduit_lib::update_notice::CURRENT
+            )),
+            "{text}"
+        );
+        // Reading it never refreshes the stale cache.
+        assert_eq!(
+            std::fs::read_to_string(data.dir.join("update-check.json")).unwrap(),
+            r#"{"checkedAt":0,"latest":"999.0.0"}"#
+        );
     }
 
     /// Failure mode: no role learns a stored value at start any more, so the

@@ -256,9 +256,15 @@ names and paths, never secret values.
 | `TOOLPORT_DATA_DIR`               | Toolport's data folder (registry, activity log, backups) |
 | `TOOLPORT_CACHE_DIR`              | Where `usage` keeps its transcript summaries             |
 | `TOOLPORT_CLI_BIN`                | The binary the npm launcher runs                         |
+| `TOOLPORT_NO_UPDATE_CHECK`        | Any non-empty value turns off the update check           |
 | `CLAUDE_CONFIG_DIR`, `CODEX_HOME` | Agent folders, as the agents themselves read them        |
 
 ## Privacy
 
-Every command reads local files only. `import` fetches a setup only when you give it a
-Toolport share link. Nothing the CLI prints or writes contains a secret value.
+Every command reads local files only, with two exceptions. `import` fetches a setup only
+when you give it a Toolport share link. `toolport` and `toolport scan`, run in a terminal
+outside CI, read the latest version from Toolport's release manifest on GitHub at most
+once a day, sending only a `toolport/<version>` user agent, and print one line on stderr
+when a newer release exists. The answer is cached in the data folder, and
+`TOOLPORT_NO_UPDATE_CHECK=1` turns the check off. Nothing the CLI prints or writes
+contains a secret value.
