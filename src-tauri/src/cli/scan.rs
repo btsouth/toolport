@@ -1470,7 +1470,8 @@ pub(crate) mod tests {
             format!(
                 r#"{{"mcpServers":{{
                 "bearer":{{"url":"https://a.example/mcp","headers":{{"Authorization":"{BEARER}","Accept":"application/json"}}}},
-                "basic":{{"url":"https://b.example/mcp","headers":{{"Authorization":"Basic dXNlcjpodW50ZXIy"}}}},
+                "basic":{{"url":"https://b.example/mcp","headers":{{"authorization":"Basic dXNlcjpodW50ZXIy"}}}},
+                "codex":{{"url":"https://d.example/mcp","http_headers":{{"X-Org":"acme","X-Secret-Token":"{TOKEN}"}}}},
                 "apikey":{{"url":"https://c.example/mcp?key=${{C_KEY}}","headers":{{"X-API-Key":"{TOKEN}","X-Team":"engineering"}}}},
                 "toolport":{{"command":"npx","env":{{"GITHUB_TOKEN":"{TOKEN}"}}}}}}}}"#
             ),
@@ -1488,6 +1489,7 @@ pub(crate) mod tests {
                 ("apikey", "header", "X-API-Key"),
                 ("basic", "header", "Authorization"),
                 ("bearer", "header", "Authorization"),
+                ("codex", "header", "X-Secret-Token"),
                 ("toolport", "env", "GITHUB_TOKEN"),
             ]
         );
@@ -1533,6 +1535,15 @@ pub(crate) mod tests {
         let text = render(&report, &Style::plain(), false);
         assert!(text.contains("moves them into your OS keychain"));
         assert!(!text.contains("doesn't edit project files"));
+
+        // Agent configs keep the import's rules: a server it can't import (custom
+        // headers) isn't listed, since `fix --only secrets` couldn't move it.
+        let mut remote = server("api", "", &[], &["Authorization", "X-Team"]);
+        remote.command = None;
+        remote.transport = "http".into();
+        remote.url = Some("https://a.example/mcp".into());
+        let def = serde_json::json!({"url": remote.url, "headers": {"Authorization": BEARER, "X-Team": "eng"}});
+        assert!(server_secrets(&c, &remote, Some(&def)).is_empty());
         assert!(report
             .next_steps
             .iter()
