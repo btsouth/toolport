@@ -11591,6 +11591,12 @@ mod background_pace_tests {
         version: i64,
         config: Value,
         requests: Vec<String>,
+        /// When each of `requests` arrived.
+        arrived: Vec<Instant>,
+        /// Long polls the service is holding right now.
+        parked: usize,
+        /// Config uploads that arrived while a long poll was held.
+        published_while_parked: usize,
         device_ok: bool,
         personal: bool,
         tag: Tag,
@@ -11644,6 +11650,9 @@ mod background_pace_tests {
                     version: 1,
                     config: json!({"servers":[]}),
                     requests: Vec::new(),
+                    arrived: Vec::new(),
+                    parked: 0,
+                    published_while_parked: 0,
                     device_ok: true,
                     personal,
                     tag: Tag::Strong,
@@ -11668,7 +11677,16 @@ mod background_pace_tests {
         }
 
         fn requests(&self) -> Vec<String> {
-            std::mem::take(&mut self.shared.0.lock().unwrap().requests)
+            self.timed_requests().0
+        }
+
+        /// The requests since the last call, each with the time it arrived.
+        fn timed_requests(&self) -> (Vec<String>, Vec<Instant>) {
+            let mut service = self.shared.0.lock().unwrap();
+            (
+                std::mem::take(&mut service.requests),
+                std::mem::take(&mut service.arrived),
+            )
         }
 
         fn change(&self, f: impl FnOnce(&mut Service)) {
@@ -11703,6 +11721,7 @@ mod background_pace_tests {
             path.trim_start_matches(&format!("/teams/{TEAM}")),
             if waits { " wait" } else { "" }
         ));
+        service.arrived.push(Instant::now());
         let reply = |status: u16, value: Value, tag: Option<String>| {
             let mut response = tiny_http::Response::from_string(value.to_string())
                 .with_status_code(status)
@@ -11752,6 +11771,8 @@ mod background_pace_tests {
             }
             ("GET", "config") => {
                 let deadline = Instant::now() + hold;
+                let parks = waits && matches(&service) && service.device_ok;
+                service.parked += usize::from(parks);
                 while waits
                     && matches(&service)
                     && service.device_ok
@@ -11763,6 +11784,7 @@ mod background_pace_tests {
                     }
                     service = changed.wait_timeout(service, left).unwrap().0;
                 }
+                service.parked -= usize::from(parks);
                 let tag = sent_tag(&service);
                 if !service.device_ok {
                     reply(402, json!({"error":"Choose your active device."}), None)
@@ -11777,6 +11799,7 @@ mod background_pace_tests {
                 }
             }
             ("PUT", "config") => {
+                service.published_while_parked += usize::from(service.parked > 0);
                 service.version += 1;
                 service.config = body["config"].clone();
                 if service.rewrite_urls {
@@ -11930,16 +11953,19 @@ mod background_pace_tests {
                 })
                 .unwrap();
             });
-            let started = Instant::now();
             step(&pace(20_000)).unwrap();
             editor.join().unwrap();
-            assert!(
-                started.elapsed() < Duration::from_secs(5),
-                "{:?}",
-                started.elapsed()
-            );
             let requests = fixture.requests();
             assert_eq!(count(&requests, "PUT /config"), 1, "{requests:?}");
+            // The service holds the poll for 20 seconds, so an upload that
+            // waited for it would arrive after it was answered. How long the
+            // step took says little: each sync writes its files durably, and a
+            // busy disk can stretch that to seconds.
+            assert_eq!(
+                fixture.shared.0.lock().unwrap().published_while_parked,
+                1,
+                "the edit was published only after the long poll returned"
+            );
             let published = fixture.shared.0.lock().unwrap().config.clone();
             assert_eq!(published["servers"][0]["name"], "Docs", "{published}");
             assert_eq!(count(&requests, "GET /me"), 0, "{requests:?}");
@@ -12125,20 +12151,28 @@ mod background_pace_tests {
             let pace = paced(30, 10);
             // The first failure runs the checks, at once.
             step(&pace).unwrap();
-            let first = fixture.requests();
+            let (first, mut arrived) = fixture.timed_requests();
             assert_eq!(count(&first, "GET /config wait"), 1, "{first:?}");
             assert_eq!(count(&first, "GET /account/status"), 1, "{first:?}");
+            // A round sets its rest after its last request, so the next poll
+            // may not reach the service until the rest has passed since that
+            // request arrived. Measured at the service, this does not depend
+            // on how long the steps themselves take.
+            let rested = |since: &[Instant], poll: &[Instant]| {
+                poll[0].saturating_duration_since(*since.last().unwrap())
+            };
             // Later ones wait out the schedule before polling again, then send
             // only the poll and a plain config read.
             for expected in [150, 300, 600, 600] {
-                let started = Instant::now();
                 step(&pace).unwrap();
-                let took = started.elapsed();
+                let (requests, polled) = fixture.timed_requests();
+                assert_eq!(requests, ["GET /config wait", "GET /config"]);
+                let took = rested(&arrived, &polled);
                 assert!(
                     took >= Duration::from_millis(expected),
                     "{took:?} < {expected} ms"
                 );
-                assert_eq!(fixture.requests(), ["GET /config wait", "GET /config"]);
+                arrived = polled;
             }
             // A round of periodic checks in between does not cut the rest short.
             let checks = Pace {
@@ -12147,14 +12181,11 @@ mod background_pace_tests {
             };
             step(&checks).unwrap();
             assert_eq!(count(&fixture.requests(), "GET /account/status"), 1);
-            let started = Instant::now();
             step(&pace).unwrap();
-            assert!(
-                started.elapsed() >= Duration::from_millis(400),
-                "{:?}",
-                started.elapsed()
-            );
-            assert_eq!(fixture.requests(), ["GET /config wait", "GET /config"]);
+            let (requests, polled) = fixture.timed_requests();
+            assert_eq!(requests, ["GET /config wait", "GET /config"]);
+            let took = rested(&arrived, &polled);
+            assert!(took >= Duration::from_millis(600), "{took:?} < 600 ms");
             // Sync still works, so nothing is shown as an error.
             assert_eq!(crate::team_sync_status::current().state, "synced");
             let reg = crate::registry::load().unwrap();
