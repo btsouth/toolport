@@ -1,10 +1,13 @@
 name: Check guard
 
 # Flags PRs that change the checks, tests or review rules that judge them.
-# pull_request_target runs this file and its script from the base branch, so a
-# PR cannot edit the guard it is judged by. PR code is never checked out or run.
+# Runs on pull_request because GitHub now blocks pull_request_target on public
+# repos by default. The checkout below takes the script from the PR's base
+# commit, so a PR cannot change the rules it is judged by. A PR that edits this
+# workflow is still flagged, since the base script guards this file. PR code is
+# never checked out or run.
 on:
-  pull_request_target:
+  pull_request:
     types: [opened, synchronize, reopened, edited, ready_for_review]
 
 permissions:
@@ -21,9 +24,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      # Base branch only.
+      # Base commit only, never the PR head or merge commit.
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
+          ref: ${{ github.event.pull_request.base.sha }}
           persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
