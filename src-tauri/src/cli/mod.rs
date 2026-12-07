@@ -13,6 +13,7 @@ pub mod manifest;
 pub mod portability;
 pub mod report;
 pub mod scan;
+pub mod shell_guard;
 pub mod usage;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -310,15 +311,18 @@ pub const COMMANDS: &[Command] = &[
     },
     Command {
         name: "hook",
-        summary: "Install a quiet drift check that runs when an agent session starts",
-        usage: "toolport hook install|uninstall|check [--agent claude-code|codex] [--yes] [--dry-run]",
+        summary: "Manage agent drift checks and the shell guard",
+        usage: "toolport hook install|uninstall [--shell-guard] [--agent claude-code|codex] [--yes] [--dry-run]\n       toolport hook check\n       toolport hook shell-guard [--agent claude-code|codex]\n       toolport hook shell-run --cmd-b64 BASE64\n       toolport hook stats [--days N]",
         flags: &[
             valued("agent", "ID", "claude-code or codex (default: both when present)"),
+            switch("shell-guard", "Manage the PreToolUse hook instead of the session check"),
+            valued("cmd-b64", "BASE64", "Encoded shell command for shell-run"),
+            valued("days", "N", "Shell guard statistics window (default 30)"),
             switch("dry-run", "Show which settings files would change"),
             Flag { long: "yes", short: Some('y'), value: None, help: "Change settings files without asking" },
         ],
         positionals: (1, 1),
-        examples: &["toolport hook install", "toolport hook check", "toolport hook uninstall --agent codex --yes"],
+        examples: &["toolport hook install", "toolport hook check", "toolport hook install --shell-guard --dry-run", "toolport hook stats --json"],
         about: "The check prints nothing when everything is healthy and one line when something drifted. Uninstall removes only Toolport's own entry and keeps a backup.",
     },
     Command {
