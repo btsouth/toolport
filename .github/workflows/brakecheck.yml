@@ -5,6 +5,9 @@ name: Brakecheck
 # change they still pass, plus tests that were skipped, emptied or weakened.
 on:
   pull_request:
+    # edited covers a pull request retargeted to main; a title or body edit
+    # reruns the check too.
+    types: [opened, synchronize, reopened, edited]
     branches: [main]
 
 permissions:
