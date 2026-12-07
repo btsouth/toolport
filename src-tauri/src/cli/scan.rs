@@ -550,7 +550,10 @@ pub fn project_secret_findings(snapshot: &Snapshot, project: &Path) -> Vec<Secre
         .collect();
     let mut out = BTreeSet::new();
     for (file, key) in PROJECT_MCP_FILES {
-        let path = project.join(file);
+        // Join per component so Windows shows `.vscode\mcp.json`, not a mixed separator.
+        let path = file
+            .split('/')
+            .fold(project.to_path_buf(), |p, c| p.join(c));
         let Ok(real) = std::fs::canonicalize(&path) else {
             continue;
         };
@@ -1420,7 +1423,7 @@ pub(crate) mod tests {
         )
         .unwrap();
         let report = collect(&empty_snapshot(), Some(&dir), false);
-        assert!(report.secrets.is_empty(), "{:?}", report.secrets);
+        assert_eq!(report.secrets.len(), 0);
         assert_eq!(report.counts.errors, 0);
         assert_eq!(exit_code(&report, true), EXIT_OK);
         let text = render(&report, &Style::plain(), false);
