@@ -1,0 +1,58 @@
+name: Brakecheck
+
+# Diff mutation testing (https://github.com/btsouth/brakecheck). It breaks the
+# logic a pull request changes, reruns the affected tests and reports every
+# change they still pass, plus tests that were skipped, emptied or weakened.
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  brakecheck:
+    name: brakecheck
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          # The diff range runs from the merge base with main.
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - run: npm ci
+
+      # Rust is audited for skipped and hollow tests but not mutated here. Each
+      # Rust mutant reruns every test binary of the crate, several minutes a run
+      # on a hosted runner, so Rust mutation stays a local run on devbox. Only
+      # the mutation step reads this file from the working tree; it is not
+      # committed, so local runs still mutate Rust.
+      - name: Mutate TypeScript and JavaScript only
+        run: printf 'ignore = ["src-tauri"]\n' > .brakecheck.toml
+
+      - uses: btsouth/brakecheck@65a6aab0a50f288d79194758df7b59c64f89ce4f # v0.9.2
+        with:
+          # Download the v0.9.2 release binary; a SHA ref alone builds from source.
+          version: v0.9.2
+          fail-on-hollow: true
+          comment: false
+          annotations: true
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: brakecheck-report
+          path: brakecheck-report.md
+          if-no-files-found: ignore
+          retention-days: 7
