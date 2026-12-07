@@ -6,24 +6,72 @@ Entries before the rename below shipped under the project's former name, Conduit
 
 ## [Unreleased]
 
+## [2.4.6] - 2026-12-06
+
+Toolport 2.4.6 is a bug fix and security release. Personal sync no longer
+sends the same change again and again or checks in every few seconds, editing
+a server keeps its credentials in the keychain, and large results are screened
+in full.
+
+### Security
+
+- Large tool results are now screened in full for prompt injection and
+  personal data, not only up to a size limit. Downstream MCP messages that
+  skipped injection screening are screened too. (#1493)
+- Editing a server no longer writes a credential typed into its arguments or
+  URL to the registry file. Both apps save the server and its keychain values
+  together, keep a value when its row is renamed, and ask you to reopen the
+  editor if the credentials changed while it was open. (#1495)
+- Importing or pasting an HTTP or SSE server no longer turns unrelated
+  environment rows into bearer tokens. The import review names the variables
+  it leaves out, and both server editors refuse such rows on remote
+  connections. (#1494)
+- A secret Toolport learns after a server's lists were cached is now hidden in
+  those lists, in folder launches and in `/openapi.json`. (#1497, #1507)
+
 ### Added
 
-- Support for VS Code Insiders (`vscode-insiders`), reading and writing its `Code - Insiders/User/mcp.json` configuration. (#1477)
+- Support for VS Code Insiders (`vscode-insiders`), reading and writing its
+  `Code - Insiders/User/mcp.json` configuration. (#1477, #1491)
+- `toolport usage` reads OpenCode history, groups usage by Git repository and
+  shows rolling 5-hour and 7-day totals. `--by-project` lists every project
+  and `--windows` shows per-client activity and the busiest 5-hour block.
+  (#1500)
+- agent-inception is in the server catalog. (#1473)
 
 ### Fixed
 
-- An idle personal sync device no longer repeats a full sync every few
-  seconds. It now waits on the sync service for changes like a team member
-  does, publishes local edits as soon as they settle, and repeats the account
-  and activation checks every two minutes instead of on every round.
-- Toolport no longer tells clients it supports the MCP Skills extension when a
-  connected server declares it. Toolport does not relay skills yet, so those
-  calls ended in "Method not found".
 - Personal sync no longer gets stuck on an edit the server stores in its own
   form, such as a URL with a trailing slash added or a credential removed. The
   edit used to stay "waiting to sync", come back as a conflict, and after
   "Keep mine" be sent again on every sync. Values the server removes stay on
   this machine. (#1505)
+- An idle personal sync device no longer repeats a full sync every few
+  seconds. It now waits on the sync service for changes like a team member
+  does, publishes local edits as soon as they settle, and repeats the account
+  and activation checks every two minutes instead of on every round. (#1508)
+- Devin Desktop and Devin CLI read the same config file. Connecting both now
+  shares one Toolport entry instead of one overwriting the other's backup, and
+  disconnecting the last one restores the original file. (#1496)
+- A server that failed to connect is no longer retried in the background with
+  no end. Retries stop once nothing has asked for it for five minutes, and the
+  next call starts it at once. (#1469)
+- Toolport no longer tells clients it supports the MCP Skills extension when a
+  connected server declares it. Toolport does not relay skills yet, so those
+  calls ended in "Method not found". (#1472)
+- A connect or save no longer fails with "No such file" when another Toolport
+  process releases its lock at the same moment. (#1503)
+- A tool call that ran out of time no longer passes on a question the server
+  sent after the deadline. (#1499)
+- Toolport no longer hangs on exit when whatever reads its error output has
+  stalled. (#1497)
+- The React app shows the "Managed by your team" note in a team server's
+  actions menu, as the Linux app does. (#1466)
+
+### Thanks
+
+- VS Code Insiders support came from @Ryuto-dev (#1491) and the
+  agent-inception catalog entry from @ethanwiegert (#1473).
 
 ## [2.4.5] - 2026-11-29
 
