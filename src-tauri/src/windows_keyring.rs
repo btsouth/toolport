@@ -1298,7 +1298,11 @@ mod backup_cleanup_tests {
             .map(|index| chunk_account(&base, &manifest.generation, index))
             .collect();
         // Before the first write, so a failure anywhere leaves nothing behind.
-        let _cleanup = Cleanup(std::iter::once(base.clone()).chain(accounts.clone()).collect());
+        let _cleanup = Cleanup(
+            std::iter::once(base.clone())
+                .chain(accounts.clone())
+                .collect(),
+        );
         for index in [0, 2] {
             set_raw_account_for_test(&accounts[index], &chunks[index]).unwrap();
         }
