@@ -420,5 +420,13 @@ mod tests {
         assert!(!html.contains("http://") && !html.contains("https://"));
         assert!(!html.contains("<script") && !html.contains("<link") && !html.contains("<img"));
         assert!(!html.contains('\u{2014}') && !html.contains('\u{2013}'));
+        // Only agent copies get the keychain line; a project file gets what really helps.
+        assert!(html.contains("moves agent copies into the OS keychain"));
+        assert!(!html.contains("edit project files"));
+        scan.secrets[0].source = "project";
+        let html = render(&scan, &usage, "2026-11-24");
+        assert!(!html.contains("OS keychain"));
+        assert!(html.contains("doesn't edit project files"));
+        assert!(html.contains("<code>toolport init</code>"));
     }
 }
