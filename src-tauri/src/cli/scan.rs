@@ -1402,7 +1402,10 @@ pub(crate) mod tests {
         let dir = scratch("clear");
         std::fs::write(
             dir.join(".mcp.json"),
-            r#"{"mcpServers":{"github":{"command":"npx","env":{"GITHUB_TOKEN":"${GITHUB_TOKEN}"}},"api":{"url":"https://api.example.com/mcp","headers":{"Authorization":"Bearer ${API_TOKEN}"}}}}"#,
+            // Toolport's own gateway entry is skipped, as it is in agent configs.
+            format!(
+                r#"{{"mcpServers":{{"github":{{"command":"npx","env":{{"GITHUB_TOKEN":"${{GITHUB_TOKEN}}"}}}},"api":{{"url":"https://api.example.com/mcp","headers":{{"Authorization":"Bearer ${{API_TOKEN}}"}}}},"toolport":{{"command":"npx","env":{{"GITHUB_TOKEN":"{TOKEN}"}}}}}}}}"#
+            ),
         )
         .unwrap();
         // Malformed: skipped quietly, never an error.
