@@ -39,6 +39,9 @@ pub struct Host {
     pub version_detail: Option<String>,
     /// A section printed after the main help, such as how to open the desktop app.
     pub help_footer: Option<fn(&Style) -> String>,
+    /// How to update this copy, for the "newer version" notice. `None` guesses from the
+    /// executable's path (npm, cargo) and otherwise points at the releases page.
+    pub update_advice: Option<fn() -> &'static str>,
 }
 
 /// Whether `args` (without the program name) are a CLI command line rather than a
@@ -710,6 +713,16 @@ pub fn run(host: &Host, argv: Vec<String>) -> i32 {
         project,
         interactive: std::io::stdin().is_terminal() && std::io::stderr().is_terminal(),
     };
+    // Only `scan`, the command a person runs to look at their setup, checks for a newer
+    // release, and only on a terminal outside CI. See `crate::update_notice`.
+    let update_check = crate::update_notice::CliCheck::start(
+        command.name == "scan"
+            && !ctx.json
+            && crate::update_notice::allowed(
+                |name| std::env::var(name).ok(),
+                std::io::stdout().is_terminal() || std::io::stderr().is_terminal(),
+            ),
+    );
     let result = match command.name {
         "scan" => scan::command(&ctx, &args),
         "usage" => usage::command(&ctx, &args),
@@ -722,6 +735,17 @@ pub fn run(host: &Host, argv: Vec<String>) -> i32 {
         "report" => report::command(&ctx, &args),
         _ => unreachable!("every command is dispatched"),
     };
+    if let Some(latest) = update_check.newer(VERSION) {
+        // Worked out only for a notice: the packaged advice asks the package manager.
+        let advice = match host.update_advice {
+            Some(advice) => format!("{} {}", advice(), crate::update_notice::RELEASES_URL),
+            None => {
+                crate::update_notice::standalone_advice(std::env::current_exe().ok().as_deref())
+            }
+        };
+        let notice = crate::update_notice::notice_text(&latest, VERSION, &advice);
+        eprintln!("\n{}", ctx.style.dim(&notice));
+    }
     match result {
         Ok(code) => code,
         Err(error) => {
