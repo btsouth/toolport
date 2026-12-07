@@ -268,3 +268,6 @@ once a day, sending only a `toolport/<version>` user agent, and print one line o
 when a newer release exists. The answer is cached in the data folder, and
 `TOOLPORT_NO_UPDATE_CHECK=1` turns the check off. Nothing the CLI prints or writes
 contains a secret value.
+
+The first such scan also prints one line asking for a GitHub star. It is shown once per
+data folder, contacts nothing, and the same variable turns it off.
