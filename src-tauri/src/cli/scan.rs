@@ -442,6 +442,15 @@ pub fn server_secrets(
     credentials_in(&base, server, definition)
 }
 
+/// The string-valued HTTP headers in a server definition.
+fn headers(definition: Option<&serde_json::Value>) -> impl Iterator<Item = (&String, &str)> {
+    ["headers", "http_headers"]
+        .into_iter()
+        .filter_map(move |field| definition?.get(field)?.as_object())
+        .flatten()
+        .filter_map(|(k, v)| Some((k, v.as_str()?)))
+}
+
 /// Plaintext credentials in one server definition, reported as copies of `base` with the
 /// kind and setting filled in.
 fn credentials_in(
@@ -457,6 +466,30 @@ fn credentials_in(
     let entry = crate::registry_controller::server_from_detected(server, &base.client_id);
     let import = match crate::import_credentials::Import::prepare(entry, definition) {
         Ok(import) => import,
+        Err(_) if base.source == "project" && headers(definition).next().is_some() => {
+            // An import refuses custom headers and non-bearer schemes, which must not hide a
+            // literal credential in a project file. Check the headers by the scan's value
+            // rules and the rest of the server without them.
+            let mut stripped = definition.cloned().unwrap_or_default();
+            if let Some(obj) = stripped.as_object_mut() {
+                obj.remove("headers");
+                obj.remove("http_headers");
+            }
+            let mut out: BTreeSet<SecretFinding> = credentials_in(base, server, Some(&stripped))
+                .into_iter()
+                .collect();
+            for (key, value) in headers(definition) {
+                if !is_reference(value) && reportable(key, Some(value)) {
+                    let setting = if key.eq_ignore_ascii_case("authorization") {
+                        "Authorization".into()
+                    } else {
+                        key.clone()
+                    };
+                    out.insert(finding("header", setting));
+                }
+            }
+            return out.into_iter().collect();
+        }
         Err(_) => {
             return if server
                 .command
@@ -566,10 +599,9 @@ pub fn project_secret_findings(snapshot: &Snapshot, project: &Path) -> Vec<Secre
         let Ok(servers) = clients::project_servers(&text, key) else {
             continue;
         };
+        // Unlike agent configs, no gateway entry is skipped: Toolport never writes one
+        // into a project file, and a server named `toolport` there is the user's own.
         for (server, definition) in servers {
-            if clients::detected_is_gateway(&server) {
-                continue;
-            }
             let base = SecretFinding {
                 client_id: "project".into(),
                 client_name: "project".into(),
@@ -1405,10 +1437,7 @@ pub(crate) mod tests {
         let dir = scratch("clear");
         std::fs::write(
             dir.join(".mcp.json"),
-            // Toolport's own gateway entry is skipped, as it is in agent configs.
-            format!(
-                r#"{{"mcpServers":{{"github":{{"command":"npx","env":{{"GITHUB_TOKEN":"${{GITHUB_TOKEN}}"}}}},"api":{{"url":"https://api.example.com/mcp","headers":{{"Authorization":"Bearer ${{API_TOKEN}}"}}}},"toolport":{{"command":"npx","env":{{"GITHUB_TOKEN":"{TOKEN}"}}}}}}}}"#
-            ),
+            r#"{"mcpServers":{"github":{"command":"npx","env":{"GITHUB_TOKEN":"${GITHUB_TOKEN}"}},"api":{"url":"https://api.example.com/mcp","headers":{"Authorization":"Bearer ${API_TOKEN}","X-Team":"${TEAM}","Accept":"application/json"}}}}"#,
         )
         .unwrap();
         // Malformed: skipped quietly, never an error.
@@ -1430,6 +1459,44 @@ pub(crate) mod tests {
         assert!(text.contains("agent configs or project MCP files"));
         assert!(text.contains("All clear"));
         assert!(!text.contains(TOKEN));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn custom_headers_and_a_toolport_name_do_not_hide_project_secrets() {
+        let dir = scratch("headers");
+        std::fs::write(
+            dir.join(".mcp.json"),
+            format!(
+                r#"{{"mcpServers":{{
+                "bearer":{{"url":"https://a.example/mcp","headers":{{"Authorization":"{BEARER}","Accept":"application/json"}}}},
+                "basic":{{"url":"https://b.example/mcp","headers":{{"Authorization":"Basic dXNlcjpodW50ZXIy"}}}},
+                "apikey":{{"url":"https://c.example/mcp?key=${{C_KEY}}","headers":{{"X-API-Key":"{TOKEN}","X-Team":"engineering"}}}},
+                "toolport":{{"command":"npx","env":{{"GITHUB_TOKEN":"{TOKEN}"}}}}}}}}"#
+            ),
+        )
+        .unwrap();
+        let report = collect(&empty_snapshot(), Some(&dir), false);
+        let shape: Vec<_> = report
+            .secrets
+            .iter()
+            .map(|s| (s.server.as_str(), s.kind, s.setting.as_str()))
+            .collect();
+        assert_eq!(
+            shape,
+            vec![
+                ("apikey", "header", "X-API-Key"),
+                ("basic", "header", "Authorization"),
+                ("bearer", "header", "Authorization"),
+                ("toolport", "env", "GITHUB_TOKEN"),
+            ]
+        );
+        let json = serde_json::to_string(&report).unwrap();
+        let text = render(&report, &Style::plain(), false);
+        for out in [&text, &json] {
+            assert!(!out.contains("ghp_") && !out.contains("lin_api") && !out.contains("dXNlcj"));
+            assert!(!out.contains("engineering"));
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
