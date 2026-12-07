@@ -163,6 +163,10 @@
   "{value1}saved": "{value1}enregistré",
   "{value1}Team": "{value1}Équipe",
   "{value1}vaulted": "{value1}dans le coffre-fort",
+  "Enter a value, or leave it in the keychain.": "Saisissez une valeur ou laissez-la dans le trousseau.",
+  "Give this variable a name, or remove it.": "Donnez un nom à cette variable ou supprimez-la.",
+  "This name is already used by a secret argument. Choose another name.": "Ce nom est déjà utilisé par un argument secret. Choisissez un autre nom.",
+  "Credentials changed while this editor was open. Nothing was saved. Reopen the editor and review your changes.": "Les identifiants ont changé pendant que l’éditeur était ouvert. Rien n’a été enregistré. Rouvrez l’éditeur et vérifiez vos modifications.",
   "•••• (saved)": "•••• (enregistré)",
   "•••••••• (saved)": "•••••••• (enregistré)",
   "•••••••• (set)": "•••••••• (défini)",
@@ -826,7 +830,6 @@
   "Saved {input}": "Enregistré {input}",
   "Saved {name}": "Enregistré {name}",
   "Saved {value1}": "Enregistré {value1}",
-  "Saved {value2}, but couldn't save: {value3}": "Enregistré {value2}, mais impossible d'enregistrer : {value3}",
   "Saved auth token": "Jeton d'authentification enregistré",
   "Saved client credentials": "Identifiants client enregistrés",
   "Saving…": "Enregistrement…",
@@ -1153,6 +1156,5 @@
   "{other} already uses {file}. Toolport can connect only one of them to that file for now. Disconnect {other} first, or point one of them at another file.": "{other} utilise déjà {file}. Pour l’instant, Toolport ne peut connecter qu’un seul des deux à ce fichier. Déconnectez d’abord {other} ou faites pointer l’un des deux vers un autre fichier.",
   "Toolport removed its entry. The file from before Toolport is no longer saved, because its recovery file was discarded.": "Toolport a supprimé son entrée. Le fichier d’avant Toolport n’est plus enregistré, car son fichier de récupération a été supprimé.",
   "Restored with {owner}.": "Restauré avec {owner}.",
-  "Stays in the file": "Reste dans le fichier",
-  "A saved credential can't be renamed. Remove it and add a new one with the name you want.": "Un identifiant enregistré ne peut pas être renommé. Supprimez-le et ajoutez-en un nouveau avec le nom souhaité."
+  "Stays in the file": "Reste dans le fichier"
 }

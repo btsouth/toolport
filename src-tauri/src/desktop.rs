@@ -158,12 +158,24 @@ async fn probe_registered(server_id: String) -> Result<ProbeResult, String> {
 /// persists anything; secret values the user typed ride in on `entry.env`, and
 /// for an edit the entry keeps its id so already-vaulted secrets resolve.
 #[tauri::command]
-async fn test_server(mut entry: ServerEntry) -> Result<ProbeResult, String> {
+async fn test_server(
+    mut entry: ServerEntry,
+    snapshot: Option<crate::registry_controller::EditorSnapshot>,
+) -> Result<ProbeResult, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let saved = crate::registry_controller::read_registry_exact_or_default()?;
         let before = saved.servers.iter().find(|server| server.id == entry.id);
+        let cleared = match (before, snapshot.as_ref()) {
+            (Some(before), Some(snapshot)) => crate::registry_controller::apply_probe_renames(
+                &saved, before, &mut entry, snapshot,
+            )?,
+            _ => Default::default(),
+        };
         crate::registry_controller::validate_editor_probe(before, &mut entry)?;
-        Ok(crate::server_runtime::probe_one_with_mode(&entry, true))
+        Ok(crate::server_runtime::probe_one_with_mode(
+            &entry,
+            Some(&cleared),
+        ))
     })
     .await
     .map_err(|e| e.to_string())?
@@ -485,12 +497,34 @@ fn prewarm_launcher(server: &ServerEntry) {
 }
 
 #[tauri::command]
-fn update_server(state: State<RegistryState>, entry: ServerEntry) -> Result<Registry, String> {
-    crate::registry_controller::commit_edit_storing_token(
-        &entry.id,
-        |reg| crate::registry_controller::apply_update_entry(reg, entry.clone()),
-        |edit| Ok(write_registry(state.inner(), edit)?.0),
-    )
+async fn update_server(
+    app: AppHandle,
+    entry: ServerEntry,
+    snapshot: crate::registry_controller::EditorSnapshot,
+) -> Result<Registry, serde_json::Value> {
+    if snapshot.secrets_generation.is_none() {
+        return Err(crate::i18n::lookup(crate::registry_controller::EDITOR_SAVE_RACE).into());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<RegistryState>();
+        let id = entry.id.clone();
+        let save = crate::registry_controller::commit_server_edit_outcome(
+            &id,
+            &snapshot,
+            |_| Ok(entry),
+            |edit| Ok(write_registry(state.inner(), edit)?.0),
+        )
+        .map_err(serde_json::Value::String)?;
+        match save.approval_error {
+            Some(error) => Err(serde_json::json!({
+                "registry": save.registry,
+                "approvalError": error,
+            })),
+            None => Ok(save.registry),
+        }
+    })
+    .await
+    .map_err(|_| serde_json::Value::from("Server editor task stopped"))?
 }
 
 #[tauri::command]
@@ -5470,6 +5504,54 @@ mod tests {
     use crate::registry::{arg_looks_secret, redact_url_userinfo};
     use crate::registry_controller::import_client_servers_for_migration;
     use registry::EnvVar;
+
+    #[test]
+    fn editor_test_server_snapshot_clears_recreated_credentials_before_connecting() {
+        use crate::registry_controller::{EditorSnapshot, EDITOR_SAVE_RACE};
+        crate::secrets::tests::with_isolated_vault(|| {
+            let entry: ServerEntry = serde_json::from_value(serde_json::json!({
+                "id": "probe", "name": "Probe", "transport": "stdio",
+                "command": "synthetic-nonexistent-toolport-test-program",
+                "env": [{"key": "TOKEN", "secret": true}]
+            }))
+            .unwrap();
+            let registry = Registry {
+                servers: vec![entry.clone()],
+                secrets_generation: 7,
+                ..Default::default()
+            };
+            registry::save(&registry).unwrap();
+            crate::secrets::set_secret("probe", "TOKEN", "synthetic-old-token").unwrap();
+
+            let saved = tauri::async_runtime::block_on(test_server(entry.clone(), None)).unwrap();
+            assert!(!saved.ok);
+            assert!(!saved.auth_required);
+            assert!(!saved.error.unwrap().contains("missing secret 'TOKEN'"));
+            let snapshot = EditorSnapshot {
+                secrets_generation: Some(7),
+                ..Default::default()
+            };
+            let cleared =
+                tauri::async_runtime::block_on(test_server(entry.clone(), Some(snapshot))).unwrap();
+            assert!(!cleared.ok);
+            assert!(cleared.auth_required);
+            assert!(cleared.error.unwrap().contains("missing secret 'TOKEN'"));
+            assert_eq!(
+                crate::secrets::get_vault_secret_result("probe", "TOKEN")
+                    .unwrap()
+                    .as_deref(),
+                Some("synthetic-old-token")
+            );
+            let stale = EditorSnapshot {
+                secrets_generation: Some(6),
+                ..Default::default()
+            };
+            assert_eq!(
+                tauri::async_runtime::block_on(test_server(entry, Some(stale))).unwrap_err(),
+                crate::i18n::lookup(EDITOR_SAVE_RACE)
+            );
+        });
+    }
 
     fn unique_update_test_dir(label: &str) -> std::path::PathBuf {
         std::env::temp_dir().join(format!(

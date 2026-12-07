@@ -1461,6 +1461,24 @@ fn carried_bearer(server_id: &str, key: &str) -> Result<String, String> {
     Ok(validated_bearer(&value)?.to_string())
 }
 
+pub const KEEP_IN_KEYCHAIN: &str = "Enter a value, or leave it in the keychain.";
+pub const EDITOR_SAVE_RACE: &str =
+    "Credentials changed while this editor was open. Nothing was saved. Reopen the editor and review your changes.";
+const NAME_THIS_VARIABLE: &str = "Give this variable a name, or remove it.";
+pub(crate) const NAME_USED_BY_ARGUMENT: &str =
+    "This name is already used by a secret argument. Choose another name.";
+
+#[derive(Default, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EditorSnapshot {
+    pub secrets_generation: Option<u64>,
+    /// [original name, current name] for each surviving credential row.
+    /// A missing row was removed. An empty current name is an invalid edit.
+    pub stored_rows: Vec<(String, String)>,
+    #[serde(default)]
+    pub retry_reference_approval: bool,
+}
+
 fn keychain_env(row: &registry::EnvVar) -> bool {
     row.secret && !row.unknown_fields.contains_key("source")
 }
@@ -1489,156 +1507,526 @@ fn shared_owner_declares(registry: &Registry, id: &str, key: &str) -> bool {
     })
 }
 
-/// Keychain values an edit stops declaring. They are cleared with the registry
-/// write: a removed bearer slot is otherwise still sent
-/// (`remote::current_credential`), and any other leftover would be picked up by
-/// a later row with the same name.
-fn dropped_vault_keys(
-    before: &Registry,
-    after: &Registry,
-    server_id: &str,
-) -> std::collections::BTreeSet<String> {
-    let previous = before.servers.iter().find(|server| server.id == server_id);
-    let next = after.servers.iter().find(|server| server.id == server_id);
-    let (Some(previous), Some(next)) = (previous, next) else {
-        return Default::default();
-    };
-    let mut dropped: std::collections::BTreeSet<String> = previous
+fn clears_vault_row(snapshot: &EditorSnapshot, entry: &ServerEntry, key: &str) -> bool {
+    snapshot.secrets_generation.is_some()
+        && !snapshot
+            .stored_rows
+            .iter()
+            .any(|(from, to)| from == key && to == key)
+        && !entry
+            .launch
+            .iter()
+            .flat_map(|launch| &launch.inputs)
+            .any(|input| input.key == key)
+        && !crate::import_credentials::header_row(entry.unknown_fields.get("headerKeys"), key)
+}
+
+/// Import only the changed command, arguments or URL. Existing launch input
+/// values are processed by the edit transaction alongside environment values.
+fn prepare_edited_credentials(
+    before: &ServerEntry,
+    entry: &mut ServerEntry,
+) -> Result<Option<crate::import_credentials::Import>, String> {
+    let command_changed = entry.command != before.command;
+    let args_changed = entry.args != before.args;
+    let url_changed = entry.url != before.url;
+    // Unbound, the placeholder would be saved or imported as the argument itself
+    // and the saved value dropped. That holds whatever else the edit changed.
+    if entry.launch.is_none()
+        && (args_changed || before.launch.is_some())
+        && entry.args.iter().any(|arg| arg == "<launch-input>")
+    {
+        return Err(crate::i18n::lookup(
+            "Replace <launch-input> with a literal argument before saving",
+        ));
+    }
+    if !command_changed && !args_changed && !url_changed {
+        return Ok(None);
+    }
+    let mut probe = entry.clone();
+    probe.env.clear();
+    probe.command = entry.command.clone().filter(|_| command_changed);
+    if !args_changed {
+        probe.args.clear();
+        probe.launch = None;
+    } else if let Some(launch) = &mut probe.launch {
+        for input in &mut launch.inputs {
+            input.value = None;
+        }
+    }
+    probe.url = entry.url.clone().filter(|_| url_changed);
+    probe.unknown_fields.remove("importedUrlKey");
+    let import = crate::import_credentials::Import::prepare(probe, None).map_err(|error| {
+        error
+            .trim_end_matches(" Client config unchanged.")
+            .to_string()
+    })?;
+    if args_changed {
+        entry.args.clone_from(&import.entry.args);
+        if let Some(mut launch) = import.entry.launch.clone() {
+            if let Some(edited) = &entry.launch {
+                for input in &mut launch.inputs {
+                    if let Some(previous) = edited.inputs.iter().find(|old| old.key == input.key) {
+                        input.value.clone_from(&previous.value);
+                    }
+                }
+            } else {
+                launch.required_env = entry.env.iter().map(|row| row.key.clone()).collect();
+            }
+            entry.launch = Some(launch);
+        }
+    }
+    if url_changed {
+        entry.url.clone_from(&import.entry.url);
+        if let Some(key) = import.entry.unknown_fields.get("importedUrlKey") {
+            entry
+                .unknown_fields
+                .insert("importedUrlKey".into(), key.clone());
+        } else {
+            entry.unknown_fields.remove("importedUrlKey");
+            entry
+                .env
+                .retain(|row| row.key != crate::secrets::IMPORTED_URL_KEY);
+        }
+    }
+    Ok(Some(import))
+}
+
+fn editor_race() -> String {
+    crate::i18n::lookup(EDITOR_SAVE_RACE)
+}
+
+fn row_edit_error(key: &str, message: &str) -> String {
+    format!("{key}: {}", crate::i18n::lookup(message))
+}
+
+pub(crate) fn stored_row_problem(key: &str, plain_without_value: bool) -> Option<&'static str> {
+    if key.trim().is_empty() {
+        Some(NAME_THIS_VARIABLE)
+    } else if plain_without_value {
+        Some(KEEP_IN_KEYCHAIN)
+    } else {
+        None
+    }
+}
+
+fn validate_stored_row(original: &str, key: &str, plain_without_value: bool) -> Result<(), String> {
+    match stored_row_problem(key, plain_without_value) {
+        Some(problem) => Err(row_edit_error(original, problem)),
+        None => Ok(()),
+    }
+}
+
+/// Validate and collect every credential write before touching the vault. Read
+/// rename sources before any writes so swaps and rename chains work.
+fn edit_vault_values(
+    before: &ServerEntry,
+    entry: &mut ServerEntry,
+    snapshot: &EditorSnapshot,
+) -> Result<Vec<(String, String)>, String> {
+    let mut values = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for row in &mut entry.env {
+        // Old registries may carry spellings this editor would refuse for
+        // new rows. A field-only save leaves those declarations alone.
+        if !before.env.iter().any(|old| old.key == row.key) {
+            row.key = normalize_secret_key(&row.key)?;
+        }
+        if !seen.insert(row.key.clone()) {
+            return Err(crate::i18n::trf(
+                "Use each variable name once. Rename or remove the second {value0}.",
+                &[("value0", &row.key)],
+            ));
+        }
+    }
+    let mut original = std::collections::BTreeSet::new();
+    let mut current = std::collections::BTreeSet::new();
+    for (from, to) in &snapshot.stored_rows {
+        validate_stored_row(from, to, false)?;
+        if !original.insert(from) || !current.insert(to) {
+            return Err(editor_race());
+        }
+        let old = before
+            .env
+            .iter()
+            .find(|row| row.key == *from && is_vaulted(row))
+            .ok_or_else(editor_race)?;
+        let row = entry
+            .env
+            .iter()
+            .find(|row| row.key == *to)
+            .ok_or_else(editor_race)?;
+        validate_stored_row(
+            from,
+            to,
+            !is_vaulted(row) && row.value.as_deref().is_none_or(|v| v.trim().is_empty()),
+        )?;
+        if keychain_env(old) && keychain_env(row) && row.value.is_none() {
+            if from == to {
+                // Both editors omit saved values. Move a legacy inline value
+                // to the vault before the registry loses its copy.
+                if let Some(value) = old.value.as_ref().filter(|value| !value.is_empty()) {
+                    values.push((to.clone(), value.clone()));
+                }
+                continue;
+            }
+            // Switching transports cannot turn a saved local credential into
+            // a remote bearer by renaming it. A new value must be entered.
+            if is_remote_entry(entry) && !is_remote_entry(before) {
+                return Err(remote_env_refusal(from));
+            }
+            refuse_new_remote_env(Some(before), entry)?;
+            let value = match &old.value {
+                Some(value) => value.clone(),
+                // A declaration with nothing saved is renamed as it is.
+                None => match crate::secrets::get_vault_secret_result(&entry.id, from)? {
+                    Some(value) => value,
+                    None => continue,
+                },
+            };
+            if is_remote_entry(entry)
+                && !crate::import_credentials::header_row(
+                    entry.unknown_fields.get("headerKeys"),
+                    to,
+                )
+                && (to.eq_ignore_ascii_case("authorization") || to == crate::secrets::HTTP_AUTH_KEY)
+            {
+                entry
+                    .env
+                    .iter_mut()
+                    .find(|row| row.key == *to)
+                    .unwrap()
+                    .value = Some(value);
+            } else {
+                values.push((to.clone(), value));
+            }
+        }
+    }
+    // The old required name follows its row, including a row that became plain.
+    if let Some(launch) = &mut entry.launch {
+        let mut required = std::collections::BTreeSet::new();
+        launch.required_env.retain_mut(|key| {
+            if let Some((_, to)) = snapshot.stored_rows.iter().find(|(from, _)| from == key) {
+                key.clone_from(to);
+            } else if !entry.env.iter().any(|row| row.key == *key)
+                && before.env.iter().any(|row| row.key == *key)
+            {
+                return false;
+            }
+            required.insert(key.clone())
+        });
+    }
+    Ok(values)
+}
+
+pub(crate) struct EditorSave {
+    pub registry: Registry,
+    pub approval_error: Option<String>,
+}
+
+pub(crate) fn commit_server_edit(
+    id: &str,
+    snapshot: &EditorSnapshot,
+    draft: impl FnOnce(&ServerEntry) -> Result<ServerEntry, String>,
+    write: impl FnOnce(&mut dyn FnMut(&mut Registry) -> Result<(), String>) -> Result<Registry, String>,
+) -> Result<Registry, String> {
+    let save = commit_server_edit_outcome(id, snapshot, draft, write)?;
+    match save.approval_error {
+        Some(error) => Err(error),
+        None => Ok(save.registry),
+    }
+}
+
+/// Both desktop editors and field-only edits go through the same transaction.
+/// Keychain writes precede the registry commit and are rolled back under the
+/// owner lock if the commit fails or a concurrent writer wins.
+pub(crate) fn commit_server_edit_outcome(
+    id: &str,
+    snapshot: &EditorSnapshot,
+    draft: impl FnOnce(&ServerEntry) -> Result<ServerEntry, String>,
+    write: impl FnOnce(&mut dyn FnMut(&mut Registry) -> Result<(), String>) -> Result<Registry, String>,
+) -> Result<EditorSave, String> {
+    let _auth = acquire_auth_lock(id)?;
+    let previous = read_registry_exact_or_default()?;
+    if snapshot
+        .secrets_generation
+        .is_some_and(|generation| generation != previous.secrets_generation)
+    {
+        return Err(editor_race());
+    }
+    let before = previous
+        .servers
+        .iter()
+        .find(|s| s.id == id)
+        .ok_or_else(editor_race)?;
+    let mut entry = draft(before)?;
+    refuse_team_definition_change(&previous, before, &entry)?;
+    refuse_new_remote_env(Some(before), &entry)?;
+    let mut values = edit_vault_values(before, &mut entry, snapshot)?;
+    let imported = prepare_edited_credentials(before, &mut entry)?;
+    let mut prepared = previous.clone();
+    // Bearer extraction must happen before plain/secret row values are split.
+    let bearer = take_remote_authorization(before, &mut entry)?;
+    let mut replaced = std::collections::BTreeSet::new();
+    for row in &mut entry.env {
+        if entry
+            .launch
+            .iter()
+            .flat_map(|launch| &launch.inputs)
+            .any(|input| input.key == row.key)
+        {
+            return Err(row_edit_error(&row.key, NAME_USED_BY_ARGUMENT));
+        }
+        if keychain_env(row) {
+            if let Some(value) = row.value.take() {
+                if !crate::import_credentials::provided(&value) {
+                    return Err(EMPTY_CREDENTIAL.into());
+                }
+                replaced.insert(("env", row.key.clone()));
+                replaced.insert(("header", row.key.clone()));
+                values.push((row.key.clone(), value));
+            }
+        }
+    }
+    if let Some(launch) = &mut entry.launch {
+        for input in &mut launch.inputs {
+            let source = input.unknown_fields.get("source");
+            let old = before
+                .launch
+                .iter()
+                .flat_map(|launch| &launch.inputs)
+                .find(|old| old.key == input.key);
+            if old.and_then(|old| old.unknown_fields.get("source")) != source {
+                replaced.insert(("input", input.key.clone()));
+            }
+            if input.secret {
+                if let Some(value) = input.value.take() {
+                    if input.unknown_fields.contains_key("source")
+                        || !crate::import_credentials::provided(&value)
+                    {
+                        return Err(EMPTY_CREDENTIAL.into());
+                    }
+                    replaced.insert(("input", input.key.clone()));
+                    values.push((input.key.clone(), value));
+                }
+            }
+        }
+    }
+    for old in before.launch.iter().flat_map(|launch| &launch.inputs) {
+        if !entry
+            .launch
+            .iter()
+            .flat_map(|launch| &launch.inputs)
+            .any(|input| input.key == old.key)
+        {
+            replaced.insert(("input", old.key.clone()));
+        }
+    }
+    for (from, to) in &snapshot.stored_rows {
+        let old = before.env.iter().find(|row| row.key == *from);
+        let new = entry.env.iter().find(|row| row.key == *to);
+        let source_changed = old.zip(new).is_some_and(|(old, new)| {
+            old.secret != new.secret
+                || old.unknown_fields.get("source") != new.unknown_fields.get("source")
+        });
+        if from != to || source_changed {
+            for key in [from, to] {
+                replaced.insert(("env", key.clone()));
+                replaced.insert(("header", key.clone()));
+            }
+        }
+    }
+    for old in before.env.iter().filter(|row| is_vaulted(row)) {
+        let removed = !entry.env.iter().any(|row| row.key == old.key)
+            || (snapshot.secrets_generation.is_some()
+                && !snapshot
+                    .stored_rows
+                    .iter()
+                    .any(|(from, _)| *from == old.key));
+        if removed {
+            replaced.insert(("env", old.key.clone()));
+            replaced.insert(("header", old.key.clone()));
+        }
+    }
+    if bearer.is_some() {
+        replaced.insert(("env", crate::secrets::HTTP_AUTH_KEY.into()));
+        replaced.insert(("header", crate::secrets::HTTP_AUTH_KEY.into()));
+        for old in &before.env {
+            if old.key.eq_ignore_ascii_case("authorization") {
+                replaced.insert(("env", old.key.clone()));
+            }
+        }
+    }
+    finish_editor_entry_with_token(&mut prepared, before, entry, bearer.is_some())?;
+    let final_entry = prepared.servers.iter_mut().find(|s| s.id == id).unwrap();
+    // These local overrides are applied only after both team definition checks.
+    if let Some(overrides) = final_entry
+        .unknown_fields
+        .get_mut("memberSecretRefs")
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        for (location, key) in &replaced {
+            overrides.remove(&format!("{location}:{key}"));
+        }
+    }
+    if crate::secret_refs::is_shared(final_entry) && !crate::personal_sync::is_personal(&previous) {
+        for input in final_entry.launch.iter().flat_map(|launch| &launch.inputs) {
+            // Team sync restores local references from this map. Personal sync
+            // exports the updated input directly with no local override.
+            if replaced.contains(&("input", input.key.clone())) {
+                if let Some(reference) = crate::secret_refs::source(&input.unknown_fields)
+                    .map_err(|error| error.to_string())?
+                {
+                    let overrides = final_entry
+                        .unknown_fields
+                        .entry("memberSecretRefs")
+                        .or_insert_with(|| serde_json::json!({}));
+                    if !overrides.is_object() {
+                        *overrides = serde_json::json!({});
+                    }
+                    overrides[format!("input:{}", input.key)] = serde_json::json!(reference);
+                }
+            }
+        }
+    }
+    // A supplied header value replaces the old reference as it does in
+    // the standalone credential editor.
+    if let Some(headers) = final_entry
+        .unknown_fields
+        .get_mut("headerKeys")
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        for header in headers {
+            if let Some(header) = header.as_object_mut() {
+                let has_value = header
+                    .get("key")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|key| {
+                        replaced.contains(&("header", key.to_string()))
+                            && values.iter().any(|(written, _)| written == key)
+                    });
+                if has_value {
+                    header.remove("source");
+                }
+            }
+        }
+    }
+    let final_entry = &*final_entry;
+    let mut dropped = before
         .env
         .iter()
         .filter(|row| keychain_env(row))
-        .map(|row| row.key.clone())
-        .filter(|key| {
-            !declared_vault_key(next, key) && !shared_owner_declares(after, server_id, key)
-        })
-        .collect();
-    // A removed bearer also takes the sign-in that would mint a new one.
-    if dropped.contains(crate::secrets::HTTP_AUTH_KEY) {
-        dropped.extend(crate::remote::OAUTH_STATE_KEYS.map(String::from));
-    }
-    dropped
-}
-
-/// Commits an edit that may hand back a typed token (see
-/// [`take_remote_authorization`]). With a token, the token is stored first and
-/// the edit is committed with the bearer slot's declaration in the same
-/// registry write: a failed keychain write leaves the registry as it was, and
-/// a failed registry write rolls the keychain back. `edit` runs once on a copy
-/// to find the token, then again inside `write`'s registry write.
-pub fn commit_edit_storing_token<E, W>(
-    server_id: &str,
-    mut edit: E,
-    write: W,
-) -> Result<Registry, String>
-where
-    E: FnMut(&mut Registry) -> Result<Option<String>, String>,
-    W: FnOnce(&mut dyn FnMut(&mut Registry) -> Result<(), String>) -> Result<Registry, String>,
-{
-    let changed = || "This server changed while saving. Review it and save again.".to_string();
-    let before = read_registry_exact_or_default()?;
-    let mut prepared = before.clone();
-    let token = edit(&mut prepared)?;
-    let dropped = dropped_vault_keys(&before, &prepared, server_id);
-    let Some(token) = token else {
-        if dropped.is_empty() {
-            return write(&mut |registry| {
-                let previous = registry.clone();
-                match edit(registry)? {
-                    None if dropped_vault_keys(&previous, registry, server_id).is_empty() => Ok(()),
-                    _ => Err(changed()),
-                }
-            });
+        .map(|row| row.key.as_str())
+        .chain(
+            before
+                .launch
+                .iter()
+                .flat_map(|l| &l.inputs)
+                .filter(|i| i.secret && !i.unknown_fields.contains_key("source"))
+                .map(|i| i.key.as_str()),
+        )
+        .chain(
+            crate::import_credentials::has_imported_url(before)
+                .then_some(crate::secrets::IMPORTED_URL_KEY),
+        )
+        .filter(|key| !declared_vault_key(final_entry, key))
+        .collect::<std::collections::BTreeSet<_>>();
+    // A new empty row at a removed or moved-from name must not inherit
+    // the old row's secret, even if it uses the same keychain slot.
+    for row in before.env.iter().filter(|row| keychain_env(row)) {
+        let key = &row.key;
+        if clears_vault_row(snapshot, final_entry, key)
+            && !values.iter().any(|(written, _)| written == key)
+            && !(bearer.is_some() && key == crate::secrets::HTTP_AUTH_KEY)
+        {
+            dropped.insert(key);
         }
-        let _lock = acquire_auth_lock(server_id)?;
-        return crate::import_credentials::transaction(|writes| {
-            for key in &dropped {
-                writes.clear(server_id, key)?;
+    }
+    dropped.retain(|key| !shared_owner_declares(&previous, id, key));
+
+    // No stale OAuth refresh state can replace a manually entered bearer.
+    let sign_in = if bearer.is_some() || dropped.contains(crate::secrets::HTTP_AUTH_KEY) {
+        take_sign_in_using(
+            id,
+            crate::secrets::get_secret_result,
+            crate::secrets::delete_secret,
+            crate::secrets::set_secret,
+        )?
+    } else {
+        Vec::new()
+    };
+    let saved = crate::import_credentials::transaction(|writes| {
+        if let Some(imported) = &imported {
+            imported.transfer_into(id, writes, true)?;
+        }
+        for (key, value) in &values {
+            writes.write(id, key, value)?;
+        }
+        if let Some(token) = &bearer {
+            writes.write(id, crate::secrets::HTTP_AUTH_KEY, token)?;
+        }
+        // Every value the edit stops declaring goes with the registry write.
+        // A removed bearer slot is otherwise still sent
+        // (`remote::current_credential`), and a failed write puts it back.
+        for key in &dropped {
+            writes.clear(id, key)?;
+        }
+        write(&mut |latest| {
+            if !registry_matches(latest, &previous)? {
+                return Err(editor_race());
             }
-            write(&mut |registry| {
-                let previous = registry.clone();
-                if edit(registry)?.is_some()
-                    || dropped_vault_keys(&previous, registry, server_id) != dropped
-                {
-                    return Err(changed());
-                }
-                registry.secrets_generation = registry.secrets_generation.wrapping_add(1);
-                Ok(())
-            })
-        });
+            latest.update_server(final_entry.clone())?;
+            if !values.is_empty()
+                || bearer.is_some()
+                || imported.is_some()
+                || !dropped.is_empty()
+                || before.env != final_entry.env
+                || before.launch != final_entry.launch
+            {
+                latest.secrets_generation = latest.secrets_generation.wrapping_add(1);
+            }
+            Ok(())
+        })
+    })
+    .map_err(|error| {
+        with_sign_in_put_back(
+            error,
+            put_back_sign_in(id, &sign_in, crate::secrets::set_secret),
+        )
+    })?;
+    let approval_error = if (final_entry != before || snapshot.retry_reference_approval)
+        && crate::secret_refs::has_references(final_entry)
+    {
+        approve_own_reference(&saved, id).err()
+    } else {
+        None
     };
-    let legacy_keys = |before: &Registry, after: &Registry| {
-        let previous = before.servers.iter().find(|server| server.id == server_id);
-        let next = after.servers.iter().find(|server| server.id == server_id);
-        previous
-            .zip(next)
-            .into_iter()
-            .flat_map(|(previous, next)| {
-                previous.env.iter().filter(move |row| {
-                    row.secret
-                        && !row.unknown_fields.contains_key("source")
-                        && legacy_authorization_row(previous, row)
-                        && !next.env.iter().any(|after| after.key == row.key)
-                        && !crate::import_credentials::header_row(
-                            next.unknown_fields.get("headerKeys"),
-                            &row.key,
-                        )
-                        && !next
-                            .launch
-                            .iter()
-                            .flat_map(|launch| &launch.inputs)
-                            .any(|input| input.key == row.key)
-                })
-            })
-            .map(|row| row.key.clone())
-            .collect::<std::collections::BTreeSet<_>>()
-    };
-    let cleared = |before: &Registry, after: &Registry| {
-        let mut keys = legacy_keys(before, after);
-        keys.extend(dropped_vault_keys(before, after, server_id));
-        keys
-    };
-    let removed = cleared(&before, &prepared);
-    store_credential(
-        server_id,
-        crate::secrets::HTTP_AUTH_KEY,
-        &token,
-        true,
-        |_, _| {
-            crate::import_credentials::transaction(|writes| {
-                write(&mut |registry| {
-                    let before = registry.clone();
-                    if edit(registry)?.as_deref() != Some(token.as_str())
-                        || cleared(&before, registry) != removed
-                    {
-                        return Err(changed());
-                    }
-                    // After the edit: a carried-over row reads its old slot.
-                    for key in &removed {
-                        writes.clear(server_id, key)?;
-                    }
-                    registry.secrets_generation = registry.secrets_generation.wrapping_add(1);
-                    Ok(())
-                })
-            })
-        },
-    )
+    Ok(EditorSave {
+        registry: saved,
+        approval_error,
+    })
 }
 
-fn legacy_authorization_row(server: &ServerEntry, row: &registry::EnvVar) -> bool {
-    row.key.eq_ignore_ascii_case("authorization")
-        && !crate::import_credentials::header_row(server.unknown_fields.get("headerKeys"), &row.key)
-}
-
+#[cfg(test)]
 fn finish_editor_entry(
     registry: &mut Registry,
     before: &ServerEntry,
     mut entry: ServerEntry,
 ) -> Result<Option<String>, String> {
-    // Check the submitted definition and the final one after token conversion.
     refuse_team_definition_change(registry, before, &entry)?;
     let token = take_remote_authorization(before, &mut entry)?;
+    finish_editor_entry_with_token(registry, before, entry, token.is_some())?;
+    Ok(token)
+}
+
+fn finish_editor_entry_with_token(
+    registry: &mut Registry,
+    before: &ServerEntry,
+    mut entry: ServerEntry,
+    bearer: bool,
+) -> Result<(), String> {
     refuse_new_remote_env(Some(before), &entry)?;
-    if token.is_some() {
+    if bearer {
         let key = crate::secrets::HTTP_AUTH_KEY;
         let headers = entry.unknown_fields.get("headerKeys");
         entry.env.retain(|row| {
@@ -1664,9 +2052,10 @@ fn finish_editor_entry(
         launch.validate(&entry.args, true)?;
     }
     registry.update_server(entry)?;
-    Ok(token)
+    Ok(())
 }
 
+#[cfg(test)]
 pub fn apply_update_entry(
     registry: &mut Registry,
     entry: ServerEntry,
@@ -2417,25 +2806,16 @@ pub(crate) fn is_vaulted(entry: &crate::registry::EnvVar) -> bool {
     entry.secret || entry.unknown_fields.contains_key("source")
 }
 
-/// Saves the editor's fields and, when given, its plain environment values in
-/// one registry write.
+/// Saves fields and optional plain environment edits in one transaction.
 pub fn update_server_fields_and_env(
     server_id: &str,
     fields: ServerFields,
     env: Option<Vec<PlainEnvEdit>>,
 ) -> Result<Registry, String> {
-    update_server_fields_and_env_removing(server_id, fields, env, &[])
-}
-
-pub(crate) fn update_server_fields_and_env_removing(
-    server_id: &str,
-    fields: ServerFields,
-    env: Option<Vec<PlainEnvEdit>>,
-    removed: &[String],
-) -> Result<Registry, String> {
-    commit_edit_storing_token(
+    commit_server_edit(
         server_id,
-        |registry| apply_editor_fields(registry, server_id, fields.clone(), env.clone(), removed),
+        &EditorSnapshot::default(),
+        |before| draft_editor_fields(before, fields, env, &[]),
         |edit| Ok(registry::update(edit)?.0),
     )
 }
@@ -2447,29 +2827,85 @@ fn apply_update_server_fields_and_env(
     fields: ServerFields,
     env: Option<Vec<PlainEnvEdit>>,
 ) -> Result<Option<String>, String> {
-    apply_editor_fields(registry, server_id, fields, env, &[])
-}
-
-fn apply_editor_fields(
-    registry: &mut Registry,
-    server_id: &str,
-    fields: ServerFields,
-    env: Option<Vec<PlainEnvEdit>>,
-    removed: &[String],
-) -> Result<Option<String>, String> {
     let before = registry
         .servers
         .iter()
-        .find(|server| server.id == server_id)
-        .ok_or_else(|| format!("No server with id '{server_id}'"))?
+        .find(|s| s.id == server_id)
+        .unwrap()
         .clone();
+    let edited = draft_editor_fields(&before, fields, env, &[])?;
+    finish_editor_entry(registry, &before, edited)
+}
+
+pub(crate) fn draft_editor_fields(
+    before: &ServerEntry,
+    fields: ServerFields,
+    env: Option<Vec<PlainEnvEdit>>,
+    removed: &[String],
+) -> Result<ServerEntry, String> {
     let mut edited = before.clone();
     apply_fields(&mut edited, fields.normalized()?)?;
     drop_stored_rows(&mut edited, removed);
     if let Some(env) = env {
         apply_plain_env(&mut edited, env)?;
     }
-    finish_editor_entry(registry, &before, edited)
+    Ok(edited)
+}
+
+#[cfg(feature = "gtk-desktop")]
+pub(crate) fn draft_editor_rows(
+    before: &ServerEntry,
+    fields: ServerFields,
+    plain: Option<Vec<PlainEnvEdit>>,
+    rows: Vec<ValueRow>,
+    snapshot: &EditorSnapshot,
+) -> Result<ServerEntry, String> {
+    // Remove the old rows before applying plain edits so a credential whose
+    // row the user removed or renamed can be replaced with a plain value.
+    let mut entry = draft_editor_fields(before, fields, None, &[])?;
+    entry.env.retain(|row| !is_vaulted(row));
+    if let Some(plain) = plain {
+        apply_plain_env(&mut entry, plain)?;
+    }
+    for row in rows.into_iter().filter(|row| !row.key.trim().is_empty()) {
+        let original = snapshot.stored_rows.iter().find(|(_, to)| to == &row.key);
+        let mut edit = original
+            .and_then(|(from, _)| before.env.iter().find(|old| &old.key == from))
+            .cloned()
+            .unwrap_or(registry::EnvVar {
+                key: row.key.clone(),
+                value: None,
+                secret: row.secret,
+                unknown_fields: Default::default(),
+            });
+        edit.key = row.key;
+        edit.secret = row.secret || row.reference.is_some();
+        edit.value = (!row.value.is_empty() && row.reference.is_none()).then_some(row.value);
+        edit.unknown_fields.remove("source");
+        if let Some(reference) = row.reference {
+            edit.unknown_fields
+                .insert("source".into(), serde_json::json!({"ref": reference}));
+        }
+        if !edit.secret {
+            if let Some(portable) = row.portable {
+                edit.unknown_fields.insert(
+                    "portable".into(),
+                    serde_json::json!(portable && !crate::personal_sync::risky_sync_env(&edit.key)),
+                );
+            }
+        }
+        entry.env.push(edit);
+    }
+    // Legacy remote fallback uses registry row order. Keep positions unless
+    // a row is new or moved, including when another row is a reference.
+    entry.env.sort_by_key(|row| {
+        before
+            .env
+            .iter()
+            .position(|old| old.key == row.key)
+            .unwrap_or(usize::MAX)
+    });
+    Ok(entry)
 }
 
 fn drop_stored_rows(server: &mut ServerEntry, removed: &[String]) {
@@ -2560,6 +2996,81 @@ pub fn server_entry_for_probe(
     Ok(probe)
 }
 
+#[cfg(any(test, feature = "desktop", feature = "gtk-desktop"))]
+pub(crate) fn apply_probe_renames(
+    registry: &Registry,
+    before: &ServerEntry,
+    probe: &mut ServerEntry,
+    snapshot: &EditorSnapshot,
+) -> Result<std::collections::BTreeSet<String>, String> {
+    if snapshot
+        .secrets_generation
+        .is_some_and(|generation| generation != registry.secrets_generation)
+    {
+        return Err(editor_race());
+    }
+    let values = edit_vault_values(before, probe, snapshot)?;
+    for (key, value) in values {
+        if let Some(row) = probe.env.iter_mut().find(|row| row.key == key) {
+            row.value = Some(value);
+        }
+    }
+    Ok(before
+        .env
+        .iter()
+        .filter(|row| {
+            keychain_env(row)
+                && clears_vault_row(snapshot, probe, &row.key)
+                && !probe
+                    .env
+                    .iter()
+                    .any(|new| new.key == row.key && new.value.is_some())
+                && !shared_owner_declares(registry, &before.id, &row.key)
+        })
+        .map(|row| row.key.clone())
+        .collect())
+}
+
+/// Test imports an edited URL as Save does (`prepare_edited_credentials`). A
+/// URL that carries a credential rides along in this probe only, in place of
+/// the saved one.
+fn probe_edited_url(before: &ServerEntry, probe: &mut ServerEntry) -> Result<(), String> {
+    if probe.url == before.url || !is_remote_entry(probe) {
+        return Ok(());
+    }
+    let mut url_only = probe.clone();
+    url_only.env.clear();
+    url_only.command = None;
+    url_only.args.clear();
+    url_only.launch = None;
+    url_only.unknown_fields.remove("importedUrlKey");
+    let import = crate::import_credentials::Import::prepare(url_only, None).map_err(|error| {
+        error
+            .trim_end_matches(" Client config unchanged.")
+            .to_string()
+    })?;
+    let key = crate::secrets::IMPORTED_URL_KEY;
+    probe.url.clone_from(&import.entry.url);
+    probe.env.retain(|row| row.key != key);
+    match import.value(key) {
+        Some(url) => {
+            probe
+                .unknown_fields
+                .insert("importedUrlKey".into(), serde_json::json!(key));
+            probe.env.push(registry::EnvVar {
+                key: key.into(),
+                value: Some(url.into()),
+                secret: true,
+                unknown_fields: Default::default(),
+            });
+        }
+        None => {
+            probe.unknown_fields.remove("importedUrlKey");
+        }
+    }
+    Ok(())
+}
+
 /// The connection editor has the same row boundary as Save. A typed bearer
 /// stays in this probe only, so the connection never changes the saved token.
 pub(crate) fn validate_editor_probe(
@@ -2567,6 +3078,9 @@ pub(crate) fn validate_editor_probe(
     probe: &mut ServerEntry,
 ) -> Result<(), String> {
     refuse_new_remote_env(before, probe)?;
+    if let Some(before) = before {
+        probe_edited_url(before, probe)?;
+    }
     if is_remote_entry(probe) {
         let probe_id = probe.id.clone();
         let header_keys = probe.unknown_fields.get("headerKeys");
@@ -8350,6 +8864,937 @@ API_KEY = "synthetic-first-origin"
     }
 
     #[test]
+    fn editor_scrubs_arguments_and_remote_url_before_saving() {
+        use crate::secrets::{get_vault_secret_result, IMPORTED_URL_KEY};
+        crate::secrets::tests::with_isolated_vault(|| {
+            let local = add_server_with_rows(fields("local", "stdio"), vec![]).unwrap();
+            let mut edited = fields("local", "stdio");
+            edited.args = vec!["--token".into(), "synthetic-arg-token".into()];
+            let registry = update_server_fields(&local.id, edited).unwrap();
+            let local = &registry.servers[0];
+            assert_eq!(local.args, ["--token", "<launch-input>"]);
+            let input = &local.launch.as_ref().unwrap().inputs[0];
+            assert_eq!(
+                get_vault_secret_result(&local.id, &input.key)
+                    .unwrap()
+                    .as_deref(),
+                Some("synthetic-arg-token"),
+            );
+
+            let remote = add_server_with_rows(fields("remote", "http"), vec![]).unwrap();
+            let mut edited = fields("remote", "http");
+            let token_url = "https://example.invalid/mcp?token=synthetic-url-token";
+            edited.url = Some(token_url.into());
+            let registry = update_server_fields_and_env(&remote.id, edited, Some(vec![])).unwrap();
+            let remote = registry
+                .servers
+                .iter()
+                .find(|server| server.id == remote.id)
+                .unwrap();
+            assert!(crate::import_credentials::has_imported_url(remote));
+            assert_eq!(remote.url.as_deref(), Some("https://example.invalid/mcp"));
+            assert_eq!(
+                get_vault_secret_result(&remote.id, IMPORTED_URL_KEY)
+                    .unwrap()
+                    .as_deref(),
+                Some(token_url),
+            );
+            let disk = std::fs::read_to_string(registry::resolved_path().unwrap()).unwrap();
+            assert!(!disk.contains("synthetic-arg-token"));
+            assert!(!disk.contains("synthetic-url-token"));
+
+            update_server_fields(&remote.id, fields("remote", "http")).unwrap();
+            let registry = registry::load().unwrap();
+            let remote = registry
+                .servers
+                .iter()
+                .find(|server| server.id == remote.id)
+                .unwrap();
+            assert!(!crate::import_credentials::has_imported_url(remote));
+            assert_eq!(
+                get_vault_secret_result(&remote.id, IMPORTED_URL_KEY).unwrap(),
+                None
+            );
+        });
+    }
+
+    #[test]
+    fn editor_migrates_kept_inline_credentials_without_overriding_typed_values() {
+        use crate::secrets::get_vault_secret_result;
+        crate::secrets::tests::with_isolated_vault(|| {
+            let mut registry = Registry::default();
+            let mut entry = entry_from_fields(fields("legacy", "stdio")).unwrap();
+            let id = entry.id.clone();
+            entry.env = serde_json::from_value(serde_json::json!([
+                {"key":"TOKEN","value":"synthetic-inline","secret":true},
+                {"key":"TYPED","value":"synthetic-replaced","secret":true},
+                {"key":"RECREATED","value":"synthetic-forgotten","secret":true}
+            ]))
+            .unwrap();
+            registry.servers.push(entry);
+            registry::save(&registry).unwrap();
+            let snapshot = EditorSnapshot {
+                secrets_generation: Some(registry.secrets_generation),
+                stored_rows: vec![
+                    ("TOKEN".into(), "TOKEN".into()),
+                    ("TYPED".into(), "TYPED".into()),
+                ],
+                ..Default::default()
+            };
+            let draft = |before: &ServerEntry| {
+                let mut entry = before.clone();
+                entry.env[0].value = None;
+                entry.env[1].value = Some("synthetic-typed".into());
+                entry.env[2].value = None;
+                Ok(entry)
+            };
+            let result = commit_server_edit(&id, &snapshot, draft, |_| Err("write failed".into()));
+            assert_eq!(result.unwrap_err(), "write failed");
+            assert_eq!(read_registry_exact().unwrap().servers, registry.servers);
+            assert_eq!(get_vault_secret_result(&id, "TOKEN").unwrap(), None);
+
+            let saved =
+                commit_server_edit(&id, &snapshot, draft, |edit| Ok(registry::update(edit)?.0))
+                    .unwrap();
+            assert_eq!(
+                get_vault_secret_result(&id, "TOKEN").unwrap().as_deref(),
+                Some("synthetic-inline")
+            );
+            assert_eq!(
+                get_vault_secret_result(&id, "TYPED").unwrap().as_deref(),
+                Some("synthetic-typed")
+            );
+            assert_eq!(get_vault_secret_result(&id, "RECREATED").unwrap(), None);
+            assert!(saved.servers[0].env.iter().all(|row| row.value.is_none()));
+            assert_eq!(saved.secrets_generation, registry.secrets_generation + 1);
+            let disk = std::fs::read_to_string(registry::resolved_path().unwrap()).unwrap();
+            for value in [
+                "synthetic-inline",
+                "synthetic-replaced",
+                "synthetic-forgotten",
+                "synthetic-typed",
+            ] {
+                assert!(!disk.contains(value));
+            }
+        });
+    }
+
+    #[test]
+    fn editor_applies_renames_and_clears_to_the_probe_without_writing_vault_values() {
+        use crate::secrets::{get_vault_secret_result, tests::with_isolated_vault};
+        with_isolated_vault(|| {
+            let saved = add_server_with_rows(
+                fields("demo", "stdio"),
+                vec![
+                    row("TOKEN", "synthetic-old-value", true),
+                    row("KEPT", "synthetic-kept", true),
+                ],
+            )
+            .unwrap();
+            let before = &saved.registry.servers[0];
+            let snapshot = EditorSnapshot {
+                secrets_generation: Some(saved.registry.secrets_generation),
+                stored_rows: vec![
+                    ("TOKEN".into(), "MOVED".into()),
+                    ("KEPT".into(), "KEPT".into()),
+                ],
+                ..Default::default()
+            };
+            let mut probe = before.clone();
+            let mut renamed = probe.env[0].clone();
+            renamed.key = "MOVED".into();
+            probe.env.push(renamed);
+            let cleared =
+                apply_probe_renames(&saved.registry, before, &mut probe, &snapshot).unwrap();
+            assert_eq!(cleared, ["TOKEN".to_string()].into());
+            assert_eq!(probe.env[2].value.as_deref(), Some("synthetic-old-value"));
+            assert_eq!(probe.env[0].value, None);
+            assert_eq!(probe.env[1].value, None);
+            assert_eq!(probe.launch.unwrap().required_env, ["MOVED", "KEPT"]);
+            assert_eq!(
+                get_vault_secret_result(&saved.id, "TOKEN")
+                    .unwrap()
+                    .as_deref(),
+                Some("synthetic-old-value")
+            );
+            assert_eq!(get_vault_secret_result(&saved.id, "MOVED").unwrap(), None);
+        });
+    }
+
+    #[test]
+    fn editor_probe_clears_a_remote_bearer_without_using_or_erasing_it() {
+        crate::secrets::tests::with_isolated_vault(|| {
+            let endpoint = HeaderEndpoint::new();
+            let mut fields = fields("demo", "http");
+            fields.url = Some(endpoint.url.clone());
+            let key = crate::secrets::HTTP_AUTH_KEY;
+            let saved =
+                add_server_with_rows(fields, vec![row(key, "synthetic-remote-bearer", true)])
+                    .unwrap();
+            let before = &saved.registry.servers[0];
+            let mut probe = before.clone();
+            let snapshot = EditorSnapshot {
+                secrets_generation: Some(saved.registry.secrets_generation),
+                ..Default::default()
+            };
+            let cleared =
+                apply_probe_renames(&saved.registry, before, &mut probe, &snapshot).unwrap();
+            validate_editor_probe(Some(before), &mut probe).unwrap();
+            assert_eq!(cleared, [key.to_string()].into());
+            let result = crate::server_runtime::probe_one_with_mode(&probe, Some(&cleared));
+            assert!(result.ok, "{result:?}");
+            assert!(endpoint.values("Authorization").is_empty());
+            assert_eq!(
+                crate::secrets::get_vault_secret_result(&saved.id, key)
+                    .unwrap()
+                    .as_deref(),
+                Some("synthetic-remote-bearer")
+            );
+
+            let result =
+                crate::server_runtime::probe_one_with_mode(before, Some(&Default::default()));
+            assert!(result.ok, "{result:?}");
+            assert!(endpoint
+                .values("Authorization")
+                .iter()
+                .all(|value| value == "Bearer synthetic-remote-bearer"));
+            assert!(!endpoint.values("Authorization").is_empty());
+
+            // A typed Authorization row maps back to the canonical bearer slot,
+            // even when the editor also removed that slot's previous row.
+            probe.env = serde_json::from_value(serde_json::json!([
+                {"key": "Authorization", "secret": true, "value": "synthetic-probe-replacement"}
+            ]))
+            .unwrap();
+            let cleared =
+                apply_probe_renames(&saved.registry, before, &mut probe, &snapshot).unwrap();
+            validate_editor_probe(Some(before), &mut probe).unwrap();
+            let result = crate::server_runtime::probe_one_with_mode(&probe, Some(&cleared));
+            assert!(result.ok, "{result:?}");
+            assert_eq!(
+                endpoint.values("Authorization").last().map(String::as_str),
+                Some("Bearer synthetic-probe-replacement")
+            );
+            assert_eq!(
+                crate::secrets::get_vault_secret_result(&saved.id, key)
+                    .unwrap()
+                    .as_deref(),
+                Some("synthetic-remote-bearer")
+            );
+        });
+    }
+
+    #[test]
+    fn editor_probe_keeps_an_unmodified_legacy_remote_credential() {
+        crate::secrets::tests::with_isolated_vault(|| {
+            let endpoint = HeaderEndpoint::new();
+            let entry: ServerEntry = serde_json::from_value(serde_json::json!({
+                "id": "legacy-remote-probe", "name": "Legacy remote probe", "transport": "http",
+                "url": endpoint.url, "env": [{"key": "LEGACY_TOKEN", "secret": true}]
+            }))
+            .unwrap();
+            registry::save(&Registry {
+                servers: vec![entry.clone()],
+                ..Default::default()
+            })
+            .unwrap();
+            crate::secrets::set_secret(&entry.id, "LEGACY_TOKEN", "synthetic-legacy-bearer")
+                .unwrap();
+
+            let result =
+                crate::server_runtime::probe_one_with_mode(&entry, Some(&Default::default()));
+            assert!(result.ok, "{result:?}");
+            assert_eq!(
+                endpoint.values("Authorization").first().map(String::as_str),
+                Some("Bearer synthetic-legacy-bearer")
+            );
+        });
+    }
+
+    #[test]
+    fn editor_launch_reference_change_updates_the_matching_sync_record() {
+        crate::secrets::tests::with_isolated_vault(|| {
+            for personal in [false, true] {
+                let old_ref = "op://Private/Server/old";
+                let new_ref = "op://Private/Server/new";
+                let mut registry =
+                    team_registry(if personal { "admin" } else { "member" }, personal);
+                let mut team_server = react_entry(serde_json::Value::Null);
+                team_server.id = format!("fixture-{personal}");
+                team_server.source = Some("team:acme".into());
+                for row in &mut team_server.env {
+                    if row.secret {
+                        row.value = None;
+                    }
+                }
+                let input = &mut team_server.launch.as_mut().unwrap().inputs[1];
+                assert_eq!(input.key, "SECRET");
+                input.value = None;
+                input
+                    .unknown_fields
+                    .insert("source".into(), serde_json::json!({"ref": old_ref}));
+                team_server.unknown_fields.insert(
+                    "memberSecretRefs".into(),
+                    serde_json::json!({"input:SECRET": old_ref, "env:API_KEY": old_ref}),
+                );
+                registry.servers = vec![team_server.clone()];
+                registry::save(&registry).unwrap();
+                let result = commit_server_edit(
+                    &team_server.id,
+                    &EditorSnapshot::default(),
+                    |before| {
+                        let mut entry = before.clone();
+                        entry.launch.as_mut().unwrap().inputs[1]
+                            .unknown_fields
+                            .insert("source".into(), serde_json::json!({"ref": new_ref}));
+                        Ok(entry)
+                    },
+                    |edit| Ok(registry::update(edit)?.0),
+                )
+                .unwrap();
+                let server = &result.servers[0];
+                let input_reference = |server: &ServerEntry| {
+                    let input = &server.launch.as_ref().unwrap().inputs[1];
+                    crate::secret_refs::source(&input.unknown_fields)
+                        .unwrap()
+                        .map(str::to_owned)
+                };
+                assert_eq!(input_reference(server).as_deref(), Some(new_ref));
+                let overrides = &server.unknown_fields["memberSecretRefs"];
+                assert_eq!(overrides["env:API_KEY"], old_ref);
+                if personal {
+                    assert!(overrides.get("input:SECRET").is_none());
+                } else {
+                    assert_eq!(overrides["input:SECRET"], new_ref);
+                    crate::teams::restore_local_references(&mut team_server, server);
+                    assert_eq!(input_reference(&team_server).as_deref(), Some(new_ref));
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn editor_approval_failure_returns_committed_generation_for_a_retry() {
+        crate::secrets::tests::with_isolated_vault(|| {
+            let mut registry = team_registry("admin", true);
+            let mut server = entry_from_fields(fields("demo", "stdio")).unwrap();
+            server.source = Some("shared".into());
+            let id = server.id.clone();
+            registry.servers = vec![server];
+            registry::save(&registry).unwrap();
+            let approval_path = registry::conduit_dir()
+                .unwrap()
+                .join("secret-reference-approvals.json");
+            std::fs::create_dir(&approval_path).unwrap();
+            let edit = commit_server_edit_outcome(
+                &id,
+                &EditorSnapshot {
+                    secrets_generation: Some(registry.secrets_generation),
+                    ..Default::default()
+                },
+                |before| {
+                    let mut server = before.clone();
+                    server.env = serde_json::from_value(serde_json::json!([
+                        {"key": "REF", "secret": true, "source": {"ref": "op://Private/Service/token"}},
+                    ])).unwrap();
+                    Ok(server)
+                },
+                |edit| Ok(registry::update(edit)?.0),
+            ).unwrap();
+            assert!(edit.approval_error.is_some());
+            assert_eq!(
+                edit.registry.secrets_generation,
+                registry.secrets_generation + 1
+            );
+            assert_eq!(registry::load().unwrap().servers, edit.registry.servers);
+            assert!(crate::secret_refs::check_approval(&edit.registry.servers[0]).is_err());
+
+            std::fs::remove_dir(&approval_path).unwrap();
+            let retried = commit_server_edit_outcome(
+                &id,
+                &EditorSnapshot {
+                    secrets_generation: Some(edit.registry.secrets_generation),
+                    stored_rows: vec![("REF".into(), "REF".into())],
+                    retry_reference_approval: true,
+                },
+                |before| Ok(before.clone()),
+                |retry| Ok(registry::update(retry)?.0),
+            )
+            .unwrap();
+            assert_eq!(retried.approval_error, None);
+            assert_eq!(
+                retried.registry.secrets_generation,
+                edit.registry.secrets_generation
+            );
+            assert!(crate::secret_refs::check_approval(&retried.registry.servers[0]).is_ok());
+        });
+    }
+
+    #[test]
+    fn editor_renames_and_removes_credentials_with_a_transactional_registry_commit() {
+        use crate::secrets::get_vault_secret_result;
+        crate::secrets::tests::with_isolated_vault(|| {
+            let saved = add_server_with_rows(
+                fields("demo", "stdio"),
+                vec![
+                    row("ORIGINAL", "synthetic-renamed", true),
+                    row("REMOVED", "synthetic-removed", true),
+                ],
+            )
+            .unwrap();
+            let (opened, ()) = registry::update(|registry| {
+                registry.servers[0].unknown_fields.insert(
+                    "memberSecretRefs".into(),
+                    serde_json::json!({
+                        "env:ORIGINAL": "op://Private/Server/old",
+                        "header:ORIGINAL": "op://Private/Server/old",
+                        "env:RENAMED": "op://Private/Server/new",
+                        "header:RENAMED": "op://Private/Server/new",
+                    }),
+                );
+                Ok(())
+            })
+            .unwrap();
+            let snapshot = EditorSnapshot {
+                retry_reference_approval: false,
+                secrets_generation: Some(opened.secrets_generation),
+                stored_rows: vec![("ORIGINAL".into(), "RENAMED".into())],
+            };
+            let draft = |before: &ServerEntry| {
+                let mut entry = before.clone();
+                entry.env.retain(|row| row.key == "ORIGINAL");
+                entry.env[0].key = "RENAMED".into();
+                // A new blank row may reuse the old name, but must not inherit its value.
+                entry.env.push(registry::EnvVar {
+                    key: "ORIGINAL".into(),
+                    value: None,
+                    secret: true,
+                    unknown_fields: Default::default(),
+                });
+                Ok(entry)
+            };
+            let value = |key| get_vault_secret_result(&saved.id, key).unwrap();
+            let error = commit_server_edit(&saved.id, &snapshot, draft, |edit| {
+                edit(&mut opened.clone())?;
+                assert_eq!(value("RENAMED").as_deref(), Some("synthetic-renamed"));
+                // Removed values go in the same transaction and come back on failure.
+                assert_eq!(value("REMOVED"), None);
+                assert_eq!(value("ORIGINAL"), None);
+                Err("injected registry write failure".into())
+            })
+            .unwrap_err();
+            assert_eq!(error, "injected registry write failure");
+            assert_eq!(registry::load().unwrap().servers, opened.servers);
+            assert_eq!(value("RENAMED"), None);
+            assert_eq!(value("ORIGINAL").as_deref(), Some("synthetic-renamed"));
+            assert_eq!(value("REMOVED").as_deref(), Some("synthetic-removed"));
+
+            let (result, reads) = crate::secrets::tests::vault_reads_during(|| {
+                commit_server_edit(&saved.id, &snapshot, draft, |edit| {
+                    Ok(registry::update(edit)?.0)
+                })
+            });
+            let result = result.unwrap();
+            let from_slot = format!("{}/ORIGINAL", saved.id);
+            let to_slot = format!("{}/RENAMED", saved.id);
+            let prepare_write = reads.iter().position(|slot| slot == &to_slot).unwrap();
+            let prepare_clear = reads.iter().rposition(|slot| slot == &from_slot).unwrap();
+            assert!(prepare_write < prepare_clear, "{reads:?}");
+            assert_eq!(result.servers[0].env[0].key, "RENAMED");
+            assert_eq!(result.servers[0].env[0].value, None);
+            assert_eq!(result.servers[0].env.len(), 2);
+            assert_eq!(
+                result.servers[0].unknown_fields["memberSecretRefs"],
+                serde_json::json!({})
+            );
+            assert_eq!(
+                result.servers[0].launch.as_ref().unwrap().required_env,
+                ["RENAMED"],
+            );
+            assert_eq!(value("RENAMED").as_deref(), Some("synthetic-renamed"));
+            assert_eq!(value("ORIGINAL"), None);
+            assert_eq!(value("REMOVED"), None);
+        });
+    }
+
+    #[test]
+    fn editor_refuses_blank_names_and_unticked_credentials_without_values() {
+        use crate::secrets::get_vault_secret_result;
+        crate::secrets::tests::with_isolated_vault(|| {
+            let saved = add_server_with_rows(
+                fields("demo", "stdio"),
+                vec![row("TOKEN", "synthetic-saved-token", true)],
+            )
+            .unwrap();
+            for (name, error) in [("", NAME_THIS_VARIABLE), ("RENAMED", KEEP_IN_KEYCHAIN)] {
+                let snapshot = EditorSnapshot {
+                    retry_reference_approval: false,
+                    secrets_generation: Some(saved.registry.secrets_generation),
+                    stored_rows: vec![("TOKEN".into(), name.into())],
+                };
+                let error = row_edit_error("TOKEN", error);
+                let result = commit_server_edit(
+                    &saved.id,
+                    &snapshot,
+                    |before| {
+                        let mut entry = before.clone();
+                        entry.env[0].key = name.into();
+                        entry.env[0].secret = false;
+                        if name.is_empty() {
+                            // Both shells omit blank rows from the submitted entry.
+                            entry.env.clear();
+                        }
+                        Ok(entry)
+                    },
+                    |_| panic!("invalid credentials reached the registry write"),
+                );
+                assert_eq!(result.unwrap_err(), error);
+                assert_eq!(registry::load().unwrap().servers, saved.registry.servers);
+                assert_eq!(
+                    get_vault_secret_result(&saved.id, "TOKEN")
+                        .unwrap()
+                        .as_deref(),
+                    Some("synthetic-saved-token"),
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn editor_converts_a_credential_to_an_explicit_plain_value() {
+        use crate::secrets::get_vault_secret_result;
+        crate::secrets::tests::with_isolated_vault(|| {
+            let saved = add_server_with_rows(
+                fields("demo", "stdio"),
+                vec![row("TOKEN", "synthetic-old-token", true)],
+            )
+            .unwrap();
+            let snapshot = EditorSnapshot {
+                retry_reference_approval: false,
+                secrets_generation: Some(saved.registry.secrets_generation),
+                stored_rows: vec![("TOKEN".into(), "TOKEN".into())],
+            };
+            let registry = commit_server_edit(
+                &saved.id,
+                &snapshot,
+                |before| {
+                    let mut entry = before.clone();
+                    entry.env[0].secret = false;
+                    entry.env[0].value = Some("explicitly-plain".into());
+                    Ok(entry)
+                },
+                |edit| Ok(registry::update(edit)?.0),
+            )
+            .unwrap();
+            let edited = &registry.servers[0].env[0];
+            assert!(!edited.secret);
+            assert_eq!(edited.value.as_deref(), Some("explicitly-plain"));
+            assert_eq!(get_vault_secret_result(&saved.id, "TOKEN").unwrap(), None);
+        });
+    }
+
+    #[test]
+    fn editor_refuses_an_open_snapshot_after_a_concurrent_secret_update() {
+        use crate::secrets::get_vault_secret_result;
+        crate::secrets::tests::with_isolated_vault(|| {
+            for update_key in ["TOKEN", "ADDED"] {
+                let saved = add_server_with_rows(
+                    fields(update_key, "stdio"),
+                    vec![row("TOKEN", "synthetic-original", true)],
+                )
+                .unwrap();
+                let snapshot = EditorSnapshot {
+                    retry_reference_approval: false,
+                    secrets_generation: Some(saved.registry.secrets_generation),
+                    stored_rows: vec![],
+                };
+                let concurrent =
+                    set_server_secret(&saved.id, update_key, "synthetic-concurrent").unwrap();
+                let result = commit_server_edit(
+                    &saved.id,
+                    &snapshot,
+                    |before| {
+                        let mut entry = before.clone();
+                        entry.env.clear();
+                        Ok(entry)
+                    },
+                    |_| panic!("stale editor reached the registry write"),
+                );
+                assert_eq!(result.unwrap_err(), editor_race());
+                assert_eq!(registry::load().unwrap().servers, concurrent.servers);
+                assert_eq!(
+                    get_vault_secret_result(&saved.id, update_key)
+                        .unwrap()
+                        .as_deref(),
+                    Some("synthetic-concurrent"),
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn editor_preserves_legacy_credentials_during_unrelated_edits() {
+        let mut before = entry_from_fields(fields("demo", "stdio")).unwrap();
+        before.args = vec!["--token".into(), "synthetic-legacy-argument".into()];
+        before.env.push(registry::EnvVar {
+            key: "TOKEN".into(),
+            value: Some("synthetic-legacy-environment".into()),
+            secret: true,
+            unknown_fields: Default::default(),
+        });
+        let mut edited = before.clone();
+        edited.name = "Updated label".into();
+        assert!(prepare_edited_credentials(&before, &mut edited)
+            .unwrap()
+            .is_none());
+        edited.command = Some("other-command".into());
+        let import = prepare_edited_credentials(&before, &mut edited)
+            .unwrap()
+            .unwrap();
+        assert_eq!(edited.args, before.args);
+        assert!(import.entry.env.is_empty());
+        assert!(import.entry.args.is_empty());
+
+        let id = before.id.clone();
+        before.unknown_fields.insert(
+            "personalSyncCredentialDestination".into(),
+            serde_json::json!("legacy-destination"),
+        );
+        let mut registry = Registry::default();
+        registry.servers.push(before);
+        assert!(crate::local_auth::owner_in(&registry, &id).is_err());
+        assert!(shared_owner_declares(&registry, &id, "TOKEN"));
+    }
+
+    /// A value another server of the same owner still declares is kept; one that only a
+    /// different owner declares, or nobody declares, is not.
+    #[test]
+    fn a_removed_row_keeps_its_value_while_the_same_owner_still_declares_it() {
+        let token = registry::EnvVar {
+            key: "TOKEN".into(),
+            value: None,
+            secret: true,
+            unknown_fields: Default::default(),
+        };
+        let mut personal = entry_from_fields(fields("personal", "stdio")).unwrap();
+        let mut copy = entry_from_fields(fields("copy", "stdio")).unwrap();
+        personal.id = "personal".into();
+        copy.id = "copy".into();
+        personal.env.push(token.clone());
+        copy.env.push(token);
+        let (personal_id, copy_id) = (personal.id.clone(), copy.id.clone());
+        let mut registry = Registry {
+            servers: vec![personal, copy],
+            ..Default::default()
+        };
+        let owned_by = |registry: &mut Registry, copy_owner: &str| {
+            registry.unknown_fields.insert(
+                "personalSyncCredentialDestinations".into(),
+                serde_json::json!({ &personal_id: "destination", &copy_id: "destination" }),
+            );
+            registry.unknown_fields.insert(
+                "personalSyncCredentialOwners".into(),
+                serde_json::json!({ &personal_id: "owner", &copy_id: copy_owner }),
+            );
+        };
+        owned_by(&mut registry, "owner");
+        assert_eq!(
+            crate::local_auth::owner_in(&registry, &copy_id).unwrap(),
+            "owner"
+        );
+        assert!(shared_owner_declares(&registry, &personal_id, "TOKEN"));
+        assert!(!shared_owner_declares(&registry, &personal_id, "OTHER"));
+
+        owned_by(&mut registry, "someone-else");
+        assert!(!shared_owner_declares(&registry, &personal_id, "TOKEN"));
+
+        owned_by(&mut registry, "owner");
+        registry.servers[1].env.clear();
+        assert!(!shared_owner_declares(&registry, &personal_id, "TOKEN"));
+    }
+
+    #[test]
+    fn editor_rejects_duplicate_rows_and_credential_slot_collisions() {
+        crate::secrets::tests::with_isolated_vault(|| {
+            let saved = add_server_with_rows(
+                fields("demo", "stdio"),
+                vec![row("TOKEN", "synthetic-original", true)],
+            )
+            .unwrap();
+            let slot = crate::import_credentials::imported_arg_key(1);
+            let snapshot = EditorSnapshot {
+                retry_reference_approval: false,
+                secrets_generation: Some(saved.registry.secrets_generation),
+                stored_rows: vec![("TOKEN".into(), "TOKEN".into())],
+            };
+            for (name, arguments, expected) in [
+                ("TOKEN", None, "Use each variable name once"),
+                (
+                    slot.as_str(),
+                    Some(vec!["--token".into(), "synthetic-argument".into()]),
+                    NAME_USED_BY_ARGUMENT,
+                ),
+            ] {
+                let error = commit_server_edit(
+                    &saved.id,
+                    &snapshot,
+                    |before| {
+                        let mut entry = before.clone();
+                        entry.args = arguments.unwrap_or_else(|| before.args.clone());
+                        entry.env.push(registry::EnvVar {
+                            key: name.into(),
+                            value: Some("synthetic-proposed".into()),
+                            secret: true,
+                            unknown_fields: Default::default(),
+                        });
+                        Ok(entry)
+                    },
+                    |_| panic!("invalid rows reached the registry write"),
+                )
+                .unwrap_err();
+                assert!(error.contains(expected), "{error}");
+            }
+            let mut duplicate = snapshot;
+            duplicate.stored_rows.push(("TOKEN".into(), "TOKEN".into()));
+            assert_eq!(
+                commit_server_edit(
+                    &saved.id,
+                    &duplicate,
+                    |before| Ok(before.clone()),
+                    |_| panic!("duplicate identities reached the registry write")
+                )
+                .unwrap_err(),
+                editor_race(),
+            );
+            assert_eq!(registry::load().unwrap().servers, saved.registry.servers);
+        });
+    }
+
+    #[test]
+    fn editor_rejects_carrying_a_local_secret_into_a_remote_bearer() {
+        crate::secrets::tests::with_isolated_vault(|| {
+            let saved = add_server_with_rows(
+                fields("demo", "stdio"),
+                vec![row("LOCAL_TOKEN", "synthetic-local-value", true)],
+            )
+            .unwrap();
+            let snapshot = EditorSnapshot {
+                retry_reference_approval: false,
+                secrets_generation: Some(saved.registry.secrets_generation),
+                stored_rows: vec![("LOCAL_TOKEN".into(), "Authorization".into())],
+            };
+            let result = commit_server_edit(
+                &saved.id,
+                &snapshot,
+                |before| {
+                    let mut entry = draft_editor_fields(before, fields("demo", "http"), None, &[])?;
+                    entry.env[0].key = "Authorization".into();
+                    Ok(entry)
+                },
+                |_| panic!("local credential reached a remote save"),
+            );
+            assert_eq!(result.unwrap_err(), remote_env_refusal("LOCAL_TOKEN"));
+            assert_eq!(registry::load().unwrap().servers, saved.registry.servers);
+            assert_eq!(
+                crate::secrets::get_vault_secret_result(&saved.id, crate::secrets::HTTP_AUTH_KEY)
+                    .unwrap(),
+                None,
+            );
+            let remote = add_server_with_rows(fields("remote", "http"), vec![]).unwrap();
+            let reserved = crate::secrets::IMPORTED_URL_KEY;
+            let new_url = Some("https://example.invalid/edited".into());
+            let denied = commit_server_edit(
+                &remote.id,
+                &EditorSnapshot::default(),
+                |before| {
+                    let mut entry =
+                        with_sent_row(before, reserved, Some("op://Private/Server/url"));
+                    entry.url = new_url;
+                    Ok(entry)
+                },
+                |_| panic!("a reserved URL credential row reached the registry write"),
+            )
+            .unwrap_err();
+            assert_eq!(denied, remote_env_refusal(reserved));
+
+            let mut before = remote
+                .registry
+                .servers
+                .iter()
+                .find(|entry| entry.id == remote.id)
+                .unwrap()
+                .clone();
+            before = with_sent_row(&before, "LEGACY_TOKEN", None);
+            let mut probe = before.clone();
+            probe.env[0].key = "OTHER_TOKEN".into();
+            let renamed = EditorSnapshot {
+                retry_reference_approval: false,
+                secrets_generation: None,
+                stored_rows: vec![("LEGACY_TOKEN".into(), "OTHER_TOKEN".into())],
+            };
+            assert_eq!(
+                edit_vault_values(&before, &mut probe, &renamed).unwrap_err(),
+                remote_env_refusal("OTHER_TOKEN"),
+            );
+        });
+    }
+
+    #[test]
+    fn editor_validates_the_submitted_team_definition_before_bearer_conversion() {
+        crate::secrets::tests::with_isolated_vault(|| {
+            let mut registry = team_registry("member", false);
+            let managed = &mut registry.servers[0];
+            managed.transport = "http".into();
+            managed.command = None;
+            managed.url = Some("https://example.invalid/mcp".into());
+            managed.env = vec![registry::EnvVar {
+                key: crate::secrets::HTTP_AUTH_KEY.into(),
+                value: None,
+                secret: true,
+                unknown_fields: Default::default(),
+            }];
+            registry::save(&registry).unwrap();
+            let error = commit_server_edit(
+                "managed",
+                &EditorSnapshot::default(),
+                |before| {
+                    let mut entry = before.clone();
+                    entry.env.push(registry::EnvVar {
+                        key: "Authorization".into(),
+                        value: Some("synthetic-proposed".into()),
+                        secret: true,
+                        unknown_fields: Default::default(),
+                    });
+                    Ok(entry)
+                },
+                |_| panic!("modified team definition reached the registry write"),
+            )
+            .unwrap_err();
+            assert_eq!(error, TEAM_MANAGED);
+            assert_eq!(registry::load().unwrap().servers, registry.servers);
+        });
+    }
+
+    #[test]
+    fn editor_replaces_environment_and_launch_values_and_clears_old_overrides() {
+        crate::secrets::tests::with_isolated_vault(|| {
+            let saved = add_react(react_entry(serde_json::Value::Null)).unwrap();
+            let vars = [
+                ("API_KEY", "env:API_KEY"),
+                ("API_KEY", "header:API_KEY"),
+                ("OLD_KEY", "env:OLD_KEY"),
+                ("OLD_KEY", "header:OLD_KEY"),
+                ("DROPPED", "env:DROPPED"),
+                ("DROPPED", "header:DROPPED"),
+                ("SECRET", "input:SECRET"),
+            ];
+            let (before, ()) = registry::update(|registry| {
+                let server = &mut registry.servers[0];
+                server.unknown_fields.insert(
+                    "memberSecretRefs".into(),
+                    serde_json::Value::Object(
+                        vars.into_iter()
+                            .map(|(_, location)| {
+                                (
+                                    location.into(),
+                                    serde_json::json!("op://Private/Server/old"),
+                                )
+                            })
+                            .collect(),
+                    ),
+                );
+                for key in ["OLD_KEY", "DROPPED"] {
+                    server.env.push(registry::EnvVar {
+                        key: key.into(),
+                        value: None,
+                        secret: true,
+                        unknown_fields: Default::default(),
+                    });
+                }
+                Ok(())
+            })
+            .unwrap();
+            let snapshot = EditorSnapshot {
+                retry_reference_approval: false,
+                secrets_generation: Some(before.secrets_generation),
+                stored_rows: vec![
+                    ("API_KEY".into(), "API_KEY".into()),
+                    ("OLD_KEY".into(), "NEW_KEY".into()),
+                    ("VAULT_TOKEN".into(), "VAULT_TOKEN".into()),
+                ],
+            };
+            let draft = |before: &ServerEntry, env_value: &str, launch_value: &str| {
+                let mut entry = before.clone();
+                entry.args.push("--diagnostic".into());
+                entry.env.retain_mut(|row| {
+                    if row.key == "OLD_KEY" {
+                        row.key = "NEW_KEY".into();
+                        row.value = Some("synthetic-new-key-value".into());
+                    }
+                    if row.key == "API_KEY" {
+                        row.value = Some(env_value.into());
+                    }
+                    row.key != "DROPPED"
+                });
+                entry
+                    .launch
+                    .as_mut()
+                    .unwrap()
+                    .inputs
+                    .iter_mut()
+                    .find(|input| input.key == "SECRET")
+                    .unwrap()
+                    .value = Some(launch_value.into());
+                entry
+            };
+            for (env_value, launch_value) in [
+                ("<YOUR_API_KEY>", "synthetic-launch-replacement"),
+                ("synthetic-env-replacement", "<YOUR_API_KEY>"),
+            ] {
+                let error = commit_server_edit(
+                    &saved.id,
+                    &snapshot,
+                    |before| Ok(draft(before, env_value, launch_value)),
+                    |_| panic!("placeholder value reached the registry write"),
+                )
+                .unwrap_err();
+                assert_eq!(error, EMPTY_CREDENTIAL);
+            }
+            let registry = commit_server_edit(
+                &saved.id,
+                &snapshot,
+                |before| {
+                    Ok(draft(
+                        before,
+                        "synthetic-env-replacement",
+                        "synthetic-launch-replacement",
+                    ))
+                },
+                |edit| Ok(registry::update(edit)?.0),
+            )
+            .unwrap();
+            let server = &registry.servers[0];
+            for (key, value) in [
+                ("API_KEY", "synthetic-env-replacement"),
+                ("SECRET", "synthetic-launch-replacement"),
+                ("NEW_KEY", "synthetic-new-key-value"),
+            ] {
+                assert_eq!(
+                    crate::secrets::get_vault_secret_result(&saved.id, key)
+                        .unwrap()
+                        .as_deref(),
+                    Some(value)
+                );
+                assert!(!serde_json::to_string(server).unwrap().contains(value));
+            }
+            assert_eq!(
+                server.unknown_fields["memberSecretRefs"],
+                serde_json::json!({})
+            );
+        });
+    }
+
+    #[test]
     fn remote_editors_refuse_new_variables_before_save_or_probe() {
         crate::secrets::tests::with_isolated_vault(|| {
             for transport in ["http", "sse"] {
@@ -8566,11 +10011,17 @@ API_KEY = "synthetic-first-origin"
                 let (_, id) = registry::update(|registry| Ok(registry.add_server(stored))).unwrap();
                 set_secret(&id, "Authorization", "legacy-token").unwrap();
                 set_secret(&id, HTTP_AUTH_KEY, "previous-token").unwrap();
-                let editor = |registry: &mut Registry| {
+                registry::update(|registry| {
+                    registry.servers[0].unknown_fields.insert(
+                        "memberSecretRefs".into(),
+                        serde_json::json!({ (format!("env:{HTTP_AUTH_KEY}")): "op://Private/Server/old" }),
+                    );
+                    Ok(())
+                }).unwrap();
+                let editor = |before: &ServerEntry| {
                     if path == "gtk" {
-                        apply_editor_fields(
-                            registry,
-                            &id,
+                        draft_editor_fields(
+                            before,
                             fields("edited", "http"),
                             Some(vec![PlainEnvEdit {
                                 key: "Authorization".into(),
@@ -8580,7 +10031,7 @@ API_KEY = "synthetic-first-origin"
                             &["Authorization".into()],
                         )
                     } else {
-                        let mut entry = registry.servers[0].clone();
+                        let mut entry = before.clone();
                         entry.name = "edited".into();
                         entry.env[0] = registry::EnvVar {
                             key: "Authorization".into(),
@@ -8588,11 +10039,12 @@ API_KEY = "synthetic-first-origin"
                             secret: true,
                             unknown_fields: Default::default(),
                         };
-                        apply_update_entry(registry, entry)
+                        Ok(entry)
                     }
                 };
+                let snapshot = EditorSnapshot::default();
                 let old = registry::load().unwrap();
-                let error = commit_edit_storing_token(&id, editor, |edit| {
+                let error = commit_server_edit(&id, &snapshot, editor, |edit| {
                     assert_eq!(
                         get_secret_result(&id, HTTP_AUTH_KEY).unwrap().as_deref(),
                         Some("replacement")
@@ -8602,12 +10054,9 @@ API_KEY = "synthetic-first-origin"
                     Err("injected registry write failure".into())
                 })
                 .unwrap_err();
-                assert_eq!(
-                    error,
-                    "could not update the registry, so the keychain change was rolled back: injected registry write failure"
-                );
+                assert_eq!(error, "injected registry write failure");
                 let refused = crate::secrets::tests::with_failed_write(HTTP_AUTH_KEY, || {
-                    commit_edit_storing_token(&id, editor, |_| {
+                    commit_server_edit(&id, &snapshot, editor, |_| {
                         panic!("registry write after failed vault write")
                     })
                 });
@@ -8623,11 +10072,20 @@ API_KEY = "synthetic-first-origin"
                 );
                 assert_eq!(registry::load().unwrap().servers, old.servers);
                 let saved =
-                    commit_edit_storing_token(&id, editor, |edit| Ok(registry::update(edit)?.0))
-                        .unwrap();
+                    commit_server_edit(
+                        &id,
+                        &snapshot,
+                        editor,
+                        |edit| Ok(registry::update(edit)?.0),
+                    )
+                    .unwrap();
                 assert_eq!(saved.servers[0].name, "edited");
                 assert_eq!(saved.servers[0].env[0].key, HTTP_AUTH_KEY);
                 assert_eq!(saved.servers[0].env[0].value, None);
+                assert_eq!(
+                    saved.servers[0].unknown_fields["memberSecretRefs"],
+                    serde_json::json!({})
+                );
                 assert_eq!(
                     get_secret_result(&id, HTTP_AUTH_KEY).unwrap().as_deref(),
                     Some("replacement")
@@ -8654,23 +10112,31 @@ API_KEY = "synthetic-first-origin"
                 crate::secrets::set_secret(&id, sign_in, "{}").unwrap();
                 let saved = registry::load().unwrap();
                 assert_eq!(saved.servers[0].env[0].key, HTTP_AUTH_KEY);
+                let snapshot = EditorSnapshot {
+                    retry_reference_approval: false,
+                    secrets_generation: Some(saved.secrets_generation),
+                    stored_rows: vec![],
+                };
                 let removed = [HTTP_AUTH_KEY.to_string()];
-                let editor = |registry: &mut Registry| {
+                let draft = |before: &ServerEntry| {
                     if path == "gtk" {
-                        apply_editor_fields(registry, &id, fields("remote", "http"), None, &removed)
+                        draft_editor_fields(before, fields("remote", "http"), None, &removed)
                     } else {
-                        let mut entry = registry.servers[0].clone();
+                        let mut entry = before.clone();
                         entry.env.clear();
-                        apply_update_entry(registry, entry)
+                        Ok(entry)
                     }
                 };
-                let error = commit_edit_storing_token(&id, editor, |edit| {
+                let error = commit_server_edit(&id, &snapshot, draft, |edit| {
                     assert_eq!(get_secret_result(&id, HTTP_AUTH_KEY).unwrap(), None);
                     edit(&mut saved.clone())?;
                     Err("injected registry write failure".into())
                 })
                 .unwrap_err();
-                assert_eq!(error, "injected registry write failure");
+                assert!(
+                    error.starts_with("injected registry write failure"),
+                    "{error}"
+                );
                 assert_eq!(
                     get_secret_result(&id, HTTP_AUTH_KEY).unwrap().as_deref(),
                     Some("typed-token")
@@ -8682,7 +10148,7 @@ API_KEY = "synthetic-first-origin"
                 assert_eq!(registry::load().unwrap().servers, saved.servers);
 
                 let after =
-                    commit_edit_storing_token(&id, editor, |edit| Ok(registry::update(edit)?.0))
+                    commit_server_edit(&id, &snapshot, draft, |edit| Ok(registry::update(edit)?.0))
                         .unwrap();
                 assert!(after.servers[0].env.is_empty(), "{path}");
                 assert_eq!(
@@ -8711,20 +10177,25 @@ API_KEY = "synthetic-first-origin"
                     Ok(registry.add_server(entry_from_fields(fields("local", "stdio")).unwrap()))
                 })
                 .unwrap();
-                set_server_secret(&id, "API_KEY", "stdio-secret").unwrap();
+                let saved = set_server_secret(&id, "API_KEY", "stdio-secret").unwrap();
+                let snapshot = EditorSnapshot {
+                    retry_reference_approval: false,
+                    secrets_generation: Some(saved.secrets_generation),
+                    stored_rows: vec![],
+                };
                 let removed = ["API_KEY".to_string()];
-                let editor = |registry: &mut Registry| {
+                let draft = |before: &ServerEntry| {
                     if path == "gtk" {
-                        apply_editor_fields(registry, &id, fields("local", "http"), None, &removed)
+                        draft_editor_fields(before, fields("local", "http"), None, &removed)
                     } else {
                         let mut entry = entry_from_fields(fields("local", "http")).unwrap();
-                        entry.id.clone_from(&id);
+                        entry.id.clone_from(&before.id);
                         entry.env.clear();
-                        apply_update_entry(registry, entry)
+                        Ok(entry)
                     }
                 };
                 let after =
-                    commit_edit_storing_token(&id, editor, |edit| Ok(registry::update(edit)?.0))
+                    commit_server_edit(&id, &snapshot, draft, |edit| Ok(registry::update(edit)?.0))
                         .unwrap();
                 assert_eq!(after.servers[0].transport, "http");
                 assert!(after.servers[0].env.is_empty());
@@ -8742,16 +10213,28 @@ API_KEY = "synthetic-first-origin"
                 Ok(registry.add_server(entry_from_fields(fields("local", "stdio")).unwrap()))
             })
             .unwrap();
-            set_server_secret(&id, "API_KEY", "stdio-secret").unwrap();
-            let after = update_server_fields_and_env_removing(
+            let saved = set_server_secret(&id, "API_KEY", "stdio-secret").unwrap();
+            let snapshot = EditorSnapshot {
+                retry_reference_approval: false,
+                secrets_generation: Some(saved.secrets_generation),
+                stored_rows: vec![],
+            };
+            let after = commit_server_edit(
                 &id,
-                fields("local", "http"),
-                Some(vec![PlainEnvEdit {
-                    key: "Authorization".into(),
-                    value: "Bearer typed-token".into(),
-                    local_only: None,
-                }]),
-                &["API_KEY".into()],
+                &snapshot,
+                |before| {
+                    draft_editor_fields(
+                        before,
+                        fields("local", "http"),
+                        Some(vec![PlainEnvEdit {
+                            key: "Authorization".into(),
+                            value: "Bearer typed-token".into(),
+                            local_only: None,
+                        }]),
+                        &["API_KEY".into()],
+                    )
+                },
+                |edit| Ok(registry::update(edit)?.0),
             )
             .unwrap();
             assert_eq!(after.servers[0].env.len(), 1);
@@ -8764,6 +10247,188 @@ API_KEY = "synthetic-first-origin"
         });
     }
 
+    /// An argument placeholder left without its binding is refused before any
+    /// import, so it never replaces the saved argument secret with its text.
+    #[test]
+    fn an_unbound_launch_placeholder_cannot_overwrite_a_saved_argument() {
+        use crate::secrets::get_vault_secret_result;
+        crate::secrets::tests::with_isolated_vault(|| {
+            let local = add_server_with_rows(fields("local", "stdio"), vec![]).unwrap();
+            let mut edited = fields("local", "stdio");
+            edited.args = vec!["--token".into(), "synthetic-arg-token".into()];
+            let saved = update_server_fields(&local.id, edited).unwrap();
+            let server = &saved.servers[0];
+            assert_eq!(server.args, ["--token", "<launch-input>"]);
+            let input = server.launch.as_ref().unwrap().inputs[0].key.clone();
+            let snapshot = EditorSnapshot {
+                retry_reference_approval: false,
+                secrets_generation: Some(saved.secrets_generation),
+                stored_rows: vec![],
+            };
+            // The binding is cleared along with an argument edit (what React sends),
+            // with only the command changed, and with nothing else changed at all.
+            type Edit = fn(&mut ServerEntry);
+            let edits: [Edit; 3] = [
+                |entry| entry.args.push("--verbose".into()),
+                |entry| entry.command = Some("other-command".into()),
+                |_| {},
+            ];
+            for edit in edits {
+                let error = commit_server_edit(
+                    &local.id,
+                    &snapshot,
+                    |before| {
+                        let mut entry = before.clone();
+                        edit(&mut entry);
+                        entry.launch = None;
+                        Ok(entry)
+                    },
+                    |_| panic!("an unbound placeholder reached the registry write"),
+                )
+                .unwrap_err();
+                assert_eq!(
+                    error,
+                    "Replace <launch-input> with a literal argument before saving"
+                );
+                assert_eq!(registry::load().unwrap().servers, saved.servers);
+                assert_eq!(
+                    get_vault_secret_result(&local.id, &input)
+                        .unwrap()
+                        .as_deref(),
+                    Some("synthetic-arg-token")
+                );
+            }
+        });
+    }
+
+    /// Test imports an edited credential URL as Save does: both connect, and
+    /// the probe leaves the saved URL alone.
+    #[test]
+    fn editor_probe_and_save_agree_on_an_edited_credential_url() {
+        use crate::secrets::{get_vault_secret_result, IMPORTED_URL_KEY};
+        for path in ["react", "gtk"] {
+            crate::secrets::tests::with_isolated_vault(|| {
+                let endpoint = HeaderEndpoint::new();
+                let remote = add_server_with_rows(fields("remote", "http"), vec![]).unwrap();
+                let mut edited = fields("remote", "http");
+                let old_url = format!("{}?token=synthetic-old", endpoint.url);
+                edited.url = Some(old_url.clone());
+                let saved = update_server_fields_and_env(&remote.id, edited, Some(vec![])).unwrap();
+                let before = saved.servers.iter().find(|s| s.id == remote.id).unwrap();
+                assert!(crate::import_credentials::has_imported_url(before));
+                assert_eq!(before.url.as_deref(), Some(endpoint.url.as_str()));
+
+                let snapshot = EditorSnapshot {
+                    secrets_generation: Some(saved.secrets_generation),
+                    ..Default::default()
+                };
+                let probe_for = |url: &str| {
+                    let mut edited = fields("remote", "http");
+                    edited.url = Some(url.into());
+                    let mut probe = if path == "gtk" {
+                        draft_editor_fields(before, edited, None, &[]).unwrap()
+                    } else {
+                        let mut entry = before.clone();
+                        entry.url = Some(url.into());
+                        entry
+                    };
+                    let cleared =
+                        apply_probe_renames(&saved, before, &mut probe, &snapshot).unwrap();
+                    validate_editor_probe(Some(before), &mut probe).unwrap();
+                    let result = crate::server_runtime::probe_one_with_mode(&probe, Some(&cleared));
+                    (probe, result)
+                };
+                let url_row = |probe: &ServerEntry| {
+                    probe
+                        .env
+                        .iter()
+                        .find(|row| row.key == IMPORTED_URL_KEY)
+                        .and_then(|row| row.value.clone())
+                };
+
+                // An unchanged URL is tested with the saved one.
+                let (probe, result) = probe_for(&endpoint.url);
+                assert_eq!(&probe, before, "{path}");
+                assert!(result.ok, "{path}: {result:?}");
+                // A URL with no credential is tested as typed.
+                let plain = format!("{}/plain", endpoint.url);
+                let (probe, result) = probe_for(&plain);
+                assert!(
+                    !crate::import_credentials::has_imported_url(&probe),
+                    "{path}"
+                );
+                assert_eq!(probe.url.as_deref(), Some(plain.as_str()));
+                assert!(result.ok, "{path}: {result:?}");
+                // A new credential URL rides along in the probe.
+                let new_url = format!("{}/v2?token=synthetic-new", endpoint.url);
+                let (probe, result) = probe_for(&new_url);
+                let shown = format!("{}/v2", endpoint.url);
+                assert_eq!(probe.url.as_deref(), Some(shown.as_str()), "{path}");
+                assert_eq!(url_row(&probe).as_deref(), Some(new_url.as_str()), "{path}");
+                assert!(result.ok, "{path}: {result:?}");
+                let mut edited = fields("remote", "http");
+                edited.url = Some(new_url.clone());
+                assert_eq!(
+                    get_vault_secret_result(&remote.id, IMPORTED_URL_KEY)
+                        .unwrap()
+                        .as_deref(),
+                    Some(old_url.as_str())
+                );
+
+                let saved = update_server_fields_and_env(&remote.id, edited, Some(vec![])).unwrap();
+                let after = saved.servers.iter().find(|s| s.id == remote.id).unwrap();
+                assert_eq!(
+                    get_vault_secret_result(&remote.id, IMPORTED_URL_KEY)
+                        .unwrap()
+                        .as_deref(),
+                    Some(new_url.as_str())
+                );
+                let result =
+                    crate::server_runtime::probe_one_with_mode(after, Some(&Default::default()));
+                assert!(result.ok, "{path}: {result:?}");
+            });
+        }
+    }
+
+    /// A stored secret declared with nothing in the keychain can be renamed.
+    #[test]
+    fn editor_renames_a_stored_row_with_no_saved_value() {
+        use crate::secrets::get_vault_secret_result;
+        crate::secrets::tests::with_isolated_vault(|| {
+            let (saved, id) = registry::update(|registry| {
+                let mut entry = entry_from_fields(fields("demo", "stdio")).unwrap();
+                entry.env = serde_json::from_value(serde_json::json!([
+                    {"key":"TOKEN", "secret":true}
+                ]))
+                .unwrap();
+                Ok(registry.add_server(entry))
+            })
+            .unwrap();
+            let snapshot = EditorSnapshot {
+                retry_reference_approval: false,
+                secrets_generation: Some(saved.secrets_generation),
+                stored_rows: vec![("TOKEN".into(), "RENAMED".into())],
+            };
+            let registry = commit_server_edit(
+                &id,
+                &snapshot,
+                |before| {
+                    let mut entry = before.clone();
+                    entry.env[0].key = "RENAMED".into();
+                    Ok(entry)
+                },
+                |edit| Ok(registry::update(edit)?.0),
+            )
+            .unwrap();
+            let row = &registry.servers[0].env[0];
+            assert_eq!(row.key, "RENAMED");
+            assert!(row.secret);
+            assert_eq!(row.value, None);
+            assert_eq!(get_vault_secret_result(&id, "RENAMED").unwrap(), None);
+            assert_eq!(get_vault_secret_result(&id, "TOKEN").unwrap(), None);
+        });
+    }
+
     /// A saved bearer-named keychain row is a stored secret, not a typed
     /// value: switching its server to remote carries it over as the bearer,
     /// in Save and in the editor's connection test.
@@ -8772,7 +10437,7 @@ API_KEY = "synthetic-first-origin"
         use crate::secrets::{get_secret_result, HTTP_AUTH_KEY};
         crate::secrets::tests::with_isolated_vault(|| {
             let save = |id: &str, transport: &str| {
-                update_server_fields_and_env_removing(id, fields("server", transport), None, &[])
+                update_server_fields_and_env(id, fields("server", transport), None)
             };
             // http, then stdio, then http again with the saved token.
             let (_, id) = registry::update(|registry| {
@@ -8970,7 +10635,8 @@ API_KEY = "synthetic-first-origin"
                 unknown_fields: Default::default(),
             });
             validate_editor_probe(Some(&saved), &mut probe).unwrap();
-            let result = crate::server_runtime::probe_one_with_mode(&probe, true);
+            let result =
+                crate::server_runtime::probe_one_with_mode(&probe, Some(&Default::default()));
             assert!(result.ok, "{:?}", result.error);
             let auth = endpoint.values("Authorization");
             assert!(!auth.is_empty());

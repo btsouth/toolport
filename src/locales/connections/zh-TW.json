@@ -163,6 +163,10 @@
   "{value1}saved": "{value1}已儲存",
   "{value1}Team": "{value1}團隊",
   "{value1}vaulted": "{value1} 已安全儲存",
+  "Enter a value, or leave it in the keychain.": "請輸入一個值，或將其保留在鑰匙圈中。",
+  "Give this variable a name, or remove it.": "請為此變數命名，或將其移除。",
+  "This name is already used by a secret argument. Choose another name.": "此名稱已被一個機密引數使用。請選擇其他名稱。",
+  "Credentials changed while this editor was open. Nothing was saved. Reopen the editor and review your changes.": "編輯器開啟期間憑證已變更。未儲存任何內容。請重新開啟編輯器並檢查你的變更。",
   "•••• (saved)": "••••（儲存）",
   "•••••••• (saved)": "••••••••（儲存）",
   "•••••••• (set)": "••••••••（已設定）",
@@ -826,7 +830,6 @@
   "Saved {input}": "已儲存 {input}",
   "Saved {name}": "已儲存 {name}",
   "Saved {value1}": "已儲存{value1}",
-  "Saved {value2}, but couldn't save: {value3}": "已儲存{value2}，但無法儲存：{value3}",
   "Saved auth token": "已儲存身份驗證權杖",
   "Saved client credentials": "已儲存用戶端憑證",
   "Saving…": "正在儲存…",
@@ -1153,6 +1156,5 @@
   "{other} already uses {file}. Toolport can connect only one of them to that file for now. Disconnect {other} first, or point one of them at another file.": "{other}已在使用{file}。目前 Toolport 只能將其中一個連線到該檔案。請先中斷{other}的連線，或讓其中一個使用其他檔案。",
   "Toolport removed its entry. The file from before Toolport is no longer saved, because its recovery file was discarded.": "Toolport 已移除其項目。由於復原檔案已被捨棄，Toolport 之前的檔案已不再儲存。",
   "Restored with {owner}.": "已與{owner}一起還原。",
-  "Stays in the file": "保留在檔案中",
-  "A saved credential can't be renamed. Remove it and add a new one with the name you want.": "已儲存的憑證無法重新命名。請將其移除，然後以想要的名稱新增憑證。"
+  "Stays in the file": "保留在檔案中"
 }

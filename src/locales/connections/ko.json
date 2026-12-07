@@ -163,6 +163,10 @@
   "{value1}saved": "{value1}저장됨",
   "{value1}Team": "{value1}팀",
   "{value1}vaulted": "{value1}보관됨",
+  "Enter a value, or leave it in the keychain.": "값을 입력하거나 키체인에 그대로 두세요.",
+  "Give this variable a name, or remove it.": "이 변수에 이름을 지정하거나 삭제하세요.",
+  "This name is already used by a secret argument. Choose another name.": "이 이름은 이미 비밀 인수에서 사용 중입니다. 다른 이름을 선택하세요.",
+  "Credentials changed while this editor was open. Nothing was saved. Reopen the editor and review your changes.": "편집기가 열려 있는 동안 자격 증명이 변경되었습니다. 아무것도 저장되지 않았습니다. 편집기를 다시 열고 변경 사항을 확인하세요.",
   "•••• (saved)": "•••• (저장됨)",
   "•••••••• (saved)": "••••••••(저장됨)",
   "•••••••• (set)": "••••••••(설정됨)",
@@ -826,7 +830,6 @@
   "Saved {input}": "저장됨 {input}",
   "Saved {name}": "저장됨 {name}",
   "Saved {value1}": "저장됨 {value1}",
-  "Saved {value2}, but couldn't save: {value3}": "{value2}을 저장했지만 저장할 수 없음: {value3}",
   "Saved auth token": "저장된 인증 토큰",
   "Saved client credentials": "저장된 클라이언트 자격 증명",
   "Saving…": "저장 중…",
@@ -1153,6 +1156,5 @@
   "{other} already uses {file}. Toolport can connect only one of them to that file for now. Disconnect {other} first, or point one of them at another file.": "{other}이(가) 이미 {file}을(를) 사용하고 있습니다. 지금은 Toolport가 이 파일에 둘 중 하나만 연결할 수 있습니다. 먼저 {other}의 연결을 해제하거나 둘 중 하나가 다른 파일을 사용하도록 하세요.",
   "Toolport removed its entry. The file from before Toolport is no longer saved, because its recovery file was discarded.": "Toolport가 항목을 제거했습니다. 복구 파일이 버려졌기 때문에 Toolport 이전의 파일은 더 이상 저장되어 있지 않습니다.",
   "Restored with {owner}.": "{owner}와(과) 함께 복원했습니다.",
-  "Stays in the file": "파일에 남음",
-  "A saved credential can't be renamed. Remove it and add a new one with the name you want.": "저장된 자격증명은 이름을 바꿀 수 없습니다. 제거한 다음 원하는 이름으로 새로 추가하세요."
+  "Stays in the file": "파일에 남음"
 }

@@ -1454,14 +1454,22 @@ pub fn connect_remote_classified(
         resource_updated,
         progress,
         change_dirty,
-        false,
+        None,
     )
 }
 
 pub(crate) fn connect_remote_for_editor_probe(
     server: &ServerEntry,
+    cleared: &std::collections::BTreeSet<String>,
 ) -> Result<DownstreamServer, crate::call_failure::CallFailure> {
-    connect_remote_with_mode(server, None, None, None, None, true)
+    let mut entry = server.clone();
+    entry.env.retain(|row| {
+        !row.secret
+            || row.value.is_some()
+            || row.unknown_fields.contains_key("source")
+            || !cleared.contains(&row.key)
+    });
+    connect_remote_with_mode(&entry, None, None, None, None, Some(cleared))
 }
 
 fn connect_remote_with_mode(
@@ -1470,25 +1478,30 @@ fn connect_remote_with_mode(
     resource_updated: Option<ResourceUpdatedSink>,
     progress: Option<ProgressSink>,
     change_dirty: Option<Arc<AtomicU8>>,
-    editor_probe: bool,
+    cleared: Option<&std::collections::BTreeSet<String>>,
 ) -> Result<DownstreamServer, crate::call_failure::CallFailure> {
     // Only the editor can send a freshly typed bearer. Select it before
     // resolving references or adding credential headers.
-    let probe_token = editor_probe
-        .then(|| {
-            server.env.iter().find_map(|row| {
-                (row.key == secrets::HTTP_AUTH_KEY
-                    && row.secret
-                    && !row.unknown_fields.contains_key("source")
-                    && !crate::import_credentials::header_row(
-                        server.unknown_fields.get("headerKeys"),
-                        &row.key,
-                    ))
-                .then_some(row.value.as_deref())
-                .flatten()
-            })
-        })
-        .flatten();
+    let probe_auth = cleared.and_then(|cleared| {
+        let typed = server.env.iter().find_map(|row| {
+            (row.key == secrets::HTTP_AUTH_KEY
+                && row.secret
+                && !row.unknown_fields.contains_key("source")
+                && !crate::import_credentials::header_row(
+                    server.unknown_fields.get("headerKeys"),
+                    &row.key,
+                ))
+            .then_some(row.value.as_deref())
+            .flatten()
+        });
+        if let Some(token) = typed {
+            Some(ProbeAuth::Typed(token))
+        } else if cleared.contains(secrets::HTTP_AUTH_KEY) {
+            Some(ProbeAuth::Cleared)
+        } else {
+            None
+        }
+    });
     let _destination =
         crate::local_auth::pin_http_destination(&server.id, server.url.as_deref().unwrap_or(""))?;
     let (resolved, header_values) =
@@ -1499,7 +1512,7 @@ fn connect_remote_with_mode(
         return connect_remote_inner(
             server,
             header_values,
-            probe_token,
+            probe_auth,
             server_handler,
             resource_updated,
             progress,
@@ -1515,11 +1528,24 @@ fn connect_remote_with_mode(
             )
         });
     }
-    let url = secrets::get_vault_secret_result(&server.id, secrets::IMPORTED_URL_KEY)
-        .map_err(|_| "Keychain unavailable. Unlock it and retry.".to_string())?
-        .ok_or_else(|| {
-            "Missing imported endpoint. Import its native definition again.".to_string()
-        })?;
+    // An editor probe carries an edited credential URL itself
+    // (`registry_controller::probe_edited_url`), as Save would store it.
+    let edited_url = cleared.and_then(|_| {
+        server
+            .env
+            .iter()
+            .find(|row| row.key == secrets::IMPORTED_URL_KEY)
+            .and_then(|row| row.value.clone())
+    });
+    let url = if edited_url.is_some() {
+        edited_url
+    } else if cleared.is_some_and(|keys| keys.contains(secrets::IMPORTED_URL_KEY)) {
+        None
+    } else {
+        secrets::get_vault_secret_result(&server.id, secrets::IMPORTED_URL_KEY)
+            .map_err(|_| "Keychain unavailable. Unlock it and retry.".to_string())?
+    }
+    .ok_or_else(|| "Missing imported endpoint. Import its native definition again.".to_string())?;
     if server.url.as_deref() != Some(&crate::import_credentials::shown_url(&url)) {
         return Err(
             "The endpoint changed. Review and import its credentials again."
@@ -1532,7 +1558,7 @@ fn connect_remote_with_mode(
     connect_remote_inner(
         &resolved,
         header_values,
-        probe_token,
+        probe_auth,
         server_handler,
         resource_updated,
         progress,
@@ -1916,10 +1942,15 @@ fn has_imported_credentials(server: &ServerEntry) -> bool {
     crate::import_credentials::has_secrets(server)
 }
 
+enum ProbeAuth<'a> {
+    Typed(&'a str),
+    Cleared,
+}
+
 fn connect_remote_inner(
     server: &ServerEntry,
     mut header_values: Vec<(String, String)>,
-    probe_token: Option<&str>,
+    probe_auth: Option<ProbeAuth<'_>>,
     server_handler: Option<ServerRequestHandler>,
     resource_updated: Option<ResourceUpdatedSink>,
     progress: Option<ProgressSink>,
@@ -1963,7 +1994,7 @@ fn connect_remote_inner(
     //
     // Handled here because this is the only place that sees both the current entry
     // and the vault; the reacquire seam takes just a server id by design.
-    if probe_token.is_none() && !crate::secret_refs::has_references(server) {
+    if probe_auth.is_none() && !crate::secret_refs::has_references(server) {
         let stale_cc =
             client_credentials_state_is_stale(server, server_id, url).or_else(|error| {
                 let update = credential_update(server_id);
@@ -1998,12 +2029,18 @@ fn connect_remote_inner(
         .iter()
         .find(|e| e.unknown_fields.contains_key("source") && e.secret)
         .and_then(|e| e.value.clone());
-    let auth = if let Some(token) = probe_token {
+    let auth = if let Some(ProbeAuth::Typed(token)) = probe_auth {
         Some(token.to_string())
     } else if crate::secret_refs::has_references(server) && !header_values.is_empty() {
         None
     } else if reference_auth.is_some() {
         reference_auth.clone()
+    } else if matches!(probe_auth, Some(ProbeAuth::Cleared)) {
+        match legacy_bearer {
+            Some(token) => Some(token),
+            None => first_vaulted_secret(server)
+                .map_err(|e| format!("could not read the vaulted auth token: {e}"))?,
+        }
     } else {
         match refresh_token_if_needed(server_id)? {
             Some(fresh) => Some(fresh),
@@ -2022,11 +2059,13 @@ fn connect_remote_inner(
         // connect (SOU-474).
     };
     let sent_auth = auth.clone();
-    let (mut transport, refreshed_during_connect) = if probe_token.is_some()
+    let (mut transport, refreshed_during_connect) = if probe_auth.is_some()
         || reference_auth.is_some()
         || crate::secret_refs::has_references(server)
     {
-        require_secure_for_auth(url)?;
+        if auth.is_some() {
+            require_secure_for_auth(url)?;
+        }
         (
             HttpTransport::guarded_with_timeout(url, auth, None, block_private, request_timeout),
             Arc::new(AtomicBool::new(false)),
@@ -2059,7 +2098,7 @@ fn connect_remote_inner(
             Ok(ds)
         }
         Err(e)
-            if probe_token.is_none()
+            if probe_auth.is_none()
                 && is_auth_error(&e.detail)
                 && !crate::secret_refs::has_references(server) =>
         {
@@ -2226,7 +2265,9 @@ mod tests {
                 if let Some(headers) = header_keys.clone() {
                     server.unknown_fields.insert("headerKeys".into(), headers);
                 }
-                let mut connection = connect_remote_for_editor_probe(&server).unwrap();
+                let mut connection =
+                    connect_remote_for_editor_probe(&server, &std::collections::BTreeSet::new())
+                        .unwrap();
                 assert_eq!(
                     connection.call("fixture", serde_json::json!({})).unwrap()["authorization"],
                     expected_bearer
@@ -2253,7 +2294,15 @@ mod tests {
                 }
                 for unreadable in [CC_STATE_KEY, secrets::HTTP_AUTH_KEY] {
                     let error = secrets::tests::with_failed_read(unreadable, || {
-                        connect_remote_inner(&server, vec![], probe_token, None, None, None, None)
+                        connect_remote_inner(
+                            &server,
+                            vec![],
+                            probe_token.map(ProbeAuth::Typed),
+                            None,
+                            None,
+                            None,
+                            None,
+                        )
                     })
                     .err()
                     .expect("fixture rejects the supplied credential");
