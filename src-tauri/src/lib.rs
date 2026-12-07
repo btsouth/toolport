@@ -80,6 +80,7 @@ pub mod tool_definitions;
 pub mod tool_signature;
 pub mod topology;
 pub mod ui_settings;
+pub mod update_notice;
 pub mod usage_report;
 pub mod vendors;
 #[cfg(target_os = "windows")]

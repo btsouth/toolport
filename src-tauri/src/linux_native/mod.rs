@@ -55,6 +55,7 @@ pub fn cli_host() -> crate::cli::Host {
         binary: "toolport-gtk",
         version_detail: Some(single_instance::build_stamp_text()),
         help_footer: Some(desktop_help),
+        update_advice: Some(package_updates::update_advice),
     }
 }
 

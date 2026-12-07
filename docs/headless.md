@@ -6,7 +6,25 @@ HTTP and stdio use the same gateway binary. Desktop approval prompts require a
 running desktop app; unattended servers should choose their safety policy
 explicitly (see below).
 
-## Install the gateway only (Linux, from source)
+## Install the gateway only (Linux)
+
+The quickest gateway-only install is the published container image. It needs
+Docker and nothing else:
+
+```bash
+docker pull ghcr.io/btsouth/toolport-gateway:latest
+```
+
+It runs the HTTP endpoint or, started with `-i --entrypoint toolport-gateway`,
+a stdio server for an MCP client; see [Docker](#docker). The `.deb`, `.rpm` and Arch packages also install
+`/usr/bin/toolport-gateway`, but they are the desktop app and pull in GTK and
+libadwaita. The `@toolport/cli` npm package is the `toolport` command line only; it
+does not contain the gateway. There is no standalone gateway binary on the
+releases page yet, so for the binary on a host (for example
+`toolport-gateway --daemon` under a supervisor with `--stdio-adapter` clients),
+build it from source.
+
+### From source
 
 Use stable Rust and Git. On Debian/Ubuntu, install the build dependencies:
 
@@ -15,12 +33,12 @@ sudo apt-get update
 sudo apt-get install -y build-essential pkg-config libssl-dev libdbus-1-dev git ca-certificates openssl
 ```
 
-From a checkout of the release you want to run, for example `v2.2.0`:
+Check out the latest release and build:
 
 ```bash
 git clone https://github.com/btsouth/toolport.git
 cd toolport
-git checkout v2.2.0
+git checkout "$(git tag --list 'v*' --sort=-v:refname | grep -v -- - | head -n1)"
 cargo build --locked --release --manifest-path src-tauri/Cargo.toml \
   --no-default-features --features search-static --bin toolport-gateway
 install -Dm755 src-tauri/target/release/toolport-gateway "$HOME/.local/bin/toolport-gateway"
@@ -30,8 +48,34 @@ install -Dm755 src-tauri/target/release/toolport-gateway "$HOME/.local/bin/toolp
 features skips Tauri, GTK and WebKit; Node and npm are not needed to build the
 gateway. If you set `CARGO_TARGET_DIR`, install the binary from that directory's
 `release/` instead. Install any runtimes your stdio servers need separately.
-The desktop install scripts install the app, so use this build or the
-[container image](#docker) for a gateway-only host.
+
+## Staying up to date
+
+Only the AppImage (its in-app updater) and the Arch package from the Toolport
+pacman repository (`sudo pacman -Syu`) update themselves. Everything else stays
+on the version you installed until you update it:
+
+| Install               | How to update                                                                                         |
+| --------------------- | ----------------------------------------------------------------------------------------------------- |
+| Container `latest`    | `docker compose pull && docker compose up -d --no-build`, or `docker pull` and recreate the container |
+| Container `vX.Y.Z`    | Change the tag to the new release, then pull and recreate                                             |
+| `.deb` / `.rpm`       | Download the new package from the releases page and install it over the old one                       |
+| `@toolport/cli` (npm) | `npm install -g @toolport/cli@latest`                                                                 |
+| From source           | `git fetch --tags`, check out the new tag, rebuild and reinstall as above, then restart the gateway   |
+
+To hear about new versions, watch the
+[releases page](https://github.com/btsouth/toolport/releases) on GitHub
+(Watch, Custom, Releases).
+
+The `toolport` command line also tells you. When you run `toolport scan`
+in a terminal (or plain `toolport` from the standalone CLI), it checks the release manifest at most once a
+day (with a 2.5 second limit, sending nothing but a `toolport/<version>` user
+agent) and prints one line on stderr when a newer release exists, such as
+`Toolport 2.4.7 is available (you have 2.4.6). Update with: npm install -g @toolport/cli@latest`.
+It never checks in CI (`CI` set), without a terminal, or when
+`TOOLPORT_NO_UPDATE_CHECK=1` is set. The gateway, `--daemon` and
+`--stdio-adapter` never check for updates; `toolport_status` only repeats what
+the command line last saw in the same data directory.
 
 ## What you get
 
@@ -445,6 +489,7 @@ headless and Docker configs do not break on upgrade.
 | `TOOLPORT_HTTP_PORT`             | Port for the HTTP endpoint (when `TOOLPORT_HTTP` is a boolean).                                     | `8765`           | Gateway                   |
 | `TOOLPORT_HTTP_TOKEN`            | Bearer token for HTTP authentication.                                                               | None             | Gateway                   |
 | `TOOLPORT_LOCK_TIMEOUT_MS`       | How long to wait for the registry file lock, in milliseconds.                                       | `5000`           | Everywhere                |
+| `TOOLPORT_NO_UPDATE_CHECK`       | Turn off the `toolport` CLI's daily check for a newer release (any non-empty value).                | None             | CLI                       |
 | `TOOLPORT_METRICS`               | Opt-in Prometheus `GET /metrics` (`1` / `true` / `yes`). Off by default.                            | Off              | Gateway (HTTP mode)       |
 | `TOOLPORT_PROFILE`               | Initial profile value for a scoped client install; live scope is resolved via `TOOLPORT_CLIENT_ID`. | None             | Clients                   |
 | `TOOLPORT_REGISTRY`              | Override the path to `registry.json`.                                                               | Config root      | Everywhere                |
