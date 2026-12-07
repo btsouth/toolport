@@ -32,6 +32,12 @@ are unchanged.
   star. It shows once, contacts nothing, and `TOOLPORT_NO_UPDATE_CHECK=1` turns
   it off.
 
+### Security
+
+- Updated `serde_json` to 1.0.157, which fixes two advisories published for the
+  JSON parser Toolport uses (RUSTSEC-2026-0649 and RUSTSEC-2026-0650). One let
+  untrusted JSON overflow the stack while it was being parsed.
+
 ## [2.4.6] - 2026-12-06
 
 Toolport 2.4.6 is a bug fix and security release. Personal sync no longer
