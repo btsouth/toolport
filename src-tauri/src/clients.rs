@@ -2833,18 +2833,29 @@ fn is_valid_single_dir_name(raw: &str) -> bool {
     }
 }
 
+fn aiderdesk_home_override(env: &dyn Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
+    env("AIDER_DESK_HOME_DIR")
+        .and_then(|value| value.into_string().ok())
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+}
 /// AiderDesk's config folder: an absolute `AIDER_DESK_HOME_DIR`, else `~/<AIDER_DESK_DIR>`
 /// when `AIDER_DESK_DIR` is a valid single directory name under home, else `~/.aider-desk`.
-fn aiderdesk_dir_from(home: &Path, env: &dyn Fn(&str) -> Option<std::ffi::OsString>) -> PathBuf {
-    if let Some(home_dir) = absolute_trimmed(env, "AIDER_DESK_HOME_DIR") {
+pub(crate) fn aiderdesk_dir_from(
+    home: &Path,
+    env: &dyn Fn(&str) -> Option<std::ffi::OsString>,
+) -> PathBuf {
+    if let Some(home_dir) = aiderdesk_home_override(env) {
         return home_dir;
     }
+
     if let Some(dir_name) = env("AIDER_DESK_DIR").and_then(|v| v.into_string().ok()) {
         let trimmed = dir_name.trim();
         if is_valid_single_dir_name(trimmed) {
             return home.join(trimmed);
         }
     }
+
     home.join(".aider-desk")
 }
 
@@ -2856,7 +2867,18 @@ fn resolve_aiderdesk_path(
 }
 
 fn aiderdesk_path() -> Option<PathBuf> {
-    Some(resolve_aiderdesk_path(&home()?, &client_path_env))
+    resolve_aiderdesk_path_without_home(home().as_deref(), &client_path_env)
+}
+
+fn resolve_aiderdesk_path_without_home(
+    home: Option<&Path>,
+    env: &dyn Fn(&str) -> Option<std::ffi::OsString>,
+) -> Option<PathBuf> {
+    if let Some(home_dir) = aiderdesk_home_override(env) {
+        return Some(home_dir.join("mcp-servers.json"));
+    }
+
+    Some(resolve_aiderdesk_path(home?, env))
 }
 
 fn lm_studio_path() -> Option<PathBuf> {

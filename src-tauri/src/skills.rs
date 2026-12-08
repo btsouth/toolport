@@ -47,6 +47,7 @@ pub struct Env {
     /// `CLAUDE_CONFIG_DIR`.
     pub claude_compat: PathBuf,
     pub codex: PathBuf,
+    pub aiderdesk: PathBuf,
     pub copilot: PathBuf,
     pub gemini: PathBuf,
     pub grok: PathBuf,
@@ -102,6 +103,7 @@ impl Env {
             claude: home.join(".claude"),
             claude_compat: home.join(".claude"),
             codex: home.join(".codex"),
+            aiderdesk: home.join(".aider-desk"),
             copilot: home.join(".copilot"),
             gemini: home.join(".gemini"),
             grok: home.join(".grok"),
@@ -132,6 +134,9 @@ impl Env {
     pub fn current() -> Option<Self> {
         let home = crate::clients::home()?;
         let mut env = Env::from_home(&home);
+        let aiderdesk_home =
+            crate::clients::aiderdesk_dir_from(&home, &|key| std::env::var_os(key));
+        env.aiderdesk = aiderdesk_home;
         let abs = |key: &str| {
             std::env::var_os(key)
                 .map(PathBuf::from)
@@ -1665,6 +1670,19 @@ fn agent_defs() -> Vec<AgentDef> {
             &[],
         )
         .switch(Switch::NanobotConfig),
+        docs_agent(
+            "aiderdesk",
+            "AiderDesk",
+            |env| {
+                vec![Root::flat(
+                    env.aiderdesk.join("skills"),
+                    msg("AiderDesk skills"),
+                )]
+            },
+            &[".aider-desk/skills"],
+            no_rules,
+            AGENTS_MD,
+        ),
         docs_agent(
             "tabnine",
             "Tabnine",

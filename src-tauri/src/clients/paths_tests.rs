@@ -2028,6 +2028,33 @@ fn aiderdesk_path_resolution_and_env_overrides() {
         custom_home.join("mcp-servers.json")
     );
 
+    // 2a. Absolute override preserves intentional leading/trailing whitespace
+    let spaced_home = fixture.data.dir.join(" custom-aiderdesk ");
+    let spaced_override = |k: &str| {
+        if k == "AIDER_DESK_HOME_DIR" {
+            Some(spaced_home.as_os_str().to_os_string())
+        } else {
+            None
+        }
+    };
+    assert_eq!(
+        resolve_aiderdesk_path(home, &spaced_override),
+        spaced_home.join("mcp-servers.json")
+    );
+
+    // 2b. Absolute override works even when the system home is unavailable
+    let no_home_override = |k: &str| {
+        if k == "AIDER_DESK_HOME_DIR" {
+            Some(custom_home.as_os_str().to_os_string())
+        } else {
+            None
+        }
+    };
+    assert_eq!(
+        resolve_aiderdesk_path_without_home(None, &no_home_override),
+        Some(custom_home.join("mcp-servers.json"))
+    );
+
     // 3. AIDER_DESK_HOME_DIR relative path is rejected (falls back to default)
     let relative_override = |k: &str| {
         if k == "AIDER_DESK_HOME_DIR" {
