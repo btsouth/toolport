@@ -2439,14 +2439,14 @@
         "supported": null,
         "detail": "unverified"
       },
-      "source": "https://github.com/hotpotman/aider-desk",
+      "source": "https://github.com/magiksoft/aider-desk",
       "observedSessionKind": null,
       "clientVersion": null,
       "recordedAt": null,
       "uncaptured": {
         "recordedAt": "2026-11-29",
         "clientVersion": null,
-        "reason": "No headless CLI command available for automated capture; desktop app configuration documented at https://github.com/hotpotman/aider-desk."
+        "reason": "No headless CLI command available for automated capture; desktop app configuration documented at https://github.com/magiksoft/aider-desk."
       },
       "evidenceLevel": "documentation only",
       "features": {
