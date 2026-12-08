@@ -11,11 +11,12 @@ aggregates Activity history. Frontend IPC wrappers are in `src/lib/api.ts`.
 - Install JavaScript dependencies with `npm ci`. Use stable Rust. Headless Linux
   builds need pkg-config plus D-Bus and OpenSSL development packages; desktop
   builds also need GTK/WebKit headers.
-- Run `npm run verify` for formatting, lint, frontend build/tests, startup bundle
-  budget, browser fixture smoke, headless Rust tests, and gateway smoke.
-- Use `npm run verify:frontend` or `npm run verify:headless` for scoped changes.
-  The headless path skips GTK/WebKit. Desktop-specific changes still need the
-  desktop Rust checks from CI (`npm run test:rust`).
+- Locally, run `npm run verify:frontend` or `npm run verify:headless` for what you
+  changed (the headless path skips GTK/WebKit), and `npm run test:rust` for
+  desktop-specific Rust. The required `Build + test` check (`merge-gate` in
+  `.github/workflows/ci.yml`, gating the `frontend`, `frontend-smoke`,
+  `build-test` and `cross-platform-rust` jobs) runs everything `npm run verify`
+  does on every pull request.
 - Every verification run writes step logs and a JSON summary under `.verify/`.
   A failed command stops the run and prints its log path. Do not call a partial
   run a full pass.
@@ -62,15 +63,3 @@ that touch logs; never point tests at the user's installed data directory.
   aggregation with caching, including equal-length log rewrites.
 - Keep before/after data and state the build profile and fixture size. Browser
   fixtures verify UI behavior; they are not native desktop performance evidence.
-- Inspect `git status` before editing. Preserve existing work and report unrelated
-  baseline failures separately. Commit, push task branches, and open PRs within
-  authorized work without repeated approval. Merges require the relevant CI checks;
-  releases require authorization and validation of their candidate artifacts.
-
-## Public communication and external services
-
-Keep public posts short and human. Never use em dashes. Inspect the exact title
-and description before creating or updating a pull request; exclude terminal
-transcripts, scratch notes, and full logs. Use a draft until both code and copy
-are ready. After writing a PR, fetch its live title, description, diff, branch,
-and checks, and correct unexpected content. Access Linear through Toolport.
