@@ -43,6 +43,7 @@ below for you, so you never have to edit these by hand.
 | WorkBuddy               | `~/.workbuddy/mcp.json`                                                                                                                                                      | JSON (`mcpServers`)                |
 | WorkBuddy AI            | `~/.workbuddy-ai/mcp.json`                                                                                                                                                   | JSON (`mcpServers`)                |
 | CodeBuddy Code          | `~/.codebuddy/.mcp.json` (or `~/.codebuddy/mcp.json`, `~/.codebuddy.json`, `CODEBUDDY_CONFIG_DIR`)                                                                           | JSONC (`mcpServers`)               |
+| AiderDesk               | `~/.aider-desk/mcp-servers.json` (or `AIDER_DESK_HOME_DIR`, `AIDER_DESK_DIR`)                                                                                                | JSON (`mcpServers`)                |
 | Tabnine Agent           | `~/.tabnine/mcp_servers.json`                                                                                                                                                | JSON (`mcpServers`)                |
 | Tabnine CLI             | `~/.tabnine/agent/settings.json`                                                                                                                                             | JSON (`mcpServers`)                |
 | Zed                     | `~/.config/zed/settings.json`                                                                                                                                                | JSON (`context_servers`)           |
@@ -382,6 +383,19 @@ entry and keeps your comments, other servers and settings, including the
 per-project entries in `~/.codebuddy.json`; restart CodeBuddy afterward. When the
 file has not changed since Connect, Disconnect puts it back byte for byte.
 Project `.mcp.json` files are left alone.
+
+### AiderDesk
+
+AiderDesk stores its user-scoped MCP configuration under `mcpServers` in
+`~/.aider-desk/mcp-servers.json` across all operating systems.
+
+The location can be overridden with environment variables:
+
+- `AIDER_DESK_HOME_DIR`: an absolute path overriding the complete configuration directory.
+- `AIDER_DESK_DIR`: a single directory name relative to the user's home directory.
+
+When connecting, Toolport manages the `toolport` server key inside `mcpServers`
+without modifying unrelated servers.
 
 ### Tabnine Agent setup
 

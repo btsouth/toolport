@@ -68,6 +68,8 @@ pub(super) fn is_client_path_key(key: &str) -> bool {
             | "OMP_PROFILE"
             | "PI_PROFILE"
             | "CODEBUDDY_CONFIG_DIR"
+            | "AIDER_DESK_HOME_DIR"
+            | "AIDER_DESK_DIR"
     )
 }
 

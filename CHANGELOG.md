@@ -15,6 +15,7 @@ get a security update to their JSON parser and no other changes.
 
 ### Added
 
+- Support for AiderDesk (`aiderdesk`), managing its `~/.aider-desk/mcp-servers.json` configuration. (#1484)
 - `toolport` and `toolport scan` now say when a newer Toolport release is
   available, with how to update this copy. They check at most once a day, only
   in a terminal and outside CI; set `TOOLPORT_NO_UPDATE_CHECK=1` to turn it off.
