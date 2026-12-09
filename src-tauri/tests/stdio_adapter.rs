@@ -650,6 +650,19 @@ fn start_footprint(
         }
         out
     };
+    // The adapter answers `tools/list` once it is ready and saves the server catalog
+    // after that, in the background. Wait for that save so every run is compared
+    // at the same point.
+    let catalog = harness.dir.join("tool-cache.servers.json");
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while !catalog.exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the adapter never saved {}",
+            catalog.display()
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
     let mut paths = std::collections::BTreeSet::new();
     let mut pending = vec![harness.dir.clone()];
     while let Some(dir) = pending.pop() {
@@ -673,7 +686,7 @@ fn start_footprint(
             if relative.starts_with("audit.jsonl") {
                 continue;
             }
-            // A file written in the background may be caught mid write, as its
+            // A file rewritten in the background may be caught mid write, as its
             // temp sibling: count that as the file it becomes.
             let relative = strip_temp_suffix(&relative);
             paths.insert(format!("{tag} {}", fold(relative)));
