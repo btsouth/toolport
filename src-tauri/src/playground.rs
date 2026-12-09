@@ -261,11 +261,21 @@ pub fn call_tool_with_gateway(
         None,
         false,
     )?;
-    // Report each change once, whether the gateway or the wait below noticed it.
+    // Report each change once, whether the gateway or the wait below noticed it,
+    // and nothing after the Run has ended.
     let on_phase: std::sync::Arc<dyn Fn(RunPhase) + Send + Sync> = std::sync::Arc::new(on_phase);
+    let ended = std::sync::Arc::new(std::sync::Mutex::new(false));
     let report = {
         let starting = std::sync::Arc::clone(&run.starting);
+        let ended = std::sync::Arc::clone(&ended);
+        let on_phase = std::sync::Arc::clone(&on_phase);
         move |phase: RunPhase| {
+            let ended = ended
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if *ended {
+                return;
+            }
             let now = phase == RunPhase::Starting;
             if starting.swap(now, std::sync::atomic::Ordering::SeqCst) != now {
                 on_phase(phase);
@@ -373,8 +383,21 @@ pub fn call_tool_with_gateway(
             }
         }
     };
-    run.starting
-        .store(false, std::sync::atomic::Ordering::SeqCst);
+    // The gateway writes its "started" notice on another thread and drops it
+    // once the call has answered, so it can be lost. A call that answered is past
+    // the start either way.
+    {
+        let mut ended = ended
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *ended = true;
+        let was_starting = run
+            .starting
+            .swap(false, std::sync::atomic::Ordering::SeqCst);
+        if was_starting && result.is_ok() {
+            on_phase(RunPhase::Started);
+        }
+    }
     match result {
         Err(_) if run.is_cancelled() => Err(cancelled()),
         result => result,

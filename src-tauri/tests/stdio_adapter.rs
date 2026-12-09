@@ -596,6 +596,26 @@ fn a_stop_request_spares_a_connected_client_and_leaves_with_it() {
     }
 }
 
+/// `name` without the `.<pid>.<seq>.conduit-tmp` an atomic write gives its temp file.
+#[cfg(target_os = "linux")]
+fn strip_temp_suffix(name: &str) -> &str {
+    let Some(rest) = name.strip_suffix(".conduit-tmp") else {
+        return name;
+    };
+    let mut base = rest;
+    for _ in 0..2 {
+        match base.rsplit_once('.') {
+            Some((head, digits))
+                if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) =>
+            {
+                base = head
+            }
+            _ => return name,
+        }
+    }
+    base
+}
+
 /// What a started adapter leaves behind once it has served `initialize` and `tools/list`:
 /// every path in its data directory (digits and hex folded, so pids and hashes compare)
 /// and the names of its own threads.
@@ -630,6 +650,19 @@ fn start_footprint(
         }
         out
     };
+    // The adapter answers `tools/list` once it is ready and saves the server catalog
+    // after that, in the background. Wait for that save so every run is compared
+    // at the same point.
+    let catalog = harness.dir.join("tool-cache.servers.json");
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while !catalog.exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the adapter never saved {}",
+            catalog.display()
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
     let mut paths = std::collections::BTreeSet::new();
     let mut pending = vec![harness.dir.clone()];
     while let Some(dir) = pending.pop() {
@@ -653,7 +686,10 @@ fn start_footprint(
             if relative.starts_with("audit.jsonl") {
                 continue;
             }
-            paths.insert(format!("{tag} {}", fold(&relative)));
+            // A file rewritten in the background may be caught mid write, as its
+            // temp sibling: count that as the file it becomes.
+            let relative = strip_temp_suffix(&relative);
+            paths.insert(format!("{tag} {}", fold(relative)));
         }
     }
     let threads = std::fs::read_dir(format!("/proc/{}/task", harness.child.id()))
