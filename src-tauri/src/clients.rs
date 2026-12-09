@@ -11927,6 +11927,8 @@ fn isolated_client_env(root: &Path) -> Vec<EnvRestore> {
         "OPENCLAW_CONFIG_PATH",
         "OPENCLAW_WORKSPACE_DIR",
         "CODEBUDDY_CONFIG_DIR",
+        "AIDER_DESK_HOME_DIR",
+        "AIDER_DESK_DIR",
     ]
     .into_iter()
     .map(|key| EnvRestore::set(key, Path::new("")))
