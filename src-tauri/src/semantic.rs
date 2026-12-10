@@ -12,10 +12,13 @@
 //!   - Off by default. When off, or on any failure, the caller uses pure lexical
 //!     ranking, so this can never make search worse than today.
 //!   - Tool embeddings are cached on disk by content hash, so a catalog embeds once.
+//!     The file is read again only when its size or modified time changes.
 use crate::http_client::{RequestHeaderExt as _, ResponseResultExt as _};
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::SystemTime;
 
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -85,19 +88,60 @@ fn cache_path() -> Option<PathBuf> {
     Some(crate::registry::conduit_dir()?.join("embeddings.json"))
 }
 
-fn load_cache() -> HashMap<String, Vec<f32>> {
-    cache_path()
-        .and_then(|p| std::fs::read_to_string(p).ok())
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+/// The cache file's size and modified time; `None` when it does not exist.
+type Stamp = Option<(u64, SystemTime)>;
+
+fn stamp(path: &Path) -> Stamp {
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.len(), meta.modified().ok()?))
 }
 
-fn save_cache(cache: &HashMap<String, Vec<f32>>) {
-    if let Some(path) = cache_path() {
-        if let Ok(s) = serde_json::to_string(cache) {
-            let _ = crate::registry::atomic_write(&path, &s);
-        }
+/// The embeddings file as last read or written by this process.
+struct Loaded {
+    path: PathBuf,
+    stamp: Stamp,
+    vectors: HashMap<String, Vec<f32>>,
+}
+
+fn loaded() -> &'static Mutex<Option<Loaded>> {
+    static LOADED: OnceLock<Mutex<Option<Loaded>>> = OnceLock::new();
+    LOADED.get_or_init(|| Mutex::new(None))
+}
+
+/// The vectors in the cache file at `path`, read from disk only when this process
+/// has not seen the file at its current size and modified time. A different path
+/// (another data directory) or an edit from outside reads it again.
+fn current<'a>(slot: &'a mut Option<Loaded>, path: &Path) -> &'a mut HashMap<String, Vec<f32>> {
+    let now = stamp(path);
+    let fresh = slot
+        .as_ref()
+        .is_some_and(|loaded| loaded.path == path && loaded.stamp == now && now.is_some());
+    if !fresh {
+        let vectors = std::fs::read_to_string(path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+        *slot = Some(Loaded {
+            path: path.to_path_buf(),
+            stamp: now,
+            vectors,
+        });
     }
+    &mut slot.as_mut().expect("loaded above").vectors
+}
+
+/// The shared embeddings client. The SSRF screen runs in its resolver on every new
+/// connection, so one agent (and its connection pool) serves every request.
+fn embedding_agent() -> &'static ureq::Agent {
+    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+    // Reuse the gateway's connect-time SSRF resolver so DNS rebinding or a redirect
+    // cannot send the tool catalog (or CONDUIT_EMBED_KEY) to cloud metadata. Private
+    // and loopback addresses remain allowed because local Ollama/LM Studio endpoints
+    // are a supported configuration. Keep the short timeout so any failure falls back
+    // promptly to the pure-lexical ranker.
+    AGENT.get_or_init(|| {
+        crate::downstream::guarded_agent_with_timeout(false, std::time::Duration::from_secs(10))
+    })
 }
 
 /// Cosine similarity of two vectors. 0.0 on a length mismatch or zero vector, so a
@@ -126,14 +170,7 @@ fn embed_batch(cfg: &SemanticConfig, inputs: &[String]) -> Option<Vec<Vec<f32>>>
     if inputs.is_empty() {
         return Some(Vec::new());
     }
-    // Reuse the gateway's connect-time SSRF resolver so DNS rebinding or a redirect
-    // cannot send the tool catalog (or CONDUIT_EMBED_KEY) to cloud metadata. Private
-    // and loopback addresses remain allowed because local Ollama/LM Studio endpoints
-    // are a supported configuration. Keep the short timeout so any failure falls back
-    // promptly to the pure-lexical ranker.
-    let agent =
-        crate::downstream::guarded_agent_with_timeout(false, std::time::Duration::from_secs(10));
-    let mut req = agent
+    let mut req = embedding_agent()
         .post(&cfg.endpoint)
         .set_header("Content-Type", "application/json");
     if let Some(key) = crate::brand::env_var("TOOLPORT_EMBED_KEY", "CONDUIT_EMBED_KEY") {
@@ -178,8 +215,14 @@ pub fn embed_query(cfg: &SemanticConfig, text: &str) -> Option<Vec<f32>> {
 /// embedding only the misses in one batch. Returns an empty map on failure so the
 /// caller can fall back to lexical ranking.
 pub fn embed_tools(cfg: &SemanticConfig, tools: &[&Value]) -> HashMap<String, Vec<f32>> {
-    let mut cache = load_cache();
+    let path = cache_path();
     let mut result: HashMap<String, Vec<f32>> = HashMap::new();
+    let mut slot = loaded().lock().unwrap_or_else(|e| e.into_inner());
+    let mut no_file = HashMap::new();
+    let cache = match &path {
+        Some(path) => current(&mut slot, path),
+        None => &mut no_file,
+    };
 
     // Figure out which tools need embedding (cache miss).
     let mut miss_names: Vec<String> = Vec::new();
@@ -201,13 +244,24 @@ pub fn embed_tools(cfg: &SemanticConfig, tools: &[&Value]) -> HashMap<String, Ve
         }
     }
 
+    // The request runs unlocked; a search waits on another only for the file.
+    drop(slot);
     if !miss_docs.is_empty() {
         if let Some(vectors) = embed_batch(cfg, &miss_docs) {
+            let mut slot = loaded().lock().unwrap_or_else(|e| e.into_inner());
             for ((name, h), v) in miss_names.iter().zip(miss_hashes.iter()).zip(vectors) {
-                cache.insert(h.clone(), v.clone());
+                if let Some(path) = &path {
+                    current(&mut slot, path).insert(h.clone(), v.clone());
+                }
                 result.insert(name.clone(), v);
             }
-            save_cache(&cache);
+            if let (Some(path), Some(loaded)) = (&path, slot.as_mut()) {
+                if let Ok(s) = serde_json::to_string(&loaded.vectors) {
+                    if crate::registry::atomic_write(path, &s).is_ok() {
+                        loaded.stamp = stamp(path);
+                    }
+                }
+            }
         }
         // On embed failure we simply return what the cache already had (possibly
         // empty); the caller treats missing vectors as "no semantic signal".
@@ -302,6 +356,74 @@ mod tests {
             Some(vec![1.0, 2.0])
         );
         server.join().unwrap();
+    }
+
+    /// A local embeddings endpoint answering `[1.0, 2.0]` per input, and how many
+    /// requests it received.
+    fn counting_endpoint() -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let port = server.server_addr().to_ip().unwrap().port();
+        let count = std::sync::Arc::new(AtomicUsize::new(0));
+        let seen = std::sync::Arc::clone(&count);
+        std::thread::spawn(move || {
+            for mut request in server.incoming_requests() {
+                seen.fetch_add(1, Ordering::SeqCst);
+                let mut body = String::new();
+                let _ = std::io::Read::read_to_string(request.as_reader(), &mut body);
+                let inputs = serde_json::from_str::<Value>(&body)
+                    .ok()
+                    .and_then(|v| v["input"].as_array().map(Vec::len))
+                    .unwrap_or(0);
+                let data: Vec<Value> = (0..inputs)
+                    .map(|_| json!({ "embedding": [1.0, 2.0] }))
+                    .collect();
+                let content_type =
+                    tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..])
+                        .unwrap();
+                let _ = request.respond(
+                    tiny_http::Response::from_string(json!({ "data": data }).to_string())
+                        .with_header(content_type),
+                );
+            }
+        });
+        (format!("http://127.0.0.1:{port}/v1/embeddings"), count)
+    }
+
+    #[test]
+    fn tool_vectors_are_kept_in_memory_per_cache_file_and_follow_outside_edits() {
+        use std::sync::atomic::Ordering;
+        let (endpoint, requests) = counting_endpoint();
+        let cfg = embedding_config(endpoint);
+        let tool = json!({ "name": "files__read", "description": "Read a file." });
+        let tools = [&tool];
+        let hash = doc_hash(&cfg.model, &tool_document(&tool));
+        {
+            let env = crate::registry::DataDirTestEnv::new("semantic-cache");
+            let first = embed_tools(&cfg, &tools);
+            assert_eq!(first["files__read"], vec![1.0, 2.0]);
+            assert_eq!(requests.load(Ordering::SeqCst), 1);
+            let file = env.dir.join("embeddings.json");
+            let on_disk: HashMap<String, Vec<f32>> =
+                serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+            assert_eq!(on_disk[&hash], vec![1.0, 2.0]);
+            // A hit needs no request and writes nothing.
+            let written = stamp(&file);
+            assert_eq!(embed_tools(&cfg, &tools), first);
+            assert_eq!(requests.load(Ordering::SeqCst), 1);
+            assert_eq!(stamp(&file), written);
+            // An edit from outside (another gateway) is read again.
+            std::fs::write(&file, json!({ hash.clone(): [3.0, 4.0, 5.0] }).to_string()).unwrap();
+            assert_eq!(
+                embed_tools(&cfg, &tools)["files__read"],
+                vec![3.0, 4.0, 5.0]
+            );
+            assert_eq!(requests.load(Ordering::SeqCst), 1);
+        }
+        // Another data directory starts from its own file, not this one's vectors.
+        let _env = crate::registry::DataDirTestEnv::new("semantic-cache-other");
+        assert_eq!(embed_tools(&cfg, &tools)["files__read"], vec![1.0, 2.0]);
+        assert_eq!(requests.load(Ordering::SeqCst), 2);
     }
 
     #[test]

@@ -13104,8 +13104,10 @@ fn drop_blocked_from_cache(
 /// `create_hub` or `send_grid` would be dropped. Restore the original name
 /// before asking.
 fn cached_tool_is_destructive(tool: &Value, exposed: &str, router: &Router) -> bool {
-    if router.route_of(exposed).is_some() {
-        return is_destructive(&router.safety_definition(tool));
+    // Same judgment as `router.safety_definition(tool)` for a routed name (callers pass
+    // the entry's own name), without cloning the schema just to rename it.
+    if let Some((_, original)) = router.route_of(exposed) {
+        return conduit_lib::router::is_destructive_as(tool, Some(original));
     }
     let definition = router.policy_definition(tool);
     let exposed = definition["name"].as_str().unwrap_or(exposed);
@@ -22512,16 +22514,43 @@ fn serve_http(state: GatewayState, port: u16) {
     serve_http_loop(server, state, token, search, allow_insecure_open);
 }
 
+/// How long a public request may reuse the last renewed daemon descriptor instead
+/// of renewing again. Far inside [`HTTP_SERVICE_LEASE_TTL`]; the background thread
+/// renews every minute as well.
+const HTTP_PROXY_RENEW_REUSE: Duration = Duration::from_secs(30);
+
+type DaemonLocator =
+    Box<dyn Fn() -> Result<conduit_lib::daemon::DaemonDescriptor, String> + Send + Sync>;
+
 struct HttpProxyState {
     token_sha256: String,
     bind_host: String,
     /// Renewal holds a read lock through its POST; release takes the write lock
     /// so no worker can reauthorize the bearer after shutdown.
     lease_open: RwLock<bool>,
-    latest_descriptor: Mutex<conduit_lib::daemon::DaemonDescriptor>,
+    /// The descriptor of the last lease sent, and when that lease succeeded
+    /// (`None` until one has).
+    latest_descriptor: Mutex<(conduit_lib::daemon::DaemonDescriptor, Option<Instant>)>,
+    /// Finds and authenticates the host daemon; the real one starts it when absent.
+    locate_daemon: DaemonLocator,
 }
 
 impl HttpProxyState {
+    fn new(
+        token: &str,
+        bind_host: String,
+        descriptor: conduit_lib::daemon::DaemonDescriptor,
+        locate_daemon: DaemonLocator,
+    ) -> Self {
+        Self {
+            token_sha256: registry::sha256_hex(token),
+            bind_host,
+            lease_open: RwLock::new(true),
+            latest_descriptor: Mutex::new((descriptor, None)),
+            locate_daemon,
+        }
+    }
+
     fn renew(&self) -> Result<conduit_lib::daemon::DaemonDescriptor, String> {
         let open = self
             .lease_open
@@ -22530,7 +22559,7 @@ impl HttpProxyState {
         if !*open {
             return Err("the desktop HTTP service is stopping".to_string());
         }
-        let descriptor = conduit_lib::stdio_adapter::ensure_host_daemon()?;
+        let descriptor = (self.locate_daemon)()?;
         let url = format!(
             "http://{}{}",
             descriptor.endpoint,
@@ -22551,8 +22580,34 @@ impl HttpProxyState {
         *self
             .latest_descriptor
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = descriptor.clone();
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            (descriptor.clone(), Some(Instant::now()));
         Ok(descriptor)
+    }
+
+    /// The daemon for a new public request: the last renewed descriptor while its
+    /// lease is recent, otherwise a fresh renewal.
+    fn request_descriptor(&self) -> Result<conduit_lib::daemon::DaemonDescriptor, String> {
+        {
+            let open = self
+                .lease_open
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !*open {
+                return Err("the desktop HTTP service is stopping".to_string());
+            }
+            let latest = self
+                .latest_descriptor
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if latest
+                .1
+                .is_some_and(|renewed| renewed.elapsed() < HTTP_PROXY_RENEW_REUSE)
+            {
+                return Ok(latest.0.clone());
+            }
+        }
+        self.renew()
     }
 
     fn release(&self) {
@@ -22565,6 +22620,7 @@ impl HttpProxyState {
             .latest_descriptor
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .0
             .clone();
         let url = format!(
             "http://{}{}",
@@ -22584,6 +22640,11 @@ impl HttpProxyState {
             }))
             .retain_status_body();
     }
+}
+
+fn connect_proxy_daemon(descriptor: &conduit_lib::daemon::DaemonDescriptor) -> Option<TcpStream> {
+    let endpoint = descriptor.endpoint.parse::<SocketAddr>().ok()?;
+    TcpStream::connect_timeout(&endpoint, Duration::from_secs(2)).ok()
 }
 
 fn proxy_public_http_connection(
@@ -22610,34 +22671,24 @@ fn proxy_public_http_connection(
         );
         return;
     };
-    // Authenticate the cached daemon before every new public request. A failed
-    // connection may be retried here because no request bytes were sent yet;
-    // a failed write after connection is never replayed.
-    let descriptor = match state.renew() {
-        Ok(descriptor) => descriptor,
+    // Reuse a recently authenticated daemon. When it no longer accepts
+    // connections (a restart), renew once and connect again: no request bytes
+    // were sent yet, so that retry is safe. A failed write after connection is
+    // never replayed.
+    let upstream =
+        state
+            .request_descriptor()
+            .and_then(|descriptor| match connect_proxy_daemon(&descriptor) {
+                Some(stream) => Ok(stream),
+                None => state.renew().and_then(|descriptor| {
+                    connect_proxy_daemon(&descriptor)
+                        .ok_or_else(|| "could not connect to the host daemon".to_string())
+                }),
+            });
+    let mut upstream = match upstream {
+        Ok(stream) => stream,
         Err(error) => {
             glog(&format!("HTTP proxy: {error}"));
-            write_ingress_response(
-                &mut client,
-                503,
-                "Service Unavailable",
-                "gateway unavailable",
-            );
-            return;
-        }
-    };
-    let Ok(endpoint) = descriptor.endpoint.parse::<SocketAddr>() else {
-        write_ingress_response(
-            &mut client,
-            503,
-            "Service Unavailable",
-            "gateway unavailable",
-        );
-        return;
-    };
-    let mut upstream = match TcpStream::connect_timeout(&endpoint, Duration::from_secs(2)) {
-        Ok(stream) => stream,
-        Err(_) => {
             write_ingress_response(
                 &mut client,
                 503,
@@ -22678,18 +22729,13 @@ fn serve_http_proxy(port: u16) -> Result<(), String> {
             listeners.push(ipv6);
         }
     }
-    for listener in &listeners {
-        listener
-            .set_nonblocking(true)
-            .map_err(|error| format!("could not prepare HTTP proxy listener: {error}"))?;
-    }
     let descriptor = conduit_lib::stdio_adapter::ensure_host_daemon()?;
-    let state = Arc::new(HttpProxyState {
-        token_sha256: registry::sha256_hex(&token),
+    let state = Arc::new(HttpProxyState::new(
+        &token,
         bind_host,
-        lease_open: RwLock::new(true),
-        latest_descriptor: Mutex::new(descriptor),
-    });
+        descriptor,
+        Box::new(conduit_lib::stdio_adapter::ensure_host_daemon),
+    ));
     if let Err(error) = state.renew() {
         // A timeout can follow a successful lease POST. Revoke that possible
         // lease before returning the startup error.
@@ -22697,13 +22743,14 @@ fn serve_http_proxy(port: u16) -> Result<(), String> {
         return Err(error);
     }
     let stop = Arc::new(AtomicBool::new(false));
+    let (events, wait) = std::sync::mpsc::channel();
     {
-        let stop = Arc::clone(&stop);
+        let events = events.clone();
         std::thread::spawn(move || {
             let mut stdin = std::io::stdin().lock();
             let mut bytes = [0u8; 64];
             while stdin.read(&mut bytes).unwrap_or(0) > 0 {}
-            stop.store(true, Ordering::Release);
+            let _ = events.send(HttpProxyEvent::Stop);
         });
     }
     {
@@ -22720,21 +22767,50 @@ fn serve_http_proxy(port: u16) -> Result<(), String> {
             }
         });
     }
+    let result = run_http_proxy_listeners(listeners, state, stop, events, wait);
+    // stdin closed: land any queued telemetry before returning from the proxy loop.
+    if result.is_ok() {
+        conduit_lib::telemetry::shutdown();
+    }
+    result
+}
+
+enum HttpProxyEvent {
+    /// The desktop closed our stdin: shut down.
+    Stop,
+    /// A listener failed and can accept nothing more.
+    AcceptFailed(String),
+}
+
+/// Accept on every listener with one blocking thread each until `Stop` or a
+/// listener failure arrives on `wait`, then wake the accept threads, give
+/// active requests up to a second to finish, and release the daemon lease.
+fn run_http_proxy_listeners(
+    listeners: Vec<TcpListener>,
+    state: Arc<HttpProxyState>,
+    stop: Arc<AtomicBool>,
+    events: std::sync::mpsc::Sender<HttpProxyEvent>,
+    wait: std::sync::mpsc::Receiver<HttpProxyEvent>,
+) -> Result<(), String> {
     let pending_reads = Arc::new(AtomicUsize::new(0));
     let active = Arc::new(AtomicUsize::new(0));
-    while !stop.load(Ordering::Acquire) {
-        for listener in &listeners {
-            match listener.accept() {
+    let mut wake_addrs = Vec::new();
+    for listener in listeners {
+        if let Ok(addr) = listener.local_addr() {
+            wake_addrs.push(proxy_wake_addr(addr));
+        }
+        let stop = Arc::clone(&stop);
+        let state = Arc::clone(&state);
+        let events = events.clone();
+        let pending_reads = Arc::clone(&pending_reads);
+        let active = Arc::clone(&active);
+        std::thread::spawn(move || loop {
+            let accepted = listener.accept();
+            if stop.load(Ordering::Acquire) {
+                return;
+            }
+            match accepted {
                 Ok((mut client, _)) => {
-                    if client.set_nonblocking(false).is_err() {
-                        write_ingress_response(
-                            &mut client,
-                            503,
-                            "Service Unavailable",
-                            "gateway unavailable",
-                        );
-                        continue;
-                    }
                     let Some(pending) =
                         try_acquire_inflight(&pending_reads, http_max_connections())
                     else {
@@ -22752,24 +22828,291 @@ fn serve_http_proxy(port: u16) -> Result<(), String> {
                         proxy_public_http_connection(client, &state, pending, &active)
                     });
                 }
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
                 Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
                 Err(error) => {
-                    state.release();
-                    return Err(format!("HTTP proxy accept failed: {error}"));
+                    let _ = events.send(HttpProxyEvent::AcceptFailed(format!(
+                        "HTTP proxy accept failed: {error}"
+                    )));
+                    return;
                 }
             }
-        }
-        std::thread::sleep(Duration::from_millis(20));
+        });
+    }
+    drop(events);
+    // Every sender gone (no stdin thread) also means nothing can stop us later.
+    let event = wait.recv().unwrap_or(HttpProxyEvent::Stop);
+    stop.store(true, Ordering::Release);
+    // A blocked accept returns for a connection; ours tells each thread to exit.
+    for addr in wake_addrs {
+        let _ = TcpStream::connect_timeout(&addr, Duration::from_millis(200));
+    }
+    if let HttpProxyEvent::AcceptFailed(error) = event {
+        state.release();
+        return Err(error);
     }
     let deadline = Instant::now() + Duration::from_secs(1);
     while active.load(Ordering::Relaxed) > 0 && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(20));
     }
     state.release();
-    // stdin closed: land any queued telemetry before returning from the proxy loop.
-    conduit_lib::telemetry::shutdown();
     Ok(())
+}
+
+/// The address that reaches a listener bound to `addr`: a wildcard bind is
+/// reached through the loopback of the same family.
+fn proxy_wake_addr(addr: SocketAddr) -> SocketAddr {
+    let ip = match addr.ip() {
+        std::net::IpAddr::V4(ip) if ip.is_unspecified() => {
+            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+        }
+        std::net::IpAddr::V6(ip) if ip.is_unspecified() => {
+            std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)
+        }
+        ip => ip,
+    };
+    SocketAddr::new(ip, addr.port())
+}
+
+#[cfg(test)]
+mod http_proxy_tests {
+    use super::*;
+
+    /// A stand-in daemon that records each request line and answers with its name.
+    struct FakeDaemon {
+        descriptor: conduit_lib::daemon::DaemonDescriptor,
+        seen: Arc<Mutex<Vec<String>>>,
+        stopped: Arc<AtomicBool>,
+        addr: SocketAddr,
+    }
+
+    impl FakeDaemon {
+        fn start(name: &'static str) -> Self {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let addr = listener.local_addr().unwrap();
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let stopped = Arc::new(AtomicBool::new(false));
+            {
+                let seen = Arc::clone(&seen);
+                let stopped = Arc::clone(&stopped);
+                std::thread::spawn(move || {
+                    for stream in listener.incoming() {
+                        if stopped.load(Ordering::Acquire) {
+                            return;
+                        }
+                        let Ok(mut stream) = stream else { continue };
+                        let Ok(request) =
+                            read_deadline_http_request(&mut stream, HttpReadDeadlines::default())
+                        else {
+                            continue;
+                        };
+                        let line = String::from_utf8_lossy(&request)
+                            .lines()
+                            .next()
+                            .unwrap_or_default()
+                            .to_string();
+                        seen.lock().unwrap().push(line);
+                        let _ = stream.write_all(
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{name}",
+                                name.len()
+                            )
+                            .as_bytes(),
+                        );
+                    }
+                });
+            }
+            let compat = conduit_lib::topology::CompatKey::new("test", "proxy");
+            Self {
+                descriptor: conduit_lib::daemon::DaemonDescriptor::new(
+                    addr.to_string(),
+                    "daemon-token",
+                    &compat,
+                ),
+                seen,
+                stopped,
+                addr,
+            }
+        }
+
+        fn seen(&self) -> Vec<String> {
+            self.seen.lock().unwrap().clone()
+        }
+
+        /// Close the listener, as a daemon that exited.
+        fn stop(&self) {
+            self.stopped.store(true, Ordering::Release);
+            let _ = TcpStream::connect(self.addr);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while TcpStream::connect(self.addr).is_ok() {
+                assert!(Instant::now() < deadline, "fake daemon kept listening");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+
+    fn get(addr: SocketAddr, path: &str) -> String {
+        let mut stream = TcpStream::connect(addr).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        stream
+            .write_all(
+                format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                    .as_bytes(),
+            )
+            .unwrap();
+        let mut response = String::new();
+        let _ = stream.read_to_string(&mut response);
+        response
+    }
+
+    const LEASE_POST: &str = "POST /host/http-service-lease HTTP/1.1";
+    const LEASE_DELETE: &str = "DELETE /host/http-service-lease HTTP/1.1";
+
+    #[test]
+    fn proxy_reuses_a_recent_lease_recovers_from_a_daemon_restart_and_stops_cleanly() {
+        // Failures are logged to the gateway log in the data directory.
+        let _data = conduit_lib::registry::DataDirTestEnv::new("http-proxy");
+        assert_eq!(
+            conduit_lib::daemon::HTTP_SERVICE_LEASE_PATH,
+            "/host/http-service-lease"
+        );
+        let first = FakeDaemon::start("first");
+        let second = FakeDaemon::start("second");
+        let current = Arc::new(Mutex::new(first.descriptor.clone()));
+        let located = Arc::new(AtomicUsize::new(0));
+        let state = {
+            let current = Arc::clone(&current);
+            let located = Arc::clone(&located);
+            Arc::new(HttpProxyState::new(
+                "public-token",
+                "127.0.0.1".into(),
+                first.descriptor.clone(),
+                Box::new(move || {
+                    located.fetch_add(1, Ordering::SeqCst);
+                    Ok(current.lock().unwrap().clone())
+                }),
+            ))
+        };
+        state.renew().unwrap();
+        assert_eq!(first.seen(), vec![LEASE_POST]);
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let proxy = listener.local_addr().unwrap();
+        let (events, wait) = std::sync::mpsc::channel();
+        let (done, finished) = std::sync::mpsc::channel();
+        {
+            let state = Arc::clone(&state);
+            let events = events.clone();
+            std::thread::spawn(move || {
+                let stop = Arc::new(AtomicBool::new(false));
+                let _ = done.send(run_http_proxy_listeners(
+                    vec![listener],
+                    state,
+                    stop,
+                    events,
+                    wait,
+                ));
+            });
+        }
+
+        // Requests inside the reuse window go straight to the leased daemon.
+        assert!(get(proxy, "/one").ends_with("first"));
+        assert!(get(proxy, "/two").ends_with("first"));
+        assert_eq!(located.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            first.seen(),
+            vec![LEASE_POST, "GET /one HTTP/1.1", "GET /two HTTP/1.1"]
+        );
+
+        // The daemon restarts elsewhere: the refused connection renews once and
+        // the request reaches the new daemon after its lease.
+        first.stop();
+        *current.lock().unwrap() = second.descriptor.clone();
+        assert!(get(proxy, "/three").ends_with("second"));
+        assert_eq!(located.load(Ordering::SeqCst), 2);
+        assert_eq!(second.seen(), vec![LEASE_POST, "GET /three HTTP/1.1"]);
+
+        // stdin EOF: the blocked accept wakes, the lease is released and the loop returns.
+        let stopping = Instant::now();
+        events.send(HttpProxyEvent::Stop).unwrap();
+        let result = finished
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the proxy loop returns after stop");
+        assert!(result.is_ok());
+        assert!(stopping.elapsed() < Duration::from_secs(3));
+        assert_eq!(second.seen().last().map(String::as_str), Some(LEASE_DELETE));
+        assert!(state.request_descriptor().is_err());
+        assert!(state.renew().is_err());
+    }
+
+    #[test]
+    fn proxy_answers_503_when_the_daemon_cannot_be_reached_after_one_renewal() {
+        // Failures are logged to the gateway log in the data directory.
+        let _data = conduit_lib::registry::DataDirTestEnv::new("http-proxy");
+        let gone = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = gone.local_addr().unwrap();
+        drop(gone);
+        let compat = conduit_lib::topology::CompatKey::new("test", "proxy");
+        let dead = conduit_lib::daemon::DaemonDescriptor::new(addr.to_string(), "t", &compat);
+        let located = Arc::new(AtomicUsize::new(0));
+        let state = {
+            let located = Arc::clone(&located);
+            Arc::new(HttpProxyState::new(
+                "public-token",
+                "127.0.0.1".into(),
+                dead,
+                Box::new(move || {
+                    located.fetch_add(1, Ordering::SeqCst);
+                    Err("no daemon".to_string())
+                }),
+            ))
+        };
+        // Pretend a lease succeeded so the request starts from the cached daemon.
+        state.latest_descriptor.lock().unwrap().1 = Some(Instant::now());
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let proxy = listener.local_addr().unwrap();
+        let (events, wait) = std::sync::mpsc::channel();
+        let (done, finished) = std::sync::mpsc::channel();
+        {
+            let state = Arc::clone(&state);
+            let events = events.clone();
+            std::thread::spawn(move || {
+                let _ = done.send(run_http_proxy_listeners(
+                    vec![listener],
+                    state,
+                    Arc::new(AtomicBool::new(false)),
+                    events,
+                    wait,
+                ));
+            });
+        }
+        let response = get(proxy, "/x");
+        assert!(response.starts_with("HTTP/1.1 503"), "{response}");
+        assert_eq!(located.load(Ordering::SeqCst), 1);
+        events.send(HttpProxyEvent::Stop).unwrap();
+        assert!(finished
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .is_ok());
+    }
+
+    #[test]
+    fn wildcard_listeners_are_woken_through_loopback() {
+        assert_eq!(
+            proxy_wake_addr("0.0.0.0:41000".parse().unwrap()),
+            "127.0.0.1:41000".parse::<SocketAddr>().unwrap()
+        );
+        assert_eq!(
+            proxy_wake_addr("[::]:41000".parse().unwrap()),
+            "[::1]:41000".parse::<SocketAddr>().unwrap()
+        );
+        assert_eq!(
+            proxy_wake_addr("192.168.1.4:41000".parse().unwrap()),
+            "192.168.1.4:41000".parse::<SocketAddr>().unwrap()
+        );
+    }
 }
 
 /// The accept loop for one listener. Each accepted request is handed to its own
