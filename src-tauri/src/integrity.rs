@@ -1598,7 +1598,7 @@ fn baselines_stamp() -> Option<ReviewStamp> {
         }
     }
     if let Some(resolved) = crate::registry::resolved_path() {
-        if let Some(target) = std::fs::canonicalize(&resolved).ok() {
+        if let Ok(target) = std::fs::canonicalize(&resolved) {
             if let Ok(metadata) = std::fs::metadata(&target) {
                 files.insert(target.clone(), review_file_stamp(&target, &metadata)?);
             }
