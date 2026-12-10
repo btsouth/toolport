@@ -79,13 +79,16 @@ jobs:
         if: startsWith(matrix.platform, 'linux-')
         uses: ./.github/actions/apt-install
         with:
-          packages: pkg-config libdbus-1-dev libssl-dev
+          packages: pkg-config libdbus-1-dev
 
+      # Must match release-cache.yml's warm-cli job: a tag run can only restore a
+      # cache saved on main, so that job warms it and tag runs do not save.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: src-tauri -> target
           prefix-key: v1-rust
-          key: cli-${{ matrix.platform }}
+          shared-key: cli-${{ matrix.platform }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Build release-cli binary
         shell: bash

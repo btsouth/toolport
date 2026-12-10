@@ -893,6 +893,16 @@ thread_local! {
 }
 
 fn read_pins_at(path: &Path) -> Option<Pins> {
+    read_pins_parsed_at(path).map(|(pins, _)| pins)
+}
+
+/// The raw bytes of a pin store that parses, with the same retries as
+/// [`read_pins_at`], for a backup that must hold exactly what was validated.
+fn read_pins_raw_at(path: &Path) -> Option<String> {
+    read_pins_parsed_at(path).map(|(_, raw)| raw)
+}
+
+fn read_pins_parsed_at(path: &Path) -> Option<(Pins, String)> {
     #[cfg(test)]
     if PINS_REVIEW_FORCE_UNREADABLE.with(std::cell::Cell::get) {
         return None;
@@ -926,7 +936,7 @@ fn read_pins_at(path: &Path) -> Option<Pins> {
             return None;
         }
         match serde_json::from_str::<BTreeMap<String, PinRepr>>(&raw) {
-            Ok(pins) => return Some(pins.into_iter().map(|(k, v)| (k, v.into())).collect()),
+            Ok(pins) => return Some((pins.into_iter().map(|(k, v)| (k, v.into())).collect(), raw)),
             Err(_) if !last => retry(),
             Err(_) => return None,
         }
@@ -999,16 +1009,24 @@ fn save_pins_with(
     // lock, so this cannot race a peer gateway.
     // There is no outgoing primary to back up on its first write. Established
     // files and metadata errors still use the full read/retry path.
+    // The backup holds the outgoing bytes exactly as they parsed, not a
+    // re-serialization of them. A save of unchanged bytes over a backup that
+    // already holds them skips the backup's write and fsyncs; any other backup is
+    // refreshed, so it never lags the primary it would replace.
     if !matches!(std::fs::metadata(&path), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
     {
-        if let Some(previous) = read_pins_at(&path) {
-            if let Ok(encoded) = serde_json::to_string(&previous) {
-                let _ = crate::registry::atomic_write(&pins_backup_path(&path), &encoded);
+        if let Some(previous) = read_pins_raw_at(&path) {
+            let backup = pins_backup_path(&path);
+            let current = previous == serialized
+                && std::fs::read(&backup).is_ok_and(|bytes| bytes == previous.as_bytes());
+            if !current {
+                let _ = crate::registry::atomic_write(&backup, &previous);
             }
         }
     }
-    write(&path, &serialized)
-        .map_err(|e| format!("Could not persist the integrity pin store at {path:?}: {e}"))?;
+    let written = write(&path, &serialized);
+    forget_cached_baselines();
+    written.map_err(|e| format!("Could not persist the integrity pin store at {path:?}: {e}"))?;
     remember_saved_review_pins(&path, pins);
     Ok(())
 }
@@ -1512,7 +1530,87 @@ pub fn baselines(profile: Option<&str>) -> BTreeMap<String, ToolBaseline> {
 /// several profiles: earliest first_seen, latest last_changed, and the fingerprint from
 /// the most recent change. A damaged store fails the whole view rather than silently
 /// dropping that profile's pinned identities.
+///
+/// Cached by the metadata of every pin store, its backup and the registry (which
+/// decides the profile list), the way [`with_quarantined_summaries`] caches the
+/// quarantine view: an unchanged identity view is not reread and reparsed per call.
 pub fn all_baselines() -> Result<BTreeMap<String, ToolBaseline>, String> {
+    let stamp = baselines_stamp();
+    if let (Some(stamp), Some(cached)) = (
+        stamp.as_ref(),
+        BASELINES_CACHE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref(),
+    ) {
+        if stamp == &cached.stamp {
+            return Ok(cached.baselines.clone());
+        }
+    }
+    let baselines = all_baselines_uncached()?;
+    let mut cache = BASELINES_CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // Keep the result only if nothing changed while it was read.
+    *cache = stamp
+        .filter(|stamp| Some(stamp) == baselines_stamp().as_ref())
+        .map(|stamp| BaselinesCache {
+            stamp,
+            baselines: baselines.clone(),
+        });
+    Ok(baselines)
+}
+
+struct BaselinesCache {
+    stamp: ReviewStamp,
+    baselines: BTreeMap<String, ToolBaseline>,
+}
+
+static BASELINES_CACHE: Mutex<Option<BaselinesCache>> = Mutex::new(None);
+
+/// Drop the cached identity view. Called on every pin save, so a same-process
+/// read never waits on a filesystem timestamp to see the new baseline.
+fn forget_cached_baselines() {
+    *BASELINES_CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+}
+
+/// Metadata of every input to [`all_baselines`]: each `tool-pins*` store and its
+/// `.bak` (read when the primary is missing or damaged), the registry files in the
+/// data directory, the resolved registry's target and its content stamp.
+fn baselines_stamp() -> Option<ReviewStamp> {
+    let dir = crate::registry::conduit_dir()?;
+    let mut files = BTreeMap::new();
+    for entry in std::fs::read_dir(&dir).ok()? {
+        let entry = entry.ok()?;
+        let name = entry.file_name();
+        let input = name.to_str().is_some_and(|name| {
+            !name.ends_with(".lock")
+                && (name.starts_with("tool-pins") || name.starts_with("registry."))
+        });
+        if input {
+            files.insert(
+                entry.path(),
+                review_file_stamp(&entry.path(), &entry.metadata().ok()?)?,
+            );
+        }
+    }
+    if let Some(target) =
+        crate::registry::resolved_path().and_then(|path| std::fs::canonicalize(path).ok())
+    {
+        if let Ok(metadata) = std::fs::metadata(&target) {
+            files.insert(target.clone(), review_file_stamp(&target, &metadata)?);
+        }
+    }
+    Some(ReviewStamp {
+        dir,
+        files,
+        registry: crate::registry::registry_content_stamp(),
+    })
+}
+
+fn all_baselines_uncached() -> Result<BTreeMap<String, ToolBaseline>, String> {
     let mut merged: BTreeMap<String, ToolBaseline> = BTreeMap::new();
     let Some(dir) = crate::registry::conduit_dir() else {
         return Ok(merged);
@@ -9967,6 +10065,93 @@ mod tests {
 
         let baselines = all_baselines().expect("fresh billing and readable support");
         assert!(baselines.contains_key("srv__a"));
+    }
+
+    fn loaded_pins(profile: Option<&str>) -> Pins {
+        match load_pins(profile) {
+            PinsLoad::Loaded(pins) => pins,
+            _ => panic!("expected a loaded pin store"),
+        }
+    }
+
+    /// The identity view is cached, but a pin save, an outside edit or a removed
+    /// store is seen on the very next read.
+    #[test]
+    fn cached_baselines_follow_saves_edits_and_removals() {
+        let _data_dir_lock = crate::registry::data_dir_test_lock();
+        let _data_dir = TestDataDir::new("baselines-cache");
+        assert!(all_baselines().unwrap().is_empty());
+        write_loaded_pin_store(None);
+        // The first read migrates the default profile's store, a real change, so
+        // the view is cached from the second read on.
+        for _ in 0..2 {
+            assert_eq!(all_baselines().unwrap()["srv__a"].fingerprint, "deadbeef");
+        }
+        assert!(
+            BASELINES_CACHE.lock().unwrap().is_some(),
+            "the view is cached"
+        );
+        assert_eq!(all_baselines().unwrap()["srv__a"].fingerprint, "deadbeef");
+
+        // Work on the one store left: the default profile's migrated copy.
+        std::fs::remove_file(pins_path(None).unwrap()).unwrap();
+        let profile = crate::registry::load_resolved().unwrap().profiles[0]
+            .id
+            .clone();
+        let profile = Some(profile.as_str());
+        assert_eq!(all_baselines().unwrap()["srv__a"].fingerprint, "deadbeef");
+
+        let mut pins = loaded_pins(profile);
+        pins.get_mut("srv__a").unwrap().fp = "cafef00d".into();
+        save_pins(profile, &pins).unwrap();
+        assert_eq!(all_baselines().unwrap()["srv__a"].fingerprint, "cafef00d");
+
+        let path = pins_path(profile).unwrap();
+        std::fs::write(&path, r#"{"srv__b":"deadbeef"}"#).unwrap();
+        let baselines = all_baselines().unwrap();
+        assert!(baselines.contains_key("srv__b") && !baselines.contains_key("srv__a"));
+
+        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_file(pins_backup_path(&path)).unwrap();
+        assert!(all_baselines().unwrap().is_empty());
+    }
+
+    /// The backup keeps the outgoing primary's exact bytes, and a save of
+    /// unchanged bytes over a matching backup does not rewrite it.
+    #[test]
+    fn pin_backup_keeps_the_validated_bytes() {
+        let _data_dir_lock = crate::registry::data_dir_test_lock();
+        let _data_dir = TestDataDir::new("pins-backup-raw");
+        let path = pins_path(None).unwrap();
+        let backup = pins_backup_path(&path);
+        // Hand-formatted: a re-serialization would change these bytes.
+        let original = "{\n  \"srv__a\": \"deadbeef\"\n}\n";
+        std::fs::write(&path, original).unwrap();
+        let pins = loaded_pins(None);
+        save_pins(None, &pins).unwrap();
+        assert_eq!(std::fs::read_to_string(&backup).unwrap(), original);
+
+        // Same bytes again: the backup now lags, so it is refreshed once...
+        let saved = std::fs::read_to_string(&path).unwrap();
+        save_pins(None, &pins).unwrap();
+        assert_eq!(std::fs::read_to_string(&backup).unwrap(), saved);
+        // ...and then left alone while nothing changes.
+        let modified = std::fs::metadata(&backup).unwrap().modified().unwrap();
+        #[cfg(unix)]
+        let inode = {
+            use std::os::unix::fs::MetadataExt;
+            std::fs::metadata(&backup).unwrap().ino()
+        };
+        save_pins(None, &pins).unwrap();
+        assert_eq!(
+            std::fs::metadata(&backup).unwrap().modified().unwrap(),
+            modified
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(std::fs::metadata(&backup).unwrap().ino(), inode);
+        }
     }
 
     /// A vanished primary with a retained backup is evidence of an existing

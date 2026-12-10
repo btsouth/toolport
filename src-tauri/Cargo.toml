@@ -209,6 +209,15 @@ futures-channel = { version = "0.3", optional = true }
 [profile.dev]
 debug = "line-tables-only"
 
+# Shipped builds: the desktop app, the gateway and the Docker image. Thin LTO
+# and one codegen unit make smaller, faster binaries; symbols are stripped (panic
+# messages keep file and line). Unwinding stays on: Tauri and the gateway's
+# `catch_unwind` guards need it, so never set `panic = "abort"` here.
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+
 # The profile npm packages of the CLI are built with: about 15 MB instead of 23 MB,
 # at full speed for parsing large transcript histories.
 # `cargo build --profile release-cli --no-default-features --features cli --bin toolport`

@@ -2341,6 +2341,104 @@ fn canonical_team_audit(lines: &[Value], ids: &[String], team_id: &str) -> Vec<V
         .collect()
 }
 
+/// A no-new-data memo for the background reports, so an idle sync cycle does not
+/// reread and reparse the whole multi-megabyte audit log only to find nothing to
+/// send. Keyed by report and data directory, holding the metadata of the logs it
+/// read and a hash of every other input (team, servers, cursor or watermarks, days).
+/// Recorded only when a report found nothing to send; any change to a log or an
+/// input reads again.
+#[derive(Clone, PartialEq)]
+struct LogStamp(Vec<(std::path::PathBuf, u64, Option<std::time::SystemTime>, u64)>);
+
+type ReportMemoKey = (&'static str, std::path::PathBuf);
+
+static REPORT_IDLE_MEMO: std::sync::Mutex<Option<HashMap<ReportMemoKey, (LogStamp, u64)>>> =
+    std::sync::Mutex::new(None);
+
+/// Metadata of every data-directory file whose name starts with one of
+/// `prefixes`, lock files excluded. `None` when the directory cannot be listed,
+/// which never matches a memo.
+fn report_log_stamp(prefixes: &[&str]) -> Option<(std::path::PathBuf, LogStamp)> {
+    let dir = crate::registry::conduit_dir()?;
+    let mut files = Vec::new();
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Some((dir, LogStamp(files)))
+        }
+        Err(_) => return None,
+    };
+    for entry in entries {
+        let entry = entry.ok()?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if name.ends_with(".lock") || !prefixes.iter().any(|prefix| name.starts_with(prefix)) {
+            continue;
+        }
+        let metadata = entry.metadata().ok()?;
+        #[cfg(unix)]
+        let identity = {
+            use std::os::unix::fs::MetadataExt;
+            metadata.ino() ^ (metadata.ctime_nsec() as u64).rotate_left(32)
+        };
+        #[cfg(not(unix))]
+        let identity = 0;
+        files.push((
+            entry.path(),
+            metadata.len(),
+            metadata.modified().ok(),
+            identity,
+        ));
+    }
+    files.sort();
+    Some((dir, LogStamp(files)))
+}
+
+fn report_inputs_hash(inputs: &impl std::hash::Hash) -> u64 {
+    use std::hash::Hasher as _;
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    inputs.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// Whether `report` already found nothing to send for these logs and inputs.
+fn report_is_idle(
+    report: &'static str,
+    stamp: Option<&(std::path::PathBuf, LogStamp)>,
+    inputs: u64,
+) -> bool {
+    let Some((dir, logs)) = stamp else {
+        return false;
+    };
+    REPORT_IDLE_MEMO
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_ref()
+        .and_then(|memo| memo.get(&(report, dir.clone())))
+        .is_some_and(|(seen, hash)| seen == logs && *hash == inputs)
+}
+
+fn remember_report_idle(
+    report: &'static str,
+    stamp: Option<(std::path::PathBuf, LogStamp)>,
+    inputs: u64,
+) {
+    let Some((dir, logs)) = stamp else {
+        return;
+    };
+    REPORT_IDLE_MEMO
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get_or_insert_with(HashMap::new)
+        .insert((report, dir), (logs, inputs));
+}
+
+fn sorted<T: Ord + Clone>(items: impl IntoIterator<Item = T>) -> Vec<T> {
+    let mut items: Vec<T> = items.into_iter().collect();
+    items.sort();
+    items
+}
+
 /// Best-effort usage showback: roll up today + yesterday (UTC) for THIS team's servers
 /// only (`source = "team:<id>"` — a member's personal servers are never reported) and
 /// POST the rollups. Counts and token/dollar estimates only; tool names stay local
@@ -2376,6 +2474,25 @@ fn report_usage(conn: &TeamConnection, token: &str) -> Result<(), String> {
     if team_servers.is_empty() {
         return Ok(());
     }
+    let days: Vec<String> = (0..2u64).map(usage_report::utc_day_back).collect();
+    // Land queued lines first, so the stamp describes what the reads below see.
+    crate::telemetry::flush();
+    let stamp = report_log_stamp(&["audit", "savings"]);
+    let inputs = report_inputs_hash(&(
+        &conn.team_id,
+        sorted(team_servers.iter().cloned()),
+        &all_ids,
+        sorted(reported.iter().map(|(day, rows)| {
+            (
+                day.clone(),
+                sorted(rows.iter().map(|(k, v)| (k.clone(), *v))),
+            )
+        })),
+        &days,
+    ));
+    if report_is_idle("usage", stamp.as_ref(), inputs) {
+        return Ok(());
+    }
     // An unreadable audit log is not "zero usage". Skip this cycle rather than
     // POST a false empty report (SBS-873).
     let Ok(audit_lines) = crate::audit::read_recent(usize::MAX) else {
@@ -2387,8 +2504,8 @@ fn report_usage(conn: &TeamConnection, token: &str) -> Result<(), String> {
     };
     let mut new_state: HashMap<String, HashMap<String, [u64; 2]>> = HashMap::new();
     let mut changed = false;
-    for back in 0..2u64 {
-        let day = usage_report::utc_day_back(back);
+    let mut idle = true;
+    for day in days {
         let local = usage_report::rollup(&day, &audit_lines, &savings_lines, &team_servers);
         let merged = merge_reported(&local, reported.get(&day));
         if merged.is_empty() {
@@ -2400,6 +2517,7 @@ fn report_usage(conn: &TeamConnection, token: &str) -> Result<(), String> {
             new_state.insert(day, merged);
             continue;
         }
+        idle = false;
         let rows: Vec<Value> = merged
             .iter()
             .map(|(server, [calls, saved])| {
@@ -2435,6 +2553,9 @@ fn report_usage(conn: &TeamConnection, token: &str) -> Result<(), String> {
                 }
             }
         }
+    }
+    if idle {
+        remember_report_idle("usage", stamp, inputs);
     }
     if !changed {
         return Ok(());
@@ -2922,6 +3043,18 @@ fn report_call_events(conn: &TeamConnection, token: &str) -> Result<(), String> 
     if !enabled {
         return Ok(());
     }
+    // Land queued lines first, so the stamp describes what the read below sees.
+    crate::telemetry::flush();
+    let stamp = report_log_stamp(&["audit"]);
+    let inputs = report_inputs_hash(&(
+        &conn.team_id,
+        cursor,
+        sorted(team_servers.iter().cloned()),
+        &all_ids,
+    ));
+    if report_is_idle("calls", stamp.as_ref(), inputs) {
+        return Ok(());
+    }
     // An unreadable audit log is not "no new calls". Skip this cycle rather
     // than POST an empty batch that would advance nothing honestly (SBS-873).
     let Ok(lines) = crate::audit::read_recent(usize::MAX) else {
@@ -2967,6 +3100,7 @@ fn report_call_events(conn: &TeamConnection, token: &str) -> Result<(), String> 
         }
     }
     if batch.is_empty() {
+        remember_report_idle("calls", stamp, inputs);
         return Ok(());
     }
     if let Ok(true) = post_call_events(&conn.server_url, &conn.team_id, token, &batch) {
@@ -10232,6 +10366,51 @@ mod tests {
                 "Shared with your team (version 5)."
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod report_idle_memo_tests {
+    use super::*;
+
+    #[test]
+    fn idle_report_memo_follows_the_logs_and_inputs() {
+        let data = crate::registry::DataDirTestEnv::new("report-idle-memo");
+        let audit = data.dir.join("audit.jsonl");
+        std::fs::write(&audit, "{\"ts\":1}\n").unwrap();
+        let stamp = report_log_stamp(&["audit"]);
+        assert!(!report_is_idle("calls", stamp.as_ref(), 7));
+        remember_report_idle("calls", stamp, 7);
+        assert!(report_is_idle(
+            "calls",
+            report_log_stamp(&["audit"]).as_ref(),
+            7
+        ));
+        // Another report, other inputs or unrelated files do not share the memo.
+        assert!(!report_is_idle(
+            "usage",
+            report_log_stamp(&["audit"]).as_ref(),
+            7
+        ));
+        assert!(!report_is_idle(
+            "calls",
+            report_log_stamp(&["audit"]).as_ref(),
+            8
+        ));
+        std::fs::write(data.dir.join("audit.jsonl.lock"), "").unwrap();
+        std::fs::write(data.dir.join("registry.json"), "{}").unwrap();
+        assert!(report_is_idle(
+            "calls",
+            report_log_stamp(&["audit"]).as_ref(),
+            7
+        ));
+        // A new audit line reads again.
+        std::fs::write(&audit, "{\"ts\":1}\n{\"ts\":2}\n").unwrap();
+        assert!(!report_is_idle(
+            "calls",
+            report_log_stamp(&["audit"]).as_ref(),
+            7
+        ));
     }
 }
 
