@@ -2160,13 +2160,12 @@ fn aiderdesk_connect_and_disconnect_round_trip() {
 }
 
 #[test]
-fn cortex_code_resolves_relative_snowflake_home_from_the_working_directory() {
-    let relative = Path::new("relative-snowflake-home");
-    let _env = EnvRestore::set("SNOWFLAKE_HOME", relative);
-    let cwd = std::env::current_dir().unwrap();
+fn cortex_code_ignores_relative_snowflake_home() {
+    let fixture = Fixture::new("cortex-code-relative-home");
+    let _env = EnvRestore::set("SNOWFLAKE_HOME", Path::new("relative-snowflake-home"));
     assert_eq!(
         cortex_code_path(),
-        Some(cwd.join(relative).join("cortex/mcp.json"))
+        Some(fixture.home.join(".snowflake/cortex/mcp.json"))
     );
 }
 

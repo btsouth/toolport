@@ -401,9 +401,9 @@ without modifying unrelated servers.
 ### Snowflake Cortex Code
 
 Cortex Code CLI and Desktop share a user-level MCP file. On Windows the default
-is `%USERPROFILE%\.snowflake\cortex\mcp.json`. Toolport follows the CLI's
-`SNOWFLAKE_HOME` override when set to a nonempty value, even if the selected
-directory is missing. Relative overrides resolve from the working directory.
+is `%USERPROFILE%\.snowflake\cortex\mcp.json`. Toolport uses an absolute
+`SNOWFLAKE_HOME` even if the selected directory is missing. It ignores empty or
+relative overrides and falls back to the default path.
 
 Toolport writes explicit `stdio`, `http`, and `sse` types and can read entries
 that omit `type`. Cortex Code can move credentials from `env` and `headers` into

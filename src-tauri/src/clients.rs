@@ -2883,11 +2883,11 @@ fn resolve_aiderdesk_path_without_home(
     Some(resolve_aiderdesk_path(home?, env))
 }
 
-/// The Cortex Code CLI resolves a nonempty `SNOWFLAKE_HOME` from its working
-/// directory and uses that root even when the `cortex` directory is missing.
+/// Per the maintainer's guidance, ignore empty or relative `SNOWFLAKE_HOME`
+/// values and fall back to `~/.snowflake/cortex/mcp.json`.
 fn cortex_code_path() -> Option<PathBuf> {
-    if let Some(root) = client_path_env("SNOWFLAKE_HOME").filter(|root| !root.is_empty()) {
-        return std::path::absolute(PathBuf::from(root).join("cortex").join("mcp.json")).ok();
+    if let Some(root) = absolute_env_dir(client_path_env("SNOWFLAKE_HOME")) {
+        return Some(root.join("cortex").join("mcp.json"));
     }
     client_config_path("cortex-code")
 }
