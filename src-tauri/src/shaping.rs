@@ -1390,9 +1390,10 @@ pub fn query_result_for_model_visible(
             c.structured.clone(),
             Arc::clone(&c.parsed),
             c.server.clone(),
+            c.size,
         )
     });
-    let (body, structured, parsed, server) = match found {
+    let (body, structured, parsed, server, base_size) = match found {
         Ok(found) => found,
         Err(refusal) => return refusal,
     };
@@ -1400,7 +1401,7 @@ pub fn query_result_for_model_visible(
     let root = match structured {
         Some(value) => Some(value),
         None if too_large_for_dom => None,
-        None => parsed_body(cursor, &body, &parsed),
+        None => parsed_body(cursor, &body, &parsed, base_size),
     };
     let max = match budget {
         0 => QUERY_BUDGET_BYTES,
@@ -1504,7 +1505,12 @@ fn parse_query_body(body: &str) -> Option<Value> {
 /// through `parsed`. An entry in memory keeps the parsed tree only while it fits the
 /// cache's byte cap, and its recorded size grows by it; a result read from disk keeps
 /// it in its decoded copy (see `spill::load`) under the same bound.
-fn parsed_body(cursor: &str, body: &str, parsed: &ParsedBody) -> Option<Arc<Value>> {
+fn parsed_body(
+    cursor: &str,
+    body: &str,
+    parsed: &ParsedBody,
+    base_size: usize,
+) -> Option<Arc<Value>> {
     if let Some(done) = parsed.get() {
         return done.clone();
     }
@@ -1522,9 +1528,10 @@ fn parsed_body(cursor: &str, body: &str, parsed: &ParsedBody) -> Option<Arc<Valu
         // Another entry under this cursor: leave it alone.
         Some(false) => {}
         // Read from disk, or gone since the read: only the decoded copy holds it.
+        // Account for both the entry's retained body/structured size and the parsed tree.
         None => {
             drop(store);
-            if cost <= MAX_CACHE_BYTES {
+            if base_size.saturating_add(cost) <= MAX_CACHE_BYTES {
                 let _ = parsed.set(value.clone());
             }
         }
@@ -3077,32 +3084,121 @@ mod spill {
     /// The file is read and opened with the store unlocked; the entry is checked
     /// again afterwards, so one dropped meanwhile (expired, pushed out, released) is
     /// not returned.
+    const MAX_CONCURRENT_OPENS: usize = 2;
+
+    /// Coordinates concurrent cold disk opens without holding `STATE` or the main
+    /// result-cache lock. Requests for the same spill path share one open, and at
+    /// most `MAX_CONCURRENT_OPENS` distinct files decrypt in parallel so bursty
+    /// fetches cannot exhaust memory.
+    struct LoadGate {
+        inner: Mutex<LoadGateState>,
+        changed: std::sync::Condvar,
+    }
+
+    #[derive(Default)]
+    struct LoadGateState {
+        in_flight: std::collections::HashSet<PathBuf>,
+        active: usize,
+    }
+
+    impl LoadGate {
+        fn new() -> Self {
+            Self {
+                inner: Mutex::new(LoadGateState::default()),
+                changed: std::sync::Condvar::new(),
+            }
+        }
+
+        /// Wait if another thread is already opening `path` (returning `None` so
+        /// the caller re-checks the decoded slot), otherwise reserve one of the
+        /// `MAX_CONCURRENT_OPENS` slots and return a guard that releases it on drop.
+        fn enter(&self, path: &std::path::Path) -> Option<LoadGuard<'_>> {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.in_flight.contains(path) {
+                while guard.in_flight.contains(path) {
+                    guard = self.changed.wait(guard).unwrap_or_else(|e| e.into_inner());
+                }
+                return None;
+            }
+            while guard.active >= MAX_CONCURRENT_OPENS {
+                guard = self.changed.wait(guard).unwrap_or_else(|e| e.into_inner());
+                if guard.in_flight.contains(path) {
+                    while guard.in_flight.contains(path) {
+                        guard = self.changed.wait(guard).unwrap_or_else(|e| e.into_inner());
+                    }
+                    return None;
+                }
+            }
+            let key = path.to_path_buf();
+            guard.in_flight.insert(key.clone());
+            guard.active += 1;
+            Some(LoadGuard {
+                gate: self,
+                path: key,
+            })
+        }
+    }
+
+    struct LoadGuard<'a> {
+        gate: &'a LoadGate,
+        path: PathBuf,
+    }
+
+    impl Drop for LoadGuard<'_> {
+        fn drop(&mut self) {
+            let mut guard = self.gate.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard.in_flight.remove(&self.path);
+            guard.active = guard.active.saturating_sub(1);
+            self.gate.changed.notify_all();
+        }
+    }
+
+    fn load_gate() -> &'static LoadGate {
+        static GATE: OnceLock<LoadGate> = OnceLock::new();
+        GATE.get_or_init(LoadGate::new)
+    }
+
     pub(super) fn load(cursor: &str, requester: Option<&str>) -> Option<Arc<Cached>> {
         // Nothing was spilled yet when the state does not exist: only `keep` opens
         // the spill directory, so a read never resolves the data directory.
         let state = STATE.get()?;
-        let sealed = match state.lock().unwrap_or_else(|e| e.into_inner()).begin_load(
-            cursor,
-            requester,
-            Instant::now(),
-        )? {
-            Loading::Decoded(entry) => return Some(entry),
-            Loading::Sealed(sealed) => sealed,
-        };
-        let (entry, plain_bytes) = sealed.open()?;
-        state.lock().unwrap_or_else(|e| e.into_inner()).finish_load(
-            cursor,
-            requester,
-            &sealed.path,
-            entry,
-            plain_bytes,
-            Instant::now(),
-        )
+        loop {
+            let sealed = match state.lock().unwrap_or_else(|e| e.into_inner()).begin_load(
+                cursor,
+                requester,
+                Instant::now(),
+            )? {
+                Loading::Decoded(entry) => return Some(entry),
+                Loading::Sealed(sealed) => sealed,
+            };
+            let Some(_slot) = load_gate().enter(&sealed.path) else {
+                // Another thread just finished opening this path; loop to hit the
+                // decoded slot (or re-verify owner/expiry).
+                continue;
+            };
+            // Re-check once we hold the slot in case a peer populated `decoded`
+            // just before we entered the gate.
+            if let Loading::Decoded(entry) = state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .begin_load(cursor, requester, Instant::now())?
+            {
+                return Some(entry);
+            }
+            let entry = sealed.open()?;
+            return state.lock().unwrap_or_else(|e| e.into_inner()).finish_load(
+                cursor,
+                requester,
+                &sealed.path,
+                entry,
+                Instant::now(),
+            );
+        }
     }
 
     impl Sealed {
-        /// Read, open and decode the file, with the size of its plain text.
-        fn open(&self) -> Option<(Cached, usize)> {
+        /// Read, open and decode the file, sizing its retained heap allocation.
+        fn open(&self) -> Option<Cached> {
             let text = std::fs::read_to_string(&self.path).ok()?;
             let bytes = base64::engine::general_purpose::STANDARD
                 .decode(text)
@@ -3125,21 +3221,19 @@ mod spill {
                 Some(Value::String(body)) => body,
                 _ => return None,
             };
-            Some((
-                Cached {
-                    server: self.server.clone(),
-                    body: Arc::new(body),
-                    size: 0,
-                    structured,
-                    parsed: Default::default(),
-                    projections_unavailable: self.projections_unavailable,
-                    owner: self.owner.clone(),
-                    first_stored: self.first_stored,
-                    describes: Vec::new(),
-                    realm: 0,
-                },
-                plain.len(),
-            ))
+            let size = super::retained_size(&body, structured.as_deref());
+            Some(Cached {
+                server: self.server.clone(),
+                body: Arc::new(body),
+                size,
+                structured,
+                parsed: Default::default(),
+                projections_unavailable: self.projections_unavailable,
+                owner: self.owner.clone(),
+                first_stored: self.first_stored,
+                describes: Vec::new(),
+                realm: 0,
+            })
         }
     }
 
@@ -3163,8 +3257,8 @@ mod spill {
                 Loading::Decoded(entry) => return Some(entry),
                 Loading::Sealed(sealed) => sealed,
             };
-            let (entry, plain_bytes) = sealed.open()?;
-            self.finish_load(cursor, requester, &sealed.path, entry, plain_bytes, now)
+            let entry = sealed.open()?;
+            self.finish_load(cursor, requester, &sealed.path, entry, now)
         }
 
         /// The kept decoded copy of a live entry `requester` owns (its TTL starts
@@ -3202,14 +3296,13 @@ mod spill {
 
         /// Return `entry`, read from `path`, if `cursor` is still that live entry of
         /// `requester`'s. Its TTL starts again, and it becomes the kept decoded copy
-        /// when its plain text is at most [`MAX_DECODED_BYTES`].
+        /// when its retained heap estimate is at most [`MAX_DECODED_BYTES`].
         fn finish_load(
             &mut self,
             cursor: &str,
             requester: Option<&str>,
             path: &std::path::Path,
             entry: Cached,
-            plain_bytes: usize,
             now: Instant,
         ) -> Option<Arc<Cached>> {
             self.reap_at(now);
@@ -3218,8 +3311,9 @@ mod spill {
                 return None;
             }
             spilled.touched = now;
+            let retain = entry.size <= MAX_DECODED_BYTES;
             let entry = Arc::new(entry);
-            if plain_bytes <= MAX_DECODED_BYTES {
+            if retain {
                 self.decoded = Some(Decoded {
                     cursor: cursor.to_string(),
                     path: path.to_path_buf(),
@@ -5343,8 +5437,8 @@ mod tests {
                 },
             );
         }
-        let value = parsed_body(&cursor, &body, &parsed).expect("JSON");
-        let again = parsed_body(&cursor, &body, &parsed).expect("JSON");
+        let value = parsed_body(&cursor, &body, &parsed, size).expect("JSON");
+        let again = parsed_body(&cursor, &body, &parsed, size).expect("JSON");
         assert!(Arc::ptr_eq(&value, &again), "parsed twice");
         let charged = cache()
             .lock()
@@ -5357,7 +5451,7 @@ mod tests {
         }
         // A cell no stored entry holds is filled without touching any entry's size.
         let orphan = ParsedBody::default();
-        assert!(parsed_body(&next_cursor(), "not json", &orphan).is_none());
+        assert!(parsed_body(&next_cursor(), "not json", &orphan, 0).is_none());
         assert_eq!(orphan.get(), Some(&None));
     }
 

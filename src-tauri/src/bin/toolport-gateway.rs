@@ -22531,6 +22531,8 @@ struct HttpProxyState {
     /// The descriptor of the last lease sent, and when that lease succeeded
     /// (`None` until one has).
     latest_descriptor: Mutex<(conduit_lib::daemon::DaemonDescriptor, Option<Instant>)>,
+    /// Shared keep-alive client for daemon identity probes and lease calls.
+    agent: ureq::Agent,
     /// Finds and authenticates the host daemon; the real one starts it when absent.
     locate_daemon: DaemonLocator,
 }
@@ -22547,8 +22549,40 @@ impl HttpProxyState {
             bind_host,
             lease_open: RwLock::new(true),
             latest_descriptor: Mutex::new((descriptor, None)),
+            agent: conduit_lib::http_client::agent(),
             locate_daemon,
         }
+    }
+
+    fn verify_cached_daemon(&self, descriptor: &conduit_lib::daemon::DaemonDescriptor) -> bool {
+        let url = format!(
+            "http://{}{}",
+            descriptor.endpoint,
+            conduit_lib::daemon::IDENTITY_PATH
+        );
+        let Ok(response) = self
+            .agent
+            .get(&url)
+            .config()
+            .timeout_global(Some(Duration::from_secs(2)))
+            .build()
+            .set_header("Authorization", &format!("Bearer {}", descriptor.token))
+            .call()
+            .retain_status_body()
+        else {
+            return false;
+        };
+        let Ok(identity) = response
+            .into_body()
+            .with_config()
+            .limit(64 * 1024)
+            .read_json::<conduit_lib::daemon::DaemonIdentity>()
+        else {
+            return false;
+        };
+        identity.compat == descriptor.compat
+            && identity.protocol == descriptor.protocol
+            && identity.pid == descriptor.pid
     }
 
     fn renew(&self) -> Result<conduit_lib::daemon::DaemonDescriptor, String> {
@@ -22565,7 +22599,7 @@ impl HttpProxyState {
             descriptor.endpoint,
             conduit_lib::daemon::HTTP_SERVICE_LEASE_PATH
         );
-        conduit_lib::http_client::agent()
+        self.agent
             .post(&url)
             .config()
             .timeout_global(Some(Duration::from_secs(3)))
@@ -22585,10 +22619,11 @@ impl HttpProxyState {
         Ok(descriptor)
     }
 
-    /// The daemon for a new public request: the last renewed descriptor while its
-    /// lease is recent, otherwise a fresh renewal.
+    /// The daemon for a new public request: reuse the last renewed lease while it
+    /// is recent after verifying the peer's daemon identity over the pooled
+    /// keep-alive client; otherwise run a full daemon locate and lease renewal.
     fn request_descriptor(&self) -> Result<conduit_lib::daemon::DaemonDescriptor, String> {
-        {
+        let cached = {
             let open = self
                 .lease_open
                 .read()
@@ -22604,7 +22639,14 @@ impl HttpProxyState {
                 .1
                 .is_some_and(|renewed| renewed.elapsed() < HTTP_PROXY_RENEW_REUSE)
             {
-                return Ok(latest.0.clone());
+                Some(latest.0.clone())
+            } else {
+                None
+            }
+        };
+        if let Some(descriptor) = cached {
+            if self.verify_cached_daemon(&descriptor) {
+                return Ok(descriptor);
             }
         }
         self.renew()
@@ -22627,7 +22669,8 @@ impl HttpProxyState {
             descriptor.endpoint,
             conduit_lib::daemon::HTTP_SERVICE_LEASE_PATH
         );
-        let _ = conduit_lib::http_client::agent()
+        let _ = self
+            .agent
             .delete(&url)
             .config()
             .timeout_global(Some(Duration::from_secs(2)))
@@ -22887,8 +22930,32 @@ mod http_proxy_tests {
 
     impl FakeDaemon {
         fn start(name: &'static str) -> Self {
+            Self::start_with_mode(name, true)
+        }
+
+        fn start_imposter(name: &'static str) -> Self {
+            Self::start_with_mode(name, false)
+        }
+
+        fn start_with_mode(name: &'static str, authentic: bool) -> Self {
             let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
             let addr = listener.local_addr().unwrap();
+            let compat = conduit_lib::topology::CompatKey::new("test", "proxy");
+            let descriptor = conduit_lib::daemon::DaemonDescriptor::new(
+                addr.to_string(),
+                "daemon-token",
+                &compat,
+            );
+            let identity_body = serde_json::to_string(&conduit_lib::daemon::DaemonIdentity {
+                compat: descriptor.compat.clone(),
+                protocol: descriptor.protocol,
+                pid: descriptor.pid,
+                gateway_version: "test".to_string(),
+                telemetry: None,
+            })
+            .unwrap();
+            let identity_line = format!("GET {} HTTP/1.1", conduit_lib::daemon::IDENTITY_PATH);
+            let expected_auth = format!("authorization: bearer {}", descriptor.token);
             let seen = Arc::new(Mutex::new(Vec::new()));
             let stopped = Arc::new(AtomicBool::new(false));
             {
@@ -22905,11 +22972,28 @@ mod http_proxy_tests {
                         else {
                             continue;
                         };
-                        let line = String::from_utf8_lossy(&request)
-                            .lines()
-                            .next()
-                            .unwrap_or_default()
-                            .to_string();
+                        let text = String::from_utf8_lossy(&request);
+                        let line = text.lines().next().unwrap_or_default().to_string();
+                        if line == identity_line {
+                            let authorized = text
+                                .lines()
+                                .any(|l| l.trim().eq_ignore_ascii_case(&expected_auth));
+                            if authentic && authorized {
+                                let _ = stream.write_all(
+                                    format!(
+                                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                        identity_body.len(),
+                                        identity_body
+                                    )
+                                    .as_bytes(),
+                                );
+                            } else {
+                                let _ = stream.write_all(
+                                    b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                );
+                            }
+                            continue;
+                        }
                         seen.lock().unwrap().push(line);
                         let _ = stream.write_all(
                             format!(
@@ -22921,13 +23005,8 @@ mod http_proxy_tests {
                     }
                 });
             }
-            let compat = conduit_lib::topology::CompatKey::new("test", "proxy");
             Self {
-                descriptor: conduit_lib::daemon::DaemonDescriptor::new(
-                    addr.to_string(),
-                    "daemon-token",
-                    &compat,
-                ),
+                descriptor,
                 seen,
                 stopped,
                 addr,
@@ -23044,6 +23123,58 @@ mod http_proxy_tests {
         assert_eq!(second.seen().last().map(String::as_str), Some(LEASE_DELETE));
         assert!(state.request_descriptor().is_err());
         assert!(state.renew().is_err());
+    }
+
+    #[test]
+    fn proxy_rejects_an_imposter_on_the_cached_port_and_renews_to_the_real_daemon() {
+        let _data = conduit_lib::registry::DataDirTestEnv::new("http-proxy-imposter");
+        let imposter = FakeDaemon::start_imposter("imposter");
+        let real = FakeDaemon::start("real");
+        let located = Arc::new(AtomicUsize::new(0));
+        let real_desc = real.descriptor.clone();
+        let state = {
+            let located = Arc::clone(&located);
+            Arc::new(HttpProxyState::new(
+                "public-token",
+                "127.0.0.1".into(),
+                imposter.descriptor.clone(),
+                Box::new(move || {
+                    located.fetch_add(1, Ordering::SeqCst);
+                    Ok(real_desc.clone())
+                }),
+            ))
+        };
+        // Simulate a cached recent lease pointing at a port now owned by an imposter.
+        state.latest_descriptor.lock().unwrap().1 = Some(Instant::now());
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let proxy = listener.local_addr().unwrap();
+        let (events, wait) = std::sync::mpsc::channel();
+        let (done, finished) = std::sync::mpsc::channel();
+        {
+            let state = Arc::clone(&state);
+            let events = events.clone();
+            std::thread::spawn(move || {
+                let _ = done.send(run_http_proxy_listeners(
+                    vec![listener],
+                    state,
+                    Arc::new(AtomicBool::new(false)),
+                    events,
+                    wait,
+                ));
+            });
+        }
+        assert!(get(proxy, "/secret").ends_with("real"));
+        // The imposter must never receive the public request.
+        assert!(imposter.seen().is_empty());
+        assert_eq!(located.load(Ordering::SeqCst), 1);
+        assert_eq!(real.seen(), vec![LEASE_POST, "GET /secret HTTP/1.1"]);
+
+        events.send(HttpProxyEvent::Stop).unwrap();
+        assert!(finished
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .is_ok());
     }
 
     #[test]

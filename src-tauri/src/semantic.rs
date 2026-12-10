@@ -249,11 +249,16 @@ pub fn embed_tools(cfg: &SemanticConfig, tools: &[&Value]) -> HashMap<String, Ve
     if !miss_docs.is_empty() {
         if let Some(vectors) = embed_batch(cfg, &miss_docs) {
             let mut slot = loaded().lock().unwrap_or_else(|e| e.into_inner());
-            for ((name, h), v) in miss_names.iter().zip(miss_hashes.iter()).zip(vectors) {
-                if let Some(path) = &path {
-                    current(&mut slot, path).insert(h.clone(), v.clone());
+            if let Some(path) = &path {
+                let cache = current(&mut slot, path);
+                for ((name, h), v) in miss_names.iter().zip(miss_hashes.iter()).zip(vectors) {
+                    cache.insert(h.clone(), v.clone());
+                    result.insert(name.clone(), v);
                 }
-                result.insert(name.clone(), v);
+            } else {
+                for (name, v) in miss_names.iter().zip(vectors) {
+                    result.insert(name.clone(), v);
+                }
             }
             if let (Some(path), Some(loaded)) = (&path, slot.as_mut()) {
                 if let Ok(s) = serde_json::to_string(&loaded.vectors) {
@@ -424,6 +429,25 @@ mod tests {
         let _env = crate::registry::DataDirTestEnv::new("semantic-cache-other");
         assert_eq!(embed_tools(&cfg, &tools)["files__read"], vec![1.0, 2.0]);
         assert_eq!(requests.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn cold_cache_persists_all_tools_in_first_batch() {
+        use std::sync::atomic::Ordering;
+        let (endpoint, requests) = counting_endpoint();
+        let cfg = embedding_config(endpoint);
+        let first_tool = json!({ "name": "files__read", "description": "Read a file." });
+        let second_tool = json!({ "name": "files__write", "description": "Write a file." });
+        let tools = [&first_tool, &second_tool];
+        let _env = crate::registry::DataDirTestEnv::new("semantic-cache-cold-batch");
+        let first = embed_tools(&cfg, &tools);
+        assert_eq!(first.len(), 2);
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+        // Both vectors must have been persisted on the first batch, so a second search
+        // hits the cache with zero HTTP calls.
+        let second = embed_tools(&cfg, &tools);
+        assert_eq!(second, first);
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
     }
 
     #[test]
