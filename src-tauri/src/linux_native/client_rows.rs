@@ -103,7 +103,7 @@ pub(super) fn discovery_summary(client: &state::ClientView) -> (String, String) 
 }
 
 /// "just now", "5m ago": the same words the React Clients page uses mid-sentence.
-fn ago(timestamp_ms: u64) -> String {
+pub(super) fn ago(timestamp_ms: u64) -> String {
     let seconds = epoch_ms().saturating_sub(timestamp_ms) / 1000;
     if seconds < 60 {
         return crate::i18n::tr("just now");
