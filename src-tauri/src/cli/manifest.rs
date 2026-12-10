@@ -775,6 +775,7 @@ const CODING_AGENTS: &[&str] = &[
     "antigravity",
     "codebuddy-code",
     "aiderdesk",
+    "cortex-code",
 ];
 
 #[derive(Debug, Clone, Serialize)]

@@ -44,6 +44,7 @@ below for you, so you never have to edit these by hand.
 | WorkBuddy AI            | `~/.workbuddy-ai/mcp.json`                                                                                                                                                   | JSON (`mcpServers`)                |
 | CodeBuddy Code          | `~/.codebuddy/.mcp.json` (or `~/.codebuddy/mcp.json`, `~/.codebuddy.json`, `CODEBUDDY_CONFIG_DIR`)                                                                           | JSONC (`mcpServers`)               |
 | AiderDesk               | `~/.aider-desk/mcp-servers.json` (or `AIDER_DESK_HOME_DIR`, `AIDER_DESK_DIR`)                                                                                                | JSON (`mcpServers`)                |
+| Snowflake Cortex Code   | `$SNOWFLAKE_HOME/cortex/mcp.json` (default `~/.snowflake/cortex/mcp.json`)                                                                                                   | JSON (`mcpServers`, `type`)        |
 | Tabnine Agent           | `~/.tabnine/mcp_servers.json`                                                                                                                                                | JSON (`mcpServers`)                |
 | Tabnine CLI             | `~/.tabnine/agent/settings.json`                                                                                                                                             | JSON (`mcpServers`)                |
 | Zed                     | `~/.config/zed/settings.json`                                                                                                                                                | JSON (`context_servers`)           |
@@ -396,6 +397,18 @@ The location can be overridden with environment variables:
 
 When connecting, Toolport manages the `toolport` server key inside `mcpServers`
 without modifying unrelated servers.
+
+### Snowflake Cortex Code
+
+Cortex Code CLI and Desktop share a user-level MCP file. On Windows the default
+is `%USERPROFILE%\.snowflake\cortex\mcp.json`. Toolport follows the CLI's
+`SNOWFLAKE_HOME` override when set to a nonempty value, even if the selected
+directory is missing. Relative overrides resolve from the working directory.
+
+Toolport writes explicit `stdio`, `http`, and `sse` types and can read entries
+that omit `type`. Cortex Code can move credentials from `env` and `headers` into
+the OS keychain. File-based imports use the credentials in `mcp.json`.
+[Snowflake MCP configuration and credential storage](https://docs.snowflake.com/en/user-guide/cortex-code/cortex-code-mcp#configuration-file)
 
 ### Tabnine Agent setup
 

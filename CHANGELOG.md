@@ -6,6 +6,10 @@ Entries before the rename below shipped under the project's former name, Conduit
 
 ## [Unreleased]
 
+### Added
+
+- Support for Snowflake Cortex Code (`cortex-code`), using the shared CLI and Desktop MCP configuration. (#1483)
+
 ## [2.4.7] - 2026-12-07
 
 Toolport 2.4.7 improves the command line. The scan now finds API keys stored
