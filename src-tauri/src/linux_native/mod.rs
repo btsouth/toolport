@@ -3105,6 +3105,7 @@ struct ClientPage {
     /// The client whose refused Connect or Disconnect the error line shows.
     error_client: std::rc::Rc<std::cell::RefCell<Option<String>>>,
     recoveries: std::rc::Rc<std::cell::RefCell<Vec<crate::clients::recovery::ClientRecovery>>>,
+    recovery_generation: std::rc::Rc<std::cell::Cell<u64>>,
     recovery_feedback: std::rc::Rc<std::cell::RefCell<Vec<(String, String)>>>,
     recovery_busy: std::rc::Rc<std::cell::Cell<bool>>,
     /// The record whose action is running; it shows the working status.
@@ -3234,6 +3235,7 @@ impl ClientPage {
             list_notice_of: Default::default(),
             error_client: Default::default(),
             recoveries: Default::default(),
+            recovery_generation: Default::default(),
             recovery_feedback: Default::default(),
             recovery_busy: Default::default(),
             recovery_active: Default::default(),
@@ -3534,6 +3536,7 @@ impl ClientPage {
                 .append(&skeleton_rows(crate::i18n::msg("Loading AI clients")));
         }
         let page = self.clone();
+        let recovery_gen = self.recovery_generation.get();
         gtk::glib::spawn_future_local(async move {
             let status = if probe {
                 gtk::gio::spawn_blocking(crate::clients::recovery::refresh_status)
@@ -3556,7 +3559,7 @@ impl ClientPage {
             page.import_button.set_sensitive(true);
             match result {
                 Ok(Ok((snapshot, recoveries, fingerprint))) => {
-                    page.render_scan(snapshot, recoveries, Some(fingerprint));
+                    page.render_scan(snapshot, recoveries, Some(fingerprint), Some(recovery_gen));
                     if let Err(error) = status {
                         page.show_error(&error);
                     }
@@ -3582,7 +3585,7 @@ impl ClientPage {
 
     #[cfg(test)]
     fn render(&self, snapshot: state::ClientSnapshot) {
-        self.render_scan(snapshot, crate::clients::recovery::list(), None);
+        self.render_scan(snapshot, crate::clients::recovery::list(), None, None);
     }
 
     /// Show a scan. `fingerprint` (from [`client_scan_fingerprint`]) lets a quiet
@@ -3592,20 +3595,27 @@ impl ClientPage {
         snapshot: state::ClientSnapshot,
         recoveries: Result<Vec<crate::clients::recovery::ClientRecovery>, String>,
         fingerprint: Option<u64>,
+        recovery_gen: Option<u64>,
     ) {
         let quiet = self.quiet_scan.replace(false);
         self.loaded.set(true);
+        let recoveries_stale =
+            recovery_gen.is_some_and(|gen| gen != self.recovery_generation.get());
         // Relative times and the language are part of what the rows show.
-        let fingerprint = fingerprint.map(|fingerprint| {
-            use std::hash::{Hash, Hasher};
-            let mut hasher = std::collections::hash_map::DefaultHasher::new();
-            fingerprint.hash(&mut hasher);
-            crate::i18n::language().hash(&mut hasher);
-            for session in &snapshot.sessions {
-                client_activity_detail(session).hash(&mut hasher);
-            }
-            hasher.finish()
-        });
+        let fingerprint = if recoveries_stale {
+            None
+        } else {
+            fingerprint.map(|fingerprint| {
+                use std::hash::{Hash, Hasher};
+                let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                fingerprint.hash(&mut hasher);
+                crate::i18n::language().hash(&mut hasher);
+                for session in &snapshot.sessions {
+                    client_activity_detail(session).hash(&mut hasher);
+                }
+                hasher.finish()
+            })
+        };
         let unchanged = quiet
             && fingerprint.is_some()
             && self.rendered.get() == fingerprint
@@ -3620,8 +3630,11 @@ impl ClientPage {
             self.feedback.set_visible(false);
             return;
         }
-        // A fresh list can never be overwritten by an older scan's copy.
-        self.apply_recoveries(recoveries);
+        // A fresh recovery reload while this scan was in flight must not be
+        // overwritten by the worker's older recovery snapshot.
+        if !recoveries_stale {
+            self.apply_recoveries(recoveries);
+        }
         *self.profiles.borrow_mut() = snapshot.profiles;
         let sessions = snapshot.sessions;
         let clients = snapshot.clients;
@@ -22232,7 +22245,7 @@ mod tests {
             let read = snapshot(sessions_error);
             let fingerprint = client_scan_fingerprint(&read, &Ok(Vec::new()));
             page.quiet_scan.set(quiet);
-            page.render_scan(read, Ok(Vec::new()), Some(fingerprint));
+            page.render_scan(read, Ok(Vec::new()), Some(fingerprint), None);
             page.list.first_child().unwrap()
         };
         let first = render(true, false);

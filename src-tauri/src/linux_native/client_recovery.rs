@@ -571,6 +571,9 @@ impl ClientPage {
     /// Lists from the recovery files only; it never contacts the credential
     /// store, so it is safe on the UI thread.
     pub(super) fn reload_recoveries(&self) {
+        self.recovery_generation
+            .set(self.recovery_generation.get().wrapping_add(1));
+        self.rendered.set(None);
         self.apply_recoveries(crate::clients::recovery::list());
     }
 
