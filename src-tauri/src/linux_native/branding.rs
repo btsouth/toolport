@@ -8,8 +8,25 @@ fn centered_logo(image: gtk::Image) -> gtk::Image {
     image
 }
 
+thread_local! {
+    /// Decoded logos, keyed by the address of their embedded bytes. Every row
+    /// for one client or server shares a texture instead of decoding it again.
+    static TEXTURES: std::cell::RefCell<std::collections::HashMap<usize, gtk::gdk::Texture>> =
+        std::cell::RefCell::default();
+}
+
+fn texture(bytes: &'static [u8]) -> Option<gtk::gdk::Texture> {
+    let key = bytes.as_ptr() as usize;
+    if let Some(texture) = TEXTURES.with(|cache| cache.borrow().get(&key).cloned()) {
+        return Some(texture);
+    }
+    let texture = gtk::gdk::Texture::from_bytes(&gtk::glib::Bytes::from_static(bytes)).ok()?;
+    TEXTURES.with(|cache| cache.borrow_mut().insert(key, texture.clone()));
+    Some(texture)
+}
+
 fn png_image(bytes: &'static [u8], css_class: &str) -> gtk::Image {
-    let image = gtk::gdk::Texture::from_bytes(&gtk::glib::Bytes::from_static(bytes))
+    let image = texture(bytes)
         .map(|texture| gtk::Image::from_paintable(Some(&texture)))
         .unwrap_or_default();
     image.add_css_class(css_class);

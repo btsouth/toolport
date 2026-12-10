@@ -571,7 +571,15 @@ impl ClientPage {
     /// Lists from the recovery files only; it never contacts the credential
     /// store, so it is safe on the UI thread.
     pub(super) fn reload_recoveries(&self) {
-        match crate::clients::recovery::list() {
+        self.apply_recoveries(crate::clients::recovery::list());
+    }
+
+    /// Show a recovery listing read here or on a scan's worker.
+    pub(super) fn apply_recoveries(
+        &self,
+        records: Result<Vec<crate::clients::recovery::ClientRecovery>, String>,
+    ) {
+        match records {
             Ok(records) => *self.recoveries.borrow_mut() = records,
             Err(error) => self.show_error(&error),
         }

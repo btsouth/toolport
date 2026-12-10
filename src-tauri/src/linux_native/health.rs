@@ -112,6 +112,12 @@ impl HealthCache {
         start
     }
 
+    /// The poll paused off screen counts as running until the page shows
+    /// again; this lets the next `start_keyring_poll` start it.
+    pub(super) fn end_keyring_poll(&mut self) {
+        self.polling_keyring = false;
+    }
+
     /// The poll goes on while a row shows the keyring locked.
     pub(super) fn keep_polling(&mut self) -> bool {
         self.polling_keyring = self.has_locked();

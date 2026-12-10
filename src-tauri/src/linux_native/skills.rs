@@ -270,6 +270,27 @@ pub(super) struct SkillsPage {
     /// copy gets keyboard focus back.
     refocus: Rc<RefCell<Option<String>>>,
     refocus_widget: Rc<RefCell<Option<gtk::Widget>>>,
+    /// The Skills list as last built, so typing in the search box only hides
+    /// and shows its rows. `None` whenever anything else may have changed it.
+    skill_rows: Rc<RefCell<Option<SkillRows>>>,
+}
+
+/// The Skills list for the current scope, whatever the search.
+struct SkillRows {
+    groups: Vec<SkillGroup>,
+    empty: (gtk::ListBoxRow, gtk::Label),
+    /// The skill the detail pane shows.
+    detail: Option<String>,
+}
+
+/// One source group of the Skills list, in page order.
+struct SkillGroup {
+    source: Source,
+    header: gtk::ListBoxRow,
+    /// Its skills in list order.
+    keys: Vec<String>,
+    /// Their rows, built once the group is first open.
+    rows: Option<Vec<gtk::ListBoxRow>>,
 }
 
 /// The folder a skill's file sits in, as shown. The file may be a link to one with another
@@ -608,6 +629,20 @@ fn clear_box(list: &gtk::Box) {
 fn clear_list(list: &gtk::ListBox) {
     while let Some(child) = list.first_child() {
         list.remove(&child);
+    }
+}
+
+/// Set the count pill of a row made by `group_row`.
+fn set_group_count(row: &gtk::ListBoxRow, count: usize) {
+    let mut child = row.child().and_then(|content| content.first_child());
+    while let Some(widget) = child {
+        if widget.has_css_class("toolport-skill-count") {
+            if let Some(pill) = widget.downcast_ref::<gtk::Label>() {
+                pill.set_label(&count.to_string());
+            }
+            return;
+        }
+        child = widget.next_sibling();
     }
 }
 
@@ -1408,6 +1443,7 @@ impl SkillsPage {
                 .collect(),
             )),
             rebuilding: Rc::default(),
+            skill_rows: Rc::default(),
             controls: Rc::default(),
             last_control: Rc::default(),
             focused_choice: Rc::default(),
@@ -1493,7 +1529,7 @@ impl SkillsPage {
         {
             let page_ref = page.clone();
             page.search
-                .connect_search_changed(move |_| page_ref.render());
+                .connect_search_changed(move |_| page_ref.render_search());
         }
         {
             let page_ref = page.clone();
@@ -1545,6 +1581,8 @@ impl SkillsPage {
         }
         self.set_search_placeholder();
         self.render_project();
+        // The rows hold text in the old language; the next search rebuilds them.
+        self.skill_rows.replace(None);
         if self.root.is_mapped() {
             self.refresh();
         }
@@ -1917,6 +1955,9 @@ impl SkillsPage {
         self.agent_filter.set_visible(self.tab.get() != Tab::Issues);
         self.syncing_filter.set(false);
         let needle = self.search.text().trim().to_lowercase();
+        if self.tab.get() != Tab::Skills {
+            self.skill_rows.replace(None);
+        }
         match self.tab.get() {
             Tab::Skills => self.render_skills(inv, &needle),
             Tab::Rules => self.render_rules(inv, &needle),
@@ -1930,6 +1971,23 @@ impl SkillsPage {
                 });
             }
         }
+    }
+
+    /// The search text changed. On Skills, hide and show the rows already built;
+    /// anything else draws the page again.
+    fn render_search(&self) {
+        if self.tab.get() != Tab::Skills || self.skill_rows.borrow().is_none() {
+            self.render();
+            return;
+        }
+        let inventory = self.inventory.borrow();
+        let Some(inv) = inventory.as_ref().filter(|inv| !inv.agents.is_empty()) else {
+            drop(inventory);
+            self.render();
+            return;
+        };
+        let needle = self.search.text().trim().to_lowercase();
+        self.filter_skills(inv, &needle, false);
     }
 
     /// Redraw after a click on the control `key`, then give focus to its redrawn copy.
@@ -2248,11 +2306,76 @@ impl SkillsPage {
         let agents = self.scoped_skill_agents(inv);
         let all = self.scoped_agents(inv).len();
         self.render_head(pane, &agents, all, &crate::i18n::tr("Skill"), true);
+        // Rows for everything in scope; the search only hides and shows them.
+        let scoped = self.visible_skills(inv, "");
+
+        let scroll = pane.scroll.vadjustment().value();
+        self.rebuilding.set(true);
+        clear_list(&pane.list);
+        let mut rows = Vec::new();
+        let mut groups = Vec::new();
+        for source in SOURCE_ORDER {
+            let items: Vec<&&Skill> = scoped.iter().filter(|s| s.source == source).collect();
+            if items.is_empty() {
+                continue;
+            }
+            let key = source_key(source);
+            let header = self.group_row(
+                key.clone(),
+                source_icon(source),
+                &source_label(source),
+                items.len(),
+                "",
+            );
+            pane.list.append(&header);
+            rows.push(RowKind::Group(key));
+            // A collapsed group builds its rows when a search first opens it.
+            let built = self.open_group(source, needle).then(|| {
+                items
+                    .iter()
+                    .map(|skill| {
+                        let row = self.skill_row(skill, &agents);
+                        pane.list.append(&row);
+                        rows.push(RowKind::Item(skill.key.clone()));
+                        row
+                    })
+                    .collect()
+            });
+            groups.push(SkillGroup {
+                source,
+                header,
+                keys: items.iter().map(|skill| skill.key.clone()).collect(),
+                rows: built,
+            });
+        }
+        let empty = muted("");
+        empty.set_halign(gtk::Align::Center);
+        empty.set_margin_top(32);
+        let empty_row = gtk::ListBoxRow::builder()
+            .child(&empty)
+            .selectable(false)
+            .activatable(false)
+            .build();
+        pane.list.append(&empty_row);
+        rows.push(RowKind::Group(String::new()));
+        pane.rows.replace(rows);
+        self.skill_rows.replace(Some(SkillRows {
+            groups,
+            empty: (empty_row, empty),
+            detail: None,
+        }));
+        self.rebuilding.set(false);
+        self.filter_skills(inv, needle, true);
+        restore_scroll(&pane.scroll, scroll);
+    }
+
+    /// Show the built rows that match `needle`, select the current skill and
+    /// fill its detail (always on a `rebuilt` list, otherwise only when it changed).
+    fn filter_skills(&self, inv: &Inventory, needle: &str, rebuilt: bool) {
+        let pane = &self.skills;
         let visible = self.visible_skills(inv, needle);
+        let open = |source: Source| self.open_group(source, needle);
         // With nothing picked, the first row shown: groups in page order, collapsed ones skipped.
-        let open = |source: Source| {
-            !self.collapsed.borrow().contains(&source_key(source)) || !needle.is_empty()
-        };
         let shown_first = SOURCE_ORDER
             .iter()
             .filter(|source| open(**source))
@@ -2264,62 +2387,87 @@ impl SkillsPage {
             .and_then(|key| visible.iter().find(|s| &s.key == key).copied())
             .or(shown_first);
         let current = current_skill.map(|s| s.key.clone());
+        let matching: HashSet<&str> = visible.iter().map(|s| s.key.as_str()).collect();
 
-        let scroll = pane.scroll.vadjustment().value();
-        self.rebuilding.set(true);
-        clear_list(&pane.list);
-        let mut rows = Vec::new();
+        let mut guard = self.skill_rows.borrow_mut();
+        let Some(cache) = guard.as_mut() else {
+            return;
+        };
+        let mut any = false;
         let mut selected_row = None;
-        for source in SOURCE_ORDER {
-            let items: Vec<&&Skill> = visible.iter().filter(|s| s.source == source).collect();
-            if items.is_empty() {
-                continue;
+        let mut agents = None;
+        for group in &mut cache.groups {
+            let count = group
+                .keys
+                .iter()
+                .filter(|key| matching.contains(key.as_str()))
+                .count();
+            group.header.set_visible(count > 0);
+            set_group_count(&group.header, count);
+            any |= count > 0;
+            let open = open(group.source);
+            if open && group.rows.is_none() {
+                let agents = agents.get_or_insert_with(|| self.scoped_skill_agents(inv));
+                group.rows = Some(self.insert_group_rows(inv, &group.header, &group.keys, agents));
             }
-            let key = source_key(source);
-            // A search opens every group so no match hides in a collapsed one.
-            let open = open(source);
-            pane.list.append(&self.group_row(
-                key.clone(),
-                source_icon(source),
-                &source_label(source),
-                items.len(),
-                "",
-            ));
-            rows.push(RowKind::Group(key));
-            if !open {
-                continue;
-            }
-            for skill in items {
-                let row = self.skill_row(skill, &agents);
-                if current.as_deref() == Some(skill.key.as_str()) {
+            for (key, row) in group.keys.iter().zip(group.rows.iter().flatten()) {
+                let shown = open && matching.contains(key.as_str());
+                row.set_visible(shown);
+                if shown && current.as_deref() == Some(key.as_str()) {
                     selected_row = Some(row.clone());
                 }
-                pane.list.append(&row);
-                rows.push(RowKind::Item(skill.key.clone()));
             }
         }
-        if rows.is_empty() {
-            let empty = muted(&if needle.is_empty() && self.focus.borrow().is_none() {
+        let (empty_row, empty) = &cache.empty;
+        empty_row.set_visible(!any);
+        if !any {
+            empty.set_label(&if needle.is_empty() && self.focus.borrow().is_none() {
                 crate::i18n::tr("No skills found in any agent's folders.")
             } else {
                 crate::i18n::tr("No skills match.")
             });
-            empty.set_halign(gtk::Align::Center);
-            empty.set_margin_top(32);
-            pane.list.append(
-                &gtk::ListBoxRow::builder()
-                    .child(&empty)
-                    .selectable(false)
-                    .activatable(false)
-                    .build(),
-            );
-            rows.push(RowKind::Group(String::new()));
         }
-        pane.rows.replace(rows);
+        self.rebuilding.set(true);
         pane.list.select_row(selected_row.as_ref());
         self.rebuilding.set(false);
-        restore_scroll(&pane.scroll, scroll);
-        self.fill_skill_detail(inv, current_skill);
+        let refill = rebuilt || cache.detail != current;
+        drop(guard);
+        if refill {
+            self.fill_skill_detail(inv, current_skill);
+        }
+    }
+
+    /// A search opens every group so no match hides in a collapsed one.
+    fn open_group(&self, source: Source, needle: &str) -> bool {
+        !self.collapsed.borrow().contains(&source_key(source)) || !needle.is_empty()
+    }
+
+    /// Build a collapsed group's rows below its header, the first time it opens.
+    fn insert_group_rows(
+        &self,
+        inv: &Inventory,
+        header: &gtk::ListBoxRow,
+        keys: &[String],
+        agents: &[&Agent],
+    ) -> Vec<gtk::ListBoxRow> {
+        let pane = &self.skills;
+        let mut position = header.index() + 1;
+        let mut kinds = pane.rows.borrow_mut();
+        let mut built = Vec::new();
+        for key in keys {
+            let Some(skill) = inv.skills.iter().find(|skill| &skill.key == key) else {
+                continue;
+            };
+            let row = self.skill_row(skill, agents);
+            pane.list.insert(&row, position);
+            if let Ok(index) = usize::try_from(position) {
+                let index = index.min(kinds.len());
+                kinds.insert(index, RowKind::Item(key.clone()));
+            }
+            position += 1;
+            built.push(row);
+        }
+        built
     }
 
     fn skill_row(&self, skill: &Skill, agents: &[&Agent]) -> gtk::ListBoxRow {
@@ -2609,6 +2757,9 @@ impl SkillsPage {
     }
 
     fn fill_skill_detail(&self, inv: &Inventory, skill: Option<&Skill>) {
+        if let Some(rows) = self.skill_rows.borrow_mut().as_mut() {
+            rows.detail = skill.map(|skill| skill.key.clone());
+        }
         let pane = &self.skills;
         let scroll = pane.detail_scroll.vadjustment().value();
         clear_box(&pane.detail);
@@ -3924,6 +4075,111 @@ mod tests {
         assert_eq!(
             page.filter_ids.borrow()[page.agent_filter.selected() as usize],
             ""
+        );
+    }
+
+    /// Typing a search hides and shows the Skills rows already built: the
+    /// header, filter and rows keep their identity, a collapsed group opens with
+    /// its matches, and clearing the search puts everything back.
+    #[test]
+    #[ignore = "requires GTK; explicitly run in the isolated omabox session"]
+    fn skill_search_filters_built_rows_in_place() {
+        adw::init().unwrap();
+        let _data = crate::registry::DataDirTestEnv::new("skills-search-in-place");
+        crate::i18n::set_language("en").unwrap();
+        let app = adw::Application::builder().build();
+        app.register(None::<&gtk::gio::Cancellable>).unwrap();
+        let skill = |key: &str, name: &str, source: &str| -> Skill {
+            serde_json::from_value(serde_json::json!({
+                "key": key, "name": name, "description": "", "descriptionChars": 0,
+                "path": "", "folder": "", "source": source, "sourceNote": "", "editable": false,
+                "sizeBytes": 0, "lines": 0, "modifiedSecs": null, "gitRepo": null,
+                "links": [], "states": {"claude-code": {"state": "on", "via": ""}}, "preview": ""
+            }))
+            .unwrap()
+        };
+        let inv = Inventory {
+            agents: vec![Agent {
+                id: "claude-code".into(),
+                name: "Claude Code".into(),
+                ..regression_agent()
+            }],
+            skills: vec![
+                skill("alpha", "Alpha notes", "yours"),
+                skill("beta", "Beta review", "yours"),
+                skill("gamma", "Gamma review", "library"),
+            ],
+            rules: vec![],
+            issues: vec![],
+            project: None,
+        };
+        let page = SkillsPage::new(&app);
+        page.inventory.replace(Some(inv));
+        page.render();
+        let rows = || {
+            let mut out = Vec::new();
+            let mut child = page.skills.list.first_child();
+            while let Some(widget) = child {
+                child = widget.next_sibling();
+                out.push(widget);
+            }
+            out
+        };
+        let shown = |key: &str| {
+            let kinds = page.skills.rows.borrow().clone();
+            rows().into_iter().zip(kinds).any(|(row, kind)| {
+                matches!(kind, RowKind::Item(ref k) if k == key) && row.is_visible()
+            })
+        };
+        let head = page.skills.head.first_child();
+        let first = rows();
+        // Yours header, two rows, Library header (collapsed, rows not built), empty line.
+        assert_eq!(first.len(), 5);
+        assert!(shown("alpha") && shown("beta") && !shown("gamma"));
+        assert_eq!(
+            page.skill_rows.borrow().as_ref().unwrap().detail.as_deref(),
+            Some("alpha")
+        );
+
+        page.search.set_text("review");
+        page.render_search();
+        assert!(
+            !shown("alpha") && shown("beta"),
+            "a search hides what does not match"
+        );
+        assert!(
+            shown("gamma"),
+            "a search opens the collapsed group with its match"
+        );
+        assert_eq!(rows().len(), 6, "the collapsed group's row was built once");
+        assert_eq!(page.skills.rows.borrow().len(), 6);
+        assert_eq!(rows()[2], first[2], "the beta row is the same widget");
+        assert_eq!(
+            page.skills.head.first_child(),
+            head,
+            "the head is not rebuilt"
+        );
+        assert_eq!(
+            page.skill_rows.borrow().as_ref().unwrap().detail.as_deref(),
+            Some("beta")
+        );
+
+        page.search.set_text("nothing like it");
+        page.render_search();
+        let empty = rows().last().unwrap().clone();
+        assert!(
+            empty.is_visible(),
+            "the empty line shows when nothing matches"
+        );
+
+        page.search.set_text("");
+        page.render_search();
+        assert!(!empty.is_visible());
+        assert!(shown("alpha") && shown("beta") && !shown("gamma"));
+        assert_eq!(rows()[1], first[1], "clearing the search keeps the rows");
+        assert_eq!(
+            page.skill_rows.borrow().as_ref().unwrap().detail.as_deref(),
+            Some("alpha")
         );
     }
 
