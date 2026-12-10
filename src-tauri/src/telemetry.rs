@@ -1206,7 +1206,7 @@ mod tests {
         let dir = scratch("rotation");
         let path = dir.join("audit.jsonl");
         for i in 0..10 {
-            record(&path, &format!("{{\"i\":{i}}}"), trimmed(1, 3));
+            record(&path, &format!("{{\"i\":{i}}}"), trimmed(24, 3));
         }
         assert!(flush_for_test(Duration::from_secs(5)));
         let content = std::fs::read_to_string(&path).unwrap();

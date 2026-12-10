@@ -1,6 +1,6 @@
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
-use std::rc::{Rc, Weak};
+use std::rc::Rc;
 
 use adw::prelude::*;
 use gtk::gio;
@@ -2049,6 +2049,7 @@ pub(super) struct ThemeController {
     path: PathBuf,
     provider: gtk::CssProvider,
     monitors: RefCell<Vec<gio::FileMonitor>>,
+    closed: RefCell<Rc<std::cell::Cell<bool>>>,
 }
 
 impl ThemeController {
@@ -2057,6 +2058,7 @@ impl ThemeController {
             path: palette_path(),
             provider: gtk::CssProvider::new(),
             monitors: RefCell::new(Vec::new()),
+            closed: RefCell::default(),
         })
     }
 
@@ -2074,6 +2076,7 @@ impl ThemeController {
 
         let controller = Rc::clone(self);
         window.connect_destroy(move |_| {
+            controller.closed.borrow().set(true);
             controller.monitors.borrow_mut().clear();
         });
     }
@@ -2093,32 +2096,50 @@ impl ThemeController {
             return;
         }
 
+        // `omarchy-theme-set` replaces the whole theme directory, which fires
+        // dozens of events. Reload the stylesheet once per burst.
+        let closed = Rc::new(std::cell::Cell::new(false));
+        let reload: Rc<dyn Fn()> = {
+            let controller = Rc::downgrade(self);
+            Rc::new(move || {
+                if let Some(controller) = controller.upgrade() {
+                    controller.reload();
+                }
+            })
+        };
+        let notify: Rc<dyn Fn()> = Rc::new(super::io::debounced(closed.clone(), reload));
+
         let mut monitors = Vec::new();
         if let Ok(monitor) = gio::File::for_path(&self.path)
             .monitor_file(gio::FileMonitorFlags::WATCH_MOVES, gio::Cancellable::NONE)
         {
-            connect_reload(&monitor, Rc::downgrade(self));
+            let notify = notify.clone();
+            monitor.connect_changed(move |_, _, _, _| notify());
             monitors.push(monitor);
         }
 
-        if let Some(current_dir) = self.path.parent().and_then(Path::parent) {
+        // Only the theme directory itself matters in `current/`; other files
+        // there (wallpaper links, the theme name) change without a new palette.
+        let theme_dir = self.path.parent();
+        if let Some((theme_dir, current_dir)) = theme_dir.zip(theme_dir.and_then(Path::parent)) {
             if let Ok(monitor) = gio::File::for_path(current_dir)
                 .monitor_directory(gio::FileMonitorFlags::WATCH_MOVES, gio::Cancellable::NONE)
             {
-                connect_reload(&monitor, Rc::downgrade(self));
+                let theme_name = theme_dir.file_name().map(ToOwned::to_owned);
+                monitor.connect_changed(move |_, file, other, _| {
+                    let swapped = [Some(file), other].into_iter().flatten().any(|file| {
+                        file.basename().as_deref().map(Path::as_os_str) == theme_name.as_deref()
+                    });
+                    if swapped {
+                        notify();
+                    }
+                });
                 monitors.push(monitor);
             }
         }
         *self.monitors.borrow_mut() = monitors;
+        self.closed.replace(closed);
     }
-}
-
-fn connect_reload(monitor: &gio::FileMonitor, controller: Weak<ThemeController>) {
-    monitor.connect_changed(move |_, _, _, _| {
-        if let Some(controller) = controller.upgrade() {
-            controller.reload();
-        }
-    });
 }
 
 #[cfg(test)]

@@ -212,7 +212,34 @@ it("pauses Activity polling while hidden and resumes when visible", async () => 
   windowVisible = true;
   view.rerender(<ActivityView refreshKey={0} registry={null} />);
   await act(() => vi.advanceTimersByTimeAsync(3000));
-  expect(getAuditLog).toHaveBeenCalledTimes(loaded + 3);
+  // Showing again reads once, because the revision moved while hidden; showing
+  // itself no longer starts a second full read.
+  expect(getAuditLog).toHaveBeenCalledTimes(loaded + 2);
+});
+
+it("reads the page once on mount and not again on show when nothing changed", async () => {
+  getActivityRevision.mockResolvedValue("same");
+  const view = render(<ActivityView refreshKey={0} registry={null} />);
+  await act(async () => {});
+  expect(getAuditLog).toHaveBeenCalledTimes(1);
+  expect(getSecurityEvents).toHaveBeenCalledTimes(1);
+  // Alt-tab away and back: only the cheap revision check runs.
+  windowVisible = false;
+  view.rerender(<ActivityView refreshKey={0} registry={null} />);
+  windowVisible = true;
+  view.rerender(<ActivityView refreshKey={0} registry={null} />);
+  await act(() => vi.advanceTimersByTimeAsync(10_000));
+  expect(getAuditLog).toHaveBeenCalledTimes(1);
+  expect(getSecurityEvents).toHaveBeenCalledTimes(1);
+  // A change while hidden is read on return.
+  windowVisible = false;
+  view.rerender(<ActivityView refreshKey={0} registry={null} />);
+  getActivityRevision.mockResolvedValue("changed");
+  windowVisible = true;
+  view.rerender(<ActivityView refreshKey={0} registry={null} />);
+  await act(async () => {});
+  expect(getAuditLog).toHaveBeenCalledTimes(2);
+  view.unmount();
 });
 
 it("keeps an idle Activity page unchanged and reads new rows when the revision changes", async () => {
@@ -359,7 +386,6 @@ describe("ActivityView trust-state loading", () => {
     getAuditLog.mockResolvedValue([]);
     getSecurityEvents
       .mockRejectedValueOnce(new Error("unreadable"))
-      .mockRejectedValueOnce(new Error("unreadable"))
       .mockResolvedValueOnce([]);
 
     render(<ActivityView refreshKey={0} registry={null} />);
@@ -389,7 +415,6 @@ describe("ActivityView trust-state loading", () => {
     };
     getSecurityEvents
       .mockResolvedValueOnce([finding])
-      .mockResolvedValueOnce([finding])
       .mockRejectedValueOnce(new Error("locked"));
 
     render(<ActivityView refreshKey={0} registry={null} />);
@@ -413,7 +438,6 @@ describe("ActivityView trust-state loading", () => {
     clearActivityLogs.mockResolvedValue(undefined);
     getAuditLog
       .mockResolvedValueOnce(initialLog)
-      .mockResolvedValueOnce(initialLog)
       .mockRejectedValueOnce(new Error("locked"));
 
     render(<ActivityView refreshKey={0} registry={null} />);
@@ -436,7 +460,6 @@ describe("ActivityView trust-state loading", () => {
     clearActivityLogs.mockResolvedValue(undefined);
     let resolveStale!: (rows: AuditEntry[]) => void;
     getAuditLog
-      .mockResolvedValueOnce(initialLog)
       .mockResolvedValueOnce(initialLog)
       .mockReturnValueOnce(
         new Promise<AuditEntry[]>((res) => {
@@ -469,10 +492,7 @@ describe("ActivityView trust-state loading", () => {
   });
 
   it("does not turn a last-known empty audit log into a current all-clear", async () => {
-    getAuditLog
-      .mockResolvedValueOnce([])
-      .mockResolvedValueOnce([])
-      .mockRejectedValueOnce(new Error("locked"));
+    getAuditLog.mockResolvedValueOnce([]).mockRejectedValueOnce(new Error("locked"));
 
     render(<ActivityView refreshKey={0} registry={null} />);
     await act(async () => {});
@@ -492,7 +512,6 @@ describe("ActivityView trust-state loading", () => {
 
   it("preserves last-known calls and offers retry when a live refresh fails", async () => {
     getAuditLog
-      .mockResolvedValueOnce(initialLog)
       .mockResolvedValueOnce(initialLog)
       .mockRejectedValueOnce(new Error("locked"));
 
@@ -517,10 +536,7 @@ describe("ActivityView trust-state loading", () => {
       advanceTimers: (ms) => vi.advanceTimersByTime(ms),
     });
     const cause = "Couldn't read the activity log: Is a directory (os error 21)";
-    getAuditLog
-      .mockRejectedValueOnce(cause)
-      .mockRejectedValueOnce(cause)
-      .mockResolvedValueOnce([]);
+    getAuditLog.mockRejectedValueOnce(cause).mockResolvedValueOnce([]);
 
     render(<ActivityView refreshKey={0} registry={null} />);
     await act(async () => {});
@@ -979,13 +995,6 @@ it("reports unavailable catalog telemetry without showing an empty measurement",
 
 it("keeps last-loaded catalog telemetry visibly stale after a failed refresh", async () => {
   getSavingsSummary
-    .mockResolvedValueOnce({
-      tokensSaved: 100,
-      listLoads: 1,
-      tokenizedLoads: 1,
-      peakCatalog: 3,
-      sinceTs: 1700000000000,
-    })
     .mockResolvedValueOnce({
       tokensSaved: 100,
       listLoads: 1,
@@ -1742,7 +1751,8 @@ it("reconciles a write between initial panel snapshot and first revision baselin
   );
   getActivityRevision.mockResolvedValue("new-content");
   const view = render(<ActivityView refreshKey={0} registry={null} />);
-  await act(async () => {});
+  // A slow first digest does not hold the page empty: the first read starts anyway.
+  await act(() => vi.advanceTimersByTimeAsync(1000));
   const calls = getAuditLog.mock.calls.length;
   expect(calls).toBe(1);
   await screen.findByRole("button", { name: /recent calls/i, expanded: true });

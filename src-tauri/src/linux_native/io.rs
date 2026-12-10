@@ -231,7 +231,7 @@ pub(super) fn watch_data(
 /// Collapse a burst of calls into one `callback` 100ms after the first. Once
 /// `closed` is set nothing runs, including a call that was already waiting:
 /// cancelling a file monitor does not cancel a timer it started.
-fn debounced(closed: Rc<Cell<bool>>, callback: Rc<dyn Fn()>) -> impl Fn() {
+pub(super) fn debounced(closed: Rc<Cell<bool>>, callback: Rc<dyn Fn()>) -> impl Fn() {
     let pending = Rc::new(Cell::new(false));
     move || {
         if closed.get() || pending.replace(true) {

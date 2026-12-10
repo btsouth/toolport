@@ -19,6 +19,15 @@ pub(super) struct ServerToolsPanel {
     /// The last loaded capabilities and policy, so the tool filter re-renders
     /// without reconnecting to the server.
     last_load: Rc<RefCell<Option<(crate::playground::Capabilities, ToolPolicy)>>>,
+    /// The tool rows of the last load with their lowercased name and description,
+    /// and the no-match line, so the filter only hides and shows them.
+    tool_rows: Rc<RefCell<ToolRows>>,
+}
+
+#[derive(Default)]
+struct ToolRows {
+    rows: Vec<(String, String, gtk::Box)>,
+    no_match: Option<gtk::Widget>,
 }
 
 #[derive(Clone)]
@@ -123,11 +132,12 @@ impl ServerToolsPanel {
             loading: Rc::new(Cell::new(false)),
             tool_filter,
             last_load: Rc::new(RefCell::new(None)),
+            tool_rows: Rc::default(),
         };
         let page_for_filter = panel.clone();
         panel
             .tool_filter
-            .connect_search_changed(move |_| page_for_filter.render_tools());
+            .connect_search_changed(move |_| page_for_filter.filter_tools());
         panel
     }
 
@@ -262,6 +272,7 @@ impl ServerToolsPanel {
         self.feedback.remove_css_class("error");
     }
 
+    /// Build a row for every loaded tool once; the filter then only hides rows.
     fn render_tools(&self) {
         let borrowed = self.last_load.borrow();
         let Some((capabilities, policy)) = borrowed.as_ref() else {
@@ -270,44 +281,54 @@ impl ServerToolsPanel {
         while let Some(child) = self.tools.first_child() {
             self.tools.remove(&child);
         }
+        let mut rows = ToolRows::default();
         if capabilities.tools.is_empty() {
             self.tools
                 .append(&empty_capability(crate::i18n::msg("No tools advertised")));
+            *self.tool_rows.borrow_mut() = rows;
             return;
         }
-        let query = self.tool_filter.text().to_lowercase();
-        let mut shown = 0usize;
         for tool in &capabilities.tools {
             let name = tool
                 .get("name")
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or_default()
                 .to_string();
-            if !query.is_empty() {
-                let description = tool
-                    .get("description")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or_default();
-                if !name.to_lowercase().contains(&query)
-                    && !description.to_lowercase().contains(&query)
-                {
-                    continue;
-                }
-            }
-            shown += 1;
-            self.tools.append(&tool_row(
+            let description = tool
+                .get("description")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .to_lowercase();
+            let row = tool_row(
                 tool.clone(),
                 !policy.disabled.contains(&name),
                 policy.pinned.contains(&name),
                 policy.overrides.get(&name).cloned(),
                 policy.deny_destructive && hints_destructive(tool),
                 self.clone(),
-            ));
+            );
+            self.tools.append(&row);
+            rows.rows.push((name.to_lowercase(), description, row));
         }
-        if shown == 0 {
-            self.tools.append(&empty_capability(crate::i18n::msg(
-                "No tool matches the filter",
-            )));
+        let no_match = empty_capability(crate::i18n::msg("No tool matches the filter"));
+        self.tools.append(&no_match);
+        rows.no_match = Some(no_match.upcast());
+        drop(borrowed);
+        *self.tool_rows.borrow_mut() = rows;
+        self.filter_tools();
+    }
+
+    fn filter_tools(&self) {
+        let query = self.tool_filter.text().to_lowercase();
+        let rows = self.tool_rows.borrow();
+        let mut shown = 0usize;
+        for (name, description, row) in &rows.rows {
+            let matches = query.is_empty() || name.contains(&query) || description.contains(&query);
+            row.set_visible(matches);
+            shown += usize::from(matches);
+        }
+        if let Some(no_match) = &rows.no_match {
+            no_match.set_visible(shown == 0);
         }
     }
 
@@ -1983,6 +2004,67 @@ mod tests {
         assert_eq!(tooltip(false, true), blocked);
         assert_eq!(tooltip(true, false), "Exposed to clients. Hide it.");
         assert_eq!(tooltip(false, false), "Hidden from clients. Expose it.");
+    }
+
+    /// Typing in the tool filter hides rows; it does not rebuild them, so a
+    /// row keeps its identity (and any state) when the filter is cleared.
+    #[test]
+    #[ignore = "requires an isolated GTK desktop; run in omabox"]
+    fn the_tool_filter_hides_rows_without_rebuilding_them() {
+        use super::*;
+        adw::init().unwrap();
+        let _data = crate::registry::DataDirTestEnv::new("tool-filter-rows");
+        crate::i18n::set_language("en").unwrap();
+        let app = adw::Application::builder()
+            .application_id("com.tsout.Toolport.ToolFilterRows")
+            .build();
+        app.register(gtk::gio::Cancellable::NONE).unwrap();
+        let panel = ServerToolsPanel::new(&app, "fixture");
+        panel.render(
+            crate::playground::Capabilities {
+                tools: vec![
+                    serde_json::json!({"name":"read_file", "description":"Reads a FILE"}),
+                    serde_json::json!({"name":"search", "description":"Finds text"}),
+                ],
+                resources: Vec::new(),
+                prompts: Vec::new(),
+            },
+            ToolPolicy {
+                name: "Fixture".into(),
+                disabled: Default::default(),
+                pinned: Default::default(),
+                overrides: Default::default(),
+                deny_destructive: false,
+            },
+        );
+        let children = || {
+            let mut out = Vec::new();
+            let mut child = panel.tools.first_child();
+            while let Some(widget) = child {
+                child = widget.next_sibling();
+                out.push(widget);
+            }
+            out
+        };
+        let before = children();
+        assert_eq!(before.len(), 3, "two rows and the hidden no-match line");
+        let shown = || {
+            children()
+                .iter()
+                .map(gtk::prelude::WidgetExt::is_visible)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(shown(), [true, true, false]);
+        panel.tool_filter.set_text("file");
+        panel.filter_tools();
+        assert_eq!(shown(), [true, false, false], "matches the description too");
+        panel.tool_filter.set_text("nothing");
+        panel.filter_tools();
+        assert_eq!(shown(), [false, false, true]);
+        panel.tool_filter.set_text("");
+        panel.filter_tools();
+        assert_eq!(shown(), [true, true, false]);
+        assert_eq!(children(), before, "the same rows, not rebuilt ones");
     }
 
     #[test]

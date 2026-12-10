@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import type { ReactNode } from "react";
+import { resetQuarantineStoreForTests } from "@/lib/quarantineStore";
 
 import type { Registry } from "@/lib/types";
 import { TooltipProvider } from "@/components/ui/tooltip";
@@ -37,6 +38,8 @@ vi.mock("@/lib/api", () => ({
   openDataDir: (...args: unknown[]) => openDataDir(...args),
 }));
 
+// The window counts as on screen; windowVisible.test.ts covers the signal itself.
+vi.mock("@/lib/windowVisible", () => ({ useWindowVisible: () => true }));
 vi.mock("@/lib/openUrl", () => ({
   openExternal: (...args: unknown[]) => openExternal(...args),
 }));
@@ -85,6 +88,7 @@ function pairedRegistry(): Registry {
 }
 
 beforeEach(() => {
+  resetQuarantineStoreForTests();
   getSavingsSummary.mockReset();
   listQuarantined.mockReset();
   checkForUpdate.mockReset();

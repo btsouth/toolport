@@ -1,25 +1,22 @@
-import { translate, useI18n } from "@/lib/i18n";
-import { useEffect, useRef, useState } from "react";
+import { translate } from "@/lib/i18n";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { toast } from "sonner";
-import { Button } from "@/components/ui/button";
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from "@/components/ui/dialog";
 import { teamPairCancel, teamPairState, type TeamPairEvent } from "@/lib/api";
+
+const TeamPairingView = lazy(() =>
+  import("@/components/TeamPairingView").then((m) => ({ default: m.TeamPairingView })),
+);
 
 /** The browser-approval prompt for a Teams connection link. It follows the pairing
  * attempt: it closes as soon as pairing ends, success opens Teams, and a failure
  * replaces it with the reason. Hiding it leaves pairing running. */
 export function TeamPairingDialog({ onConnected }: { onConnected: () => void }) {
-  const { t } = useI18n();
   const [shown, setShown] = useState<TeamPairEvent | null>(null);
   const [cancelling, setCancelling] = useState(false);
+  // The prompt mounts on the first attempt and then stays, so closing animates.
+  const [opened, setOpened] = useState(false);
+  if (shown !== null && !opened) setOpened(true);
   // The latest callback, so the subscription below runs once per mount.
   const connected = useRef(onConnected);
   useEffect(() => {
@@ -64,45 +61,15 @@ export function TeamPairingDialog({ onConnected }: { onConnected: () => void }) 
     }
   };
 
+  if (!opened) return null;
   return (
-    <Dialog open={shown !== null} onOpenChange={(open) => !open && hide()}>
-      <DialogContent className="sm:max-w-md" showCloseButton={false}>
-        {shown?.state === "failed" ? (
-          <>
-            <DialogHeader>
-              <DialogTitle>{t("Connection not completed")}</DialogTitle>
-              <DialogDescription>
-                {shown.message}{" "}
-                {t(
-                  "Nothing was connected. Start again from the sync website when you are ready.",
-                )}
-              </DialogDescription>
-            </DialogHeader>
-            <DialogFooter>
-              <Button onClick={hide}>{t("Close")}</Button>
-            </DialogFooter>
-          </>
-        ) : (
-          <>
-            <DialogHeader>
-              <DialogTitle>{t("Approve this device in your browser")}</DialogTitle>
-              <DialogDescription>
-                {t("Device check:")}
-                <span className="font-mono">{shown?.check}</span>
-                {t(
-                  ". Approve only if the browser shows this same check, the intended setup and your account. This request expires in five minutes. You can hide this message; Toolport finishes connecting when you approve.",
-                )}
-              </DialogDescription>
-            </DialogHeader>
-            <DialogFooter>
-              <Button variant="destructive" onClick={cancel} disabled={cancelling}>
-                {cancelling ? t("Cancelling…") : t("Cancel request")}
-              </Button>
-              <Button onClick={hide}>{t("Hide")}</Button>
-            </DialogFooter>
-          </>
-        )}
-      </DialogContent>
-    </Dialog>
+    <Suspense fallback={null}>
+      <TeamPairingView
+        shown={shown}
+        cancelling={cancelling}
+        hide={hide}
+        cancel={cancel}
+      />
+    </Suspense>
   );
 }

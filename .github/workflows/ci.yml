@@ -490,6 +490,9 @@ jobs:
             setup::tests::successful_review_shows_restart_and_only_done
             setup::tests::a_review_closed_while_connecting_only_refreshes
             teams::tests::disconnect_warning_survives_subsequent_refreshes
+            tests::quiet_client_scans_keep_unchanged_rows
+            skills::tests::skill_search_filters_built_rows_in_place
+            tools::tests::the_tool_filter_hides_rows_without_rebuilding_them
           )
           logdir="$(mktemp -d)"
           pids=()
@@ -657,9 +660,9 @@ jobs:
           fi
 
       - name: Install cargo-nextest
-        uses: taiki-e/install-action@1e29709c0ec63babbe8f266397a465f29a825f91 # v2.87.31
+        uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
         with:
-          tool: nextest@0.9.151
+          tool: nextest@0.9.152
 
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -773,9 +776,9 @@ jobs:
           packages: build-essential libssl-dev pkg-config libdbus-1-dev
 
       - name: Install cargo-nextest
-        uses: taiki-e/install-action@1e29709c0ec63babbe8f266397a465f29a825f91 # v2.87.31
+        uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
         with:
-          tool: nextest@0.9.151
+          tool: nextest@0.9.152
 
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3

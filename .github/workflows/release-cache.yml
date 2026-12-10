@@ -14,6 +14,7 @@ on:
       - src-tauri/tauri.conf.json
       - src-tauri/tauri.bundle.conf.json
       - .github/workflows/release-cache.yml
+      - .github/workflows/npm-cli.yml
   pull_request:
     paths:
       - .github/workflows/release-cache.yml
@@ -106,3 +107,70 @@ jobs:
         run: npx tauri build --config src-tauri/tauri.bundle.conf.json --config '{"bundle":{"createUpdaterArtifacts":false}}' --bundles ${{ matrix.bundles }} ${{ matrix.target && format('--target {0}', matrix.target) || '' }} -- --bin conduit
         env:
           CONDUIT_SIDECAR_TARGET: ${{ matrix.target }}
+
+  warm-cli:
+    name: Warm ${{ matrix.platform }} CLI cache
+    if: github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main'
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      # Same legs as npm-cli.yml's build job.
+      matrix:
+        include:
+          - platform: darwin-arm64
+            os: macos-latest
+            target: aarch64-apple-darwin
+          - platform: darwin-x64
+            os: macos-latest
+            target: x86_64-apple-darwin
+          - platform: linux-x64
+            os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+          - platform: linux-arm64
+            os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+          - platform: win32-x64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
+        with:
+          persist-credentials: false
+
+      - if: matrix.os == 'windows-latest'
+        uses: ./.github/actions/win-defender-exclude
+
+      # Same toolchain step as npm-cli.yml, so the cache's rustc hash matches.
+      - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable
+        with:
+          targets: ${{ matrix.target }}
+
+      # Must match npm-cli.yml's rust-cache step.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        id: cache
+        with:
+          workspaces: src-tauri -> target
+          prefix-key: v1-rust
+          shared-key: cli-${{ matrix.platform }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Install Linux build dependencies
+        if: startsWith(matrix.platform, 'linux-') && (github.event_name == 'pull_request' || steps.cache.outputs.cache-hit != 'true')
+        uses: ./.github/actions/apt-install
+        with:
+          packages: pkg-config libdbus-1-dev
+
+      # Same build as npm-cli.yml.
+      - name: Build release-cli binary
+        if: github.event_name == 'pull_request' || steps.cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          cargo build \
+            --manifest-path src-tauri/Cargo.toml \
+            --profile release-cli \
+            --locked \
+            --no-default-features \
+            --features cli \
+            --target "${{ matrix.target }}" \
+            --bin toolport

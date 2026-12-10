@@ -171,9 +171,31 @@ pub fn open_append_private(path: &Path) -> std::io::Result<std::fs::File> {
 }
 
 /// Keep the last `keep` non-empty lines of `content`, newline-terminated.
+#[cfg(test)]
 pub(crate) fn trimmed_tail(content: &str, keep: usize) -> String {
+    trimmed_tail_within(content, keep, u64::MAX)
+}
+
+/// Keep the last `keep` non-empty lines of `content`, newline-terminated, and
+/// when those lines alone exceed `max_bytes`, drop more of the oldest until the
+/// tail fits in three quarters of it. Always keeps the newest line.
+///
+/// Without the byte bound a log whose `keep` lines are larger than its cap (long
+/// search-trace rows) stays over the cap after every rotation, so every later
+/// append reread, rewrote and fsynced the whole file to drop one line. Trimming
+/// to 75% leaves a quarter of the cap free before the next rotation.
+pub(crate) fn trimmed_tail_within(content: &str, keep: usize, max_bytes: u64) -> String {
     let lines: Vec<&str> = content.lines().filter(|l| !l.trim().is_empty()).collect();
-    let start = lines.len().saturating_sub(keep);
+    let mut start = lines.len().saturating_sub(keep);
+    let line_bytes = |line: &str| line.len() as u64 + 1;
+    let mut kept: u64 = lines[start..].iter().map(|line| line_bytes(line)).sum();
+    if kept > max_bytes {
+        let target = (u128::from(max_bytes) * 3 / 4) as u64;
+        while kept > target && start + 1 < lines.len() {
+            kept -= line_bytes(lines[start]);
+            start += 1;
+        }
+    }
     let mut out = lines[start..].join("\n");
     if !out.is_empty() {
         out.push('\n');
@@ -296,9 +318,9 @@ pub(crate) fn append_lines_with_outcome(
             hook();
         }
         let content = String::from_utf8_lossy(&bytes);
-        let tail = trimmed_tail(&content, keep_lines);
-        // Large lines can cross the byte threshold before the line window fills.
-        // Rewriting that unchanged tail adds two fsyncs to every later batch.
+        let tail = trimmed_tail_within(&content, keep_lines, max_bytes);
+        // A single newest line larger than the cap is kept whole. Rewriting that
+        // unchanged tail adds two fsyncs to every later batch.
         if tail.as_bytes() == bytes {
             return Ok(());
         }
@@ -3648,7 +3670,7 @@ fn next_backup_sequence(path: &Path) -> u128 {
     now.max(latest.saturating_add(1))
 }
 
-fn write_backup_generation(path: &Path, content: &str, mut sequence: u128) {
+fn write_backup_generation(path: &Path, content: &str, sequence: u128) {
     // Publish a complete snapshot without replacing any occupied name. Unlike
     // atomic_write, journal publication must never follow a destination symlink.
     let tmp = temp_sibling(path);
@@ -3669,6 +3691,23 @@ fn write_backup_generation(path: &Path, content: &str, mut sequence: u128) {
         return;
     }
     drop(file);
+    publish_backup_generation(path, &tmp, sequence);
+}
+
+/// Publish the `.bak` that [`write_registry_document`] just wrote (and synced) as
+/// journal generation `sequence` by hard-linking it, instead of writing and
+/// syncing the same bytes a second time. `.bak` is only ever replaced by rename,
+/// never rewritten in place, so the generation keeps these bytes after the next
+/// save. Returns false when it could not link, for the caller to write a copy;
+/// a `.bak` that is not a regular file (a user's symlink) is never linked.
+fn link_backup_generation(path: &Path, bak: &Path, sequence: u128) -> bool {
+    std::fs::symlink_metadata(bak).is_ok_and(|meta| meta.file_type().is_file())
+        && publish_backup_generation(path, bak, sequence)
+}
+
+/// Hard-link the complete file `source` to the first free `.bak.<n>` from
+/// `sequence`, sync the directory and prune the journal. True once published.
+fn publish_backup_generation(path: &Path, source: &Path, mut sequence: u128) -> bool {
     // A concurrent writer may claim the sequence after allocation. Bound retries
     // and fail closed on inspection or publication errors other than occupancy.
     for _ in 0..32 {
@@ -3678,7 +3717,7 @@ fn write_backup_generation(path: &Path, content: &str, mut sequence: u128) {
         match std::fs::symlink_metadata(&dest) {
             Ok(_) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                match std::fs::hard_link(&tmp, &dest) {
+                match std::fs::hard_link(source, &dest) {
                     Ok(()) => {
                         if let Some(dir) = path.parent() {
                             if let Ok(dir) = std::fs::File::open(dir) {
@@ -3689,19 +3728,20 @@ fn write_backup_generation(path: &Path, content: &str, mut sequence: u128) {
                         while gens.len() > BACKUP_GENERATIONS {
                             let _ = std::fs::remove_file(gens.remove(0));
                         }
-                        return;
+                        return true;
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-                    Err(_) => return,
+                    Err(_) => return false,
                 }
             }
-            Err(_) => return,
+            Err(_) => return false,
         }
         let Some(next) = sequence.checked_add(1) else {
-            return;
+            return false;
         };
         sequence = next;
     }
+    false
 }
 
 /// How many pre-migration snapshots to keep beside the registry. The registry
@@ -3954,12 +3994,56 @@ enum ReadOutcome {
 /// .bak - the exact mechanism that destroyed a real user registry (manual
 /// servers added over three days lost to a self-heal from a stale backup).
 /// Retry briefly before falling back, and never substitute defaults for a read error.
+///
+/// A not-found with no trace of an earlier registry beside it (see
+/// [`registry_left_traces`]) is a first run, not a rename window, and returns at
+/// once: the CLI paths that load a missing registry otherwise paid three 75 ms
+/// sleeps on every invocation.
 fn read_registry_file(path: &Path) -> ReadOutcome {
-    read_registry_file_with(|| std::fs::read_to_string(path), std::thread::sleep)
+    read_registry_file_with(
+        || std::fs::read_to_string(path),
+        || registry_left_traces(path),
+        std::thread::sleep,
+    )
+}
+
+/// Whether anything beside `path` shows a registry existed or is being written:
+/// its `.bak`, a backup or migration generation, a quarantine copy, the backup
+/// sequence or an in-flight atomic-write temp file. Every replace of an existing
+/// registry writes `.bak` (or a quarantine copy) first, and a first write publishes
+/// from a temp sibling, so a rename window always leaves one of these.
+///
+/// The `.lock` sibling does not count: every locked reader creates it before reading.
+/// An unlistable directory counts as evidence, so doubt keeps the retries.
+fn registry_left_traces(path: &Path) -> bool {
+    let (Some(dir), Some(base)) = (path.parent(), path.file_name()) else {
+        return true;
+    };
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return false,
+        Err(_) => return true,
+    };
+    let mut prefix = base.to_os_string();
+    prefix.push(".");
+    let prefix = prefix.as_encoded_bytes().to_vec();
+    let mut lock = base.to_os_string();
+    lock.push(".lock");
+    for entry in entries {
+        let Ok(entry) = entry else {
+            return true;
+        };
+        let name = entry.file_name();
+        if name != lock && name.as_encoded_bytes().starts_with(&prefix) {
+            return true;
+        }
+    }
+    false
 }
 
 fn read_registry_file_with(
     mut read: impl FnMut() -> std::io::Result<String>,
+    mut may_exist: impl FnMut() -> bool,
     mut backoff: impl FnMut(std::time::Duration),
 ) -> ReadOutcome {
     const ATTEMPTS: u32 = 4;
@@ -3976,6 +4060,10 @@ fn read_registry_file_with(
             // Empty, missing, locked (sharing violation), or any other error:
             // all indistinguishable from a rename in flight. Wait and re-look.
             Err(e) => last_error = Some(e.kind()),
+        }
+        // Nothing has ever been here: a first run, with no rename to wait out.
+        if attempt == 0 && last_error == Some(std::io::ErrorKind::NotFound) && !may_exist() {
+            return ReadOutcome::Absent;
         }
         if attempt + 1 < ATTEMPTS {
             backoff(std::time::Duration::from_millis(BACKOFF_MS));
@@ -4676,16 +4764,18 @@ fn write_registry_document(
             path.display()
         )),
     };
+    // Parsed once for the version guard, the no-op guard and the backup check.
+    let on_disk = existing
+        .as_deref()
+        .and_then(|cur| serde_json::from_str::<serde_json::Value>(cur).ok());
     // An older binary must never overwrite a registry a newer build wrote: this
     // is the write half of the mixed-version guard (the read half is in
     // `load_from_inner_with`). Check BEFORE the no-op comparison and before any
     // backup/quarantine work, so the newer file is left byte-for-byte as it was.
-    if let Some(cur) = existing.as_deref() {
-        if let Ok(on_disk) = serde_json::from_str::<serde_json::Value>(cur) {
-            let found = document_version(&on_disk);
-            if found > REGISTRY_VERSION {
-                return Err(newer_version_error(found, REGISTRY_VERSION));
-            }
+    if let Some(on_disk) = &on_disk {
+        let found = document_version(on_disk);
+        if found > REGISTRY_VERSION {
+            return Err(newer_version_error(found, REGISTRY_VERSION));
         }
     }
     // No-op guard: if the on-disk registry is already semantically identical to what we
@@ -4696,12 +4786,8 @@ fn write_registry_document(
     // mtime and made every gateway respawn every server; the orphaned npx/node children
     // piled up until the machine ran out of RAM. Compare as PARSED JSON, not raw bytes, so
     // HashMap key-order jitter across a load->save round-trip can't masquerade as a change.
-    if let Some(cur) = existing.as_deref() {
-        if let Ok(cur_val) = serde_json::from_str::<serde_json::Value>(cur) {
-            if *value == cur_val {
-                return Ok(());
-            }
-        }
+    if on_disk.as_ref() == Some(value) {
+        return Ok(());
     }
     // Snapshot the current on-disk registry to a `.bak` sibling before overwriting,
     // but only if it still parses, so a bad write or an accidental deletion of
@@ -4711,10 +4797,15 @@ fn write_registry_document(
     // and this save (from an older binary) must not be the thing that destroys it.
     if let Some(existing) = existing {
         if !existing.trim().is_empty() {
-            if serde_json::from_str::<Registry>(&existing).is_ok() {
+            let valid = on_disk
+                .as_ref()
+                .is_some_and(|value| Registry::deserialize(value).is_ok());
+            if valid {
                 // Single last-known-good (compat + the load_from fast path)...
                 let sequence = next_backup_sequence(path);
-                if atomic_write(&backup_path(path), &existing).is_ok() {
+                let bak = backup_path(path);
+                let bak_written = atomic_write(&bak, &existing).is_ok();
+                if bak_written {
                     let sequence_path = backup_sequence_path(path);
                     if atomic_write(&sequence_path, &sequence.to_string()).is_err() {
                         // Never leave older metadata attached to newer `.bak`
@@ -4724,8 +4815,11 @@ fn write_registry_document(
                 }
                 // ...plus a rolling journal generation, so recovery can fall back
                 // to the immediately-previous state and a few before it, not just
-                // whatever the one .bak happens to hold.
-                write_backup_generation(path, &existing, sequence);
+                // whatever the one .bak happens to hold. Saves run under the
+                // registry lock, so the `.bak` just written still holds `existing`.
+                if !(bak_written && link_backup_generation(path, &bak, sequence)) {
+                    write_backup_generation(path, &existing, sequence);
+                }
             } else {
                 quarantine_unreadable(path, &existing)?;
             }
@@ -4844,9 +4938,37 @@ const DEFAULT_REGISTRY_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::
 /// An env override rather than `cfg!(test)` because the rate-limit repro spawns real child
 /// processes, which are not test builds and inherit only the environment.
 fn registry_lock_timeout() -> std::time::Duration {
-    parse_lock_timeout(
+    let timeout = parse_lock_timeout(
         crate::brand::env_var("TOOLPORT_LOCK_TIMEOUT_MS", "CONDUIT_LOCK_TIMEOUT_MS").as_deref(),
-    )
+    );
+    match LOCK_TIMEOUT_CAP.get() {
+        Some(cap) => timeout.min(cap),
+        None => timeout,
+    }
+}
+
+thread_local! {
+    static LOCK_TIMEOUT_CAP: std::cell::Cell<Option<std::time::Duration>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Run `f` with every store-lock wait on this thread capped at `cap`.
+///
+/// For callers that must answer quickly and already treat a registry error as
+/// "nothing to report", such as `toolport hook check` at agent session start: a
+/// desktop or gateway save holding the lock must not stall it for the full
+/// production deadline against the agent's own hook timeout.
+pub(crate) fn with_lock_timeout_cap<T>(cap: std::time::Duration, f: impl FnOnce() -> T) -> T {
+    struct Restore(Option<std::time::Duration>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            LOCK_TIMEOUT_CAP.set(self.0);
+        }
+    }
+    let previous = LOCK_TIMEOUT_CAP.get();
+    let _restore = Restore(previous);
+    LOCK_TIMEOUT_CAP.set(Some(previous.map_or(cap, |outer| outer.min(cap))));
+    f()
 }
 
 /// Parse a `TOOLPORT_LOCK_TIMEOUT_MS` value. Missing, blank, non-numeric and zero
@@ -8022,6 +8144,63 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn lock_timeout_cap_bounds_a_load_behind_a_held_lock() {
+        let _data = data_dir_test_lock();
+        let (dir, _override) = scratch_data_dir("reg-lock-cap");
+        let path = dir.join("registry.json");
+        save_to(&path, &Registry::default()).unwrap();
+        let held = lock_for(&path, registry_lock_timeout()).unwrap();
+        let cap = std::time::Duration::from_millis(250);
+        let started = std::time::Instant::now();
+        let error = with_lock_timeout_cap(cap, || load_from(&path)).unwrap_err();
+        let elapsed = started.elapsed();
+        assert!(error.contains("locked"), "{error}");
+        // Well under the 5 s production deadline, with room for a loaded runner.
+        assert!(elapsed < std::time::Duration::from_secs(3), "{elapsed:?}");
+        assert_eq!(LOCK_TIMEOUT_CAP.get(), None, "the cap is restored");
+        drop(held);
+        assert!(with_lock_timeout_cap(cap, || load_from(&path)).is_ok());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn missing_registry_without_traces_skips_the_rename_backoff() {
+        let _data = data_dir_test_lock();
+        let (dir, _override) = scratch_data_dir("reg-read-first-run");
+        let path = dir.join("registry.json");
+        let read = |delays: &mut Vec<std::time::Duration>| {
+            read_registry_file_with(
+                || std::fs::read_to_string(&path),
+                || registry_left_traces(&path),
+                |delay| delays.push(delay),
+            )
+        };
+        // Nothing beside it, then only the lock every reader creates: a first run.
+        for lock in [false, true] {
+            if lock {
+                std::fs::write(lock_path(&path), "").unwrap();
+            }
+            let mut delays = Vec::new();
+            assert!(matches!(read(&mut delays), ReadOutcome::Absent));
+            assert!(delays.is_empty(), "lock={lock}: {delays:?}");
+        }
+        // A `.bak` (or any other trace) means a registry existed: an in-flight
+        // rename must still be waited out before recovery reads the backup.
+        for trace in ["registry.json.bak", "registry.json.7.3.conduit-tmp"] {
+            std::fs::write(dir.join(trace), "{}").unwrap();
+            let mut delays = Vec::new();
+            assert!(matches!(read(&mut delays), ReadOutcome::Absent));
+            assert_eq!(
+                delays,
+                vec![std::time::Duration::from_millis(75); 3],
+                "{trace}"
+            );
+            std::fs::remove_file(dir.join(trace)).unwrap();
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn transient_unreadable_registry_retries_before_using_backup() {
         let _data = data_dir_test_lock();
         let (dir, _override) = scratch_data_dir("reg-read-retry");
@@ -8043,6 +8222,7 @@ pub(crate) mod tests {
                     std::fs::read_to_string(&path)
                 }
             },
+            || true,
             |delay| delays.push(delay),
         );
         assert_eq!(attempts, 3);
@@ -8075,6 +8255,7 @@ pub(crate) mod tests {
                 attempts += 1;
                 std::fs::read_to_string(&path)
             },
+            || true,
             |delay| delays.push(delay),
         );
         assert_eq!(attempts, 4);
@@ -8704,6 +8885,54 @@ pub(crate) mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
+    fn save_links_the_new_bak_as_the_journal_generation() {
+        use std::os::unix::fs::MetadataExt;
+
+        let _data = data_dir_test_lock();
+        let (dir, _override) = scratch_data_dir("journal-linked");
+        let path = dir.join("registry.json");
+        let mut registry = Registry::default();
+        save_to(&path, &registry).unwrap();
+        let first = std::fs::read_to_string(&path).unwrap();
+        registry.add_server(sample_server("second"));
+        save_to(&path, &registry).unwrap();
+        let gens = backup_generations(&path);
+        assert_eq!(gens.len(), 1);
+        assert_eq!(std::fs::read_to_string(&gens[0]).unwrap(), first);
+        let bak = std::fs::metadata(backup_path(&path)).unwrap();
+        assert_eq!(std::fs::metadata(&gens[0]).unwrap().ino(), bak.ino());
+        assert_eq!(bak.mode() & 0o777, 0o600);
+
+        // The next save replaces `.bak` by rename: the generation keeps its bytes.
+        let second = std::fs::read_to_string(&path).unwrap();
+        registry.add_server(sample_server("third"));
+        save_to(&path, &registry).unwrap();
+        let gens = backup_generations(&path);
+        assert_eq!(gens.len(), 2);
+        assert_eq!(std::fs::read_to_string(&gens[0]).unwrap(), first);
+        assert_eq!(std::fs::read_to_string(&gens[1]).unwrap(), second);
+
+        // A `.bak` that is a symlink is never linked into the journal: the
+        // generation is a regular file holding a copy.
+        let target = dir.join("user-bak.json");
+        std::fs::write(&target, "user copy").unwrap();
+        std::fs::remove_file(backup_path(&path)).unwrap();
+        std::os::unix::fs::symlink(&target, backup_path(&path)).unwrap();
+        let third = std::fs::read_to_string(&path).unwrap();
+        assert!(!link_backup_generation(
+            &path,
+            &backup_path(&path),
+            now_ms()
+        ));
+        registry.add_server(sample_server("fourth"));
+        save_to(&path, &registry).unwrap();
+        let newest = backup_generations(&path).pop().unwrap();
+        assert!(std::fs::symlink_metadata(&newest).unwrap().is_file());
+        assert_eq!(std::fs::read_to_string(&newest).unwrap(), third);
+    }
+
+    #[test]
     fn journal_allocation_preserves_occupied_names() {
         let _data = data_dir_test_lock();
         let (dir, _override) = scratch_data_dir("journal-occupied-names");
@@ -9167,6 +9396,57 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn trimmed_tail_within_drops_long_lines_below_the_cap() {
+        let content = "aaaa\nbbbb\ncccc\ndddd\n";
+        // The line window alone fits: unchanged.
+        assert_eq!(trimmed_tail_within(content, 3, 15), "bbbb\ncccc\ndddd\n");
+        // Three lines (15 bytes) exceed a 14-byte cap: trim to 10 (75%).
+        assert_eq!(trimmed_tail_within(content, 3, 14), "cccc\ndddd\n");
+        // A newest line larger than the cap is still kept.
+        assert_eq!(trimmed_tail_within(content, 3, 2), "dddd\n");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn append_line_locked_trims_long_lines_so_the_next_append_does_not_rewrite() {
+        use std::os::unix::fs::MetadataExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "toolport-append-bytes-{}-{}",
+            std::process::id(),
+            ATOMIC_WRITE_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("search-trace-v2.jsonl");
+        // 100 lines of ~1 KB against a 32 KB cap and a 100-line window: the line
+        // window alone never brings the file under the cap.
+        let max_bytes = 32 * 1024;
+        let line = |i: usize| format!("{{\"i\":{i},\"pad\":\"{}\"}}", "x".repeat(1000));
+        let mut seeded = String::new();
+        for i in 0..100 {
+            seeded.push_str(&line(i));
+            seeded.push('\n');
+        }
+        std::fs::write(&path, &seeded).unwrap();
+
+        append_line_locked(&path, &line(100), max_bytes, 100, None).unwrap();
+        let size = std::fs::metadata(&path).unwrap().len();
+        assert!(size <= max_bytes / 4 * 3, "trimmed to {size} bytes");
+        let content = std::fs::read_to_string(&path).unwrap();
+        assert!(content.ends_with(&format!("{}\n", line(100))));
+
+        // The next append lands under the cap, so it is a plain append.
+        let inode = std::fs::metadata(&path).unwrap().ino();
+        append_line_locked(&path, &line(101), max_bytes, 100, None).unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().ino(), inode);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            format!("{content}{}\n", line(101))
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn append_line_locked_creates_parent_and_terminates_the_line() {
         let dir = std::env::temp_dir().join(format!(
             "toolport-append-line-{}-{}",
@@ -9208,8 +9488,9 @@ pub(crate) mod tests {
             "test premise: this file is not readable as UTF-8"
         );
 
-        // A 1-byte cap makes this append cross it, so rotation must run.
-        append_line_locked(&path, "{\"i\":2}", 1, 2, None).unwrap();
+        // 24 seeded bytes plus this 8-byte line cross a 28-byte cap, so rotation
+        // must run, and the two kept lines (26 bytes after the lossy repair) fit.
+        append_line_locked(&path, "{\"i\":2}", 28, 2, None).unwrap();
 
         let after = std::fs::read(&path).unwrap();
         assert!(
@@ -9242,18 +9523,20 @@ pub(crate) mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("log.jsonl");
-        std::fs::write(&path, "one\n").unwrap();
+        std::fs::write(&path, "").unwrap();
         let inode = std::fs::metadata(&path).unwrap().ino();
 
-        for line in ["two", "three"] {
-            append_line_locked(&path, line, 1, 4, None).unwrap();
-            assert_eq!(
-                std::fs::metadata(&path).unwrap().ino(),
-                inode,
-                "a no-op trim must not replace and fsync the log"
-            );
-        }
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "one\ntwo\nthree\n");
+        // One line larger than the cap is the whole tail: kept, not rewritten.
+        append_line_locked(&path, "one line past the cap", 4, 4, None).unwrap();
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().ino(),
+            inode,
+            "a no-op trim must not replace and fsync the log"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "one line past the cap\n"
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -9266,10 +9549,10 @@ pub(crate) mod tests {
         ));
         let path = dir.join("log.jsonl");
 
-        // A 1-byte cap makes every append cross it, so the keep_lines window is
-        // what bounds the file.
+        // Each line is 8 bytes, so the three kept lines fill a 24-byte cap exactly
+        // and every later append crosses it: the keep_lines window bounds the file.
         for i in 0..10 {
-            append_line_locked(&path, &format!("{{\"i\":{i}}}"), 1, 3, None).unwrap();
+            append_line_locked(&path, &format!("{{\"i\":{i}}}"), 24, 3, None).unwrap();
         }
 
         let content = std::fs::read_to_string(&path).unwrap();

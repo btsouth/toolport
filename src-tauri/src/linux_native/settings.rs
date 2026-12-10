@@ -96,6 +96,46 @@ pub(super) struct SettingsPage {
     /// old value straight back into the switch.
     mutation_generation: Rc<Cell<u64>>,
     quarantine_release_generation: Rc<Cell<u64>>,
+    /// What each section last rendered from a background read, so a tick that
+    /// reads the same leaves its rows alone.
+    shown: Rc<RefCell<ShownSettings>>,
+}
+
+/// The inputs each section was last rendered from by a refresh. A section's
+/// render clears its entry, so a render from anywhere else (a mutation, an undo)
+/// makes the next refresh render it again.
+#[derive(Default)]
+struct ShownSettings {
+    /// Active UI language when the cached sections were rendered.
+    language: Option<String>,
+    /// The access registry, converted to canonical sorted JSON on the worker
+    /// so HashMap iteration order cannot trigger spurious rebuilds.
+    access: Option<serde_json::Value>,
+    settings: Option<crate::registry_controller::EssentialSettings>,
+    restart: Option<Vec<crate::gateway_publish::ClientNeedingRestart>>,
+    quarantine: Option<Result<Vec<QuarantinedTool>, String>>,
+    allowed: Option<Vec<AllowedTool>>,
+    folders: Option<crate::registry_controller::FolderRoutingSettings>,
+    http_clients: Option<crate::registry_controller::HttpClientSettings>,
+    pinned: Option<Vec<crate::registry_controller::PinnedPrerequisite>>,
+}
+
+/// A popup (a dropdown's list, a menu) open anywhere under `widget`.
+fn open_popup(widget: &gtk::Widget) -> Option<gtk::Popover> {
+    if let Some(popover) = widget
+        .downcast_ref::<gtk::Popover>()
+        .filter(|popover| popover.is_visible())
+    {
+        return Some(popover.clone());
+    }
+    let mut child = widget.first_child();
+    while let Some(widget) = child {
+        if let Some(popover) = open_popup(&widget) {
+            return Some(popover);
+        }
+        child = widget.next_sibling();
+    }
+    None
 }
 
 impl SettingsPage {
@@ -906,8 +946,14 @@ l10n::bind_dialog_heading(&error_dialog, msg("Could not start data removal"));
             refreshing: Rc::new(Cell::new(false)),
             mutation_generation: Rc::new(Cell::new(0)),
             quarantine_release_generation: Rc::new(Cell::new(0)),
+            shown: Rc::default(),
         };
         settings_page.connect_switches();
+        let lang_page = settings_page.clone();
+        l10n::on_language_change(&settings_page.root, move || {
+            *lang_page.shown.borrow_mut() = ShownSettings::default();
+            lang_page.refresh_quietly();
+        });
         let remove_page = settings_page.clone();
         remove_clients.connect_clicked(move |button| {
             let parent = remove_page.root.root().and_downcast::<gtk::Window>();
@@ -1211,6 +1257,7 @@ l10n::bind_dialog_body(&dialog, msg("Unchanged configs return to their original 
     }
 
     fn render_access_sets(&self, registry: crate::registry::Registry) {
+        self.shown.borrow_mut().access = None;
         while let Some(child) = self.access_list.first_child() {
             self.access_list.remove(&child);
         }
@@ -1493,13 +1540,20 @@ l10n::bind_dialog_body(&dialog, msg("Unchanged configs return to their original 
         gtk::glib::spawn_future_local(async move {
             match gtk::gio::spawn_blocking(operation).await {
                 Ok(Ok(registry)) => page.render_access_sets(registry),
-                Ok(Err(error)) => page.show_error(&error),
-                Err(_) => page.show_error(&tr("The access update stopped unexpectedly")),
+                Ok(Err(error)) => {
+                    page.shown.borrow_mut().access = None;
+                    page.show_error(&error);
+                }
+                Err(_) => {
+                    page.shown.borrow_mut().access = None;
+                    page.show_error(&tr("The access update stopped unexpectedly"));
+                }
             }
         });
     }
 
     fn render_folder_routing(&self, settings: crate::registry_controller::FolderRoutingSettings) {
+        self.shown.borrow_mut().folders = None;
         while let Some(child) = self.folder_list.first_child() {
             self.folder_list.remove(&child);
         }
@@ -1583,6 +1637,7 @@ l10n::bind_dialog_body(&dialog, msg("Unchanged configs return to their original 
         &self,
         pins: Vec<crate::registry_controller::PinnedPrerequisite>,
     ) {
+        self.shown.borrow_mut().pinned = None;
         while let Some(child) = self.pinned_list.first_child() {
             self.pinned_list.remove(&child);
         }
@@ -1753,6 +1808,7 @@ l10n::bind_dialog_body(&dialog, msg("Unchanged configs return to their original 
     }
 
     fn render_restart_advice(&self, advice: Vec<crate::gateway_publish::ClientNeedingRestart>) {
+        self.shown.borrow_mut().restart = None;
         while let Some(child) = self.restart_list.first_child() {
             self.restart_list.remove(&child);
         }
@@ -1854,12 +1910,35 @@ l10n::bind_dialog_body(&dialog, msg("Unchanged configs return to their original 
                 page.endpoint_watch.set(false);
                 return gtk::glib::ControlFlow::Break;
             }
+            // Hidden (in the tray or on another page): stop asking the keyring.
+            // Showing the page reads the endpoint once and resumes this watch.
+            if !page.root.is_mapped() {
+                page.resume_endpoint_watch_on_map();
+                return gtk::glib::ControlFlow::Break;
+            }
             page.refresh_endpoint();
             gtk::glib::ControlFlow::Continue
         });
     }
 
+    fn resume_endpoint_watch_on_map(&self) {
+        let page = self.clone();
+        let handler = Rc::new(RefCell::new(None));
+        let own = handler.clone();
+        *handler.borrow_mut() = Some(self.root.connect_map(move |root| {
+            if let Some(id) = own.borrow_mut().take() {
+                root.disconnect(id);
+            }
+            page.endpoint_watch.set(false);
+            page.refresh_endpoint();
+            if page.endpoint_locked.get() {
+                page.watch_locked_endpoint();
+            }
+        }));
+    }
+
     fn render_http_clients(&self, settings: crate::registry_controller::HttpClientSettings) {
+        self.shown.borrow_mut().http_clients = None;
         while let Some(child) = self.http_client_list.first_child() {
             self.http_client_list.remove(&child);
         }
@@ -1926,6 +2005,7 @@ l10n::bind_dialog_body(&dialog, msg("Unchanged configs return to their original 
                     button.set_sensitive(false);
                     let id = id.clone();
                     let page = page.clone();
+                    let button = button.clone();
                     gtk::glib::spawn_future_local(async move {
                         let result = gtk::gio::spawn_blocking(move || {
                             crate::registry_controller::remove_http_client(&id)
@@ -1939,9 +2019,15 @@ l10n::bind_dialog_body(&dialog, msg("Unchanged configs return to their original 
                                 page.feedback.remove_css_class("error");
                                 page.feedback.add_css_class("success");
                             }
-                            Ok(Err(error)) => page.show_error(&error),
+                            Ok(Err(error)) => {
+                                button.set_sensitive(true);
+                                page.show_error(&error);
+                            }
                             Err(_) => {
-                                page.show_error(&tr("the HTTP client removal stopped unexpectedly"))
+                                button.set_sensitive(true);
+                                page.show_error(&tr(
+                                    "the HTTP client removal stopped unexpectedly",
+                                ));
                             }
                         }
                     });
@@ -2315,6 +2401,8 @@ l10n::bind_dialog_body(&dialog, msg("Unchanged configs return to their original 
         let generation = self.mutation_generation.get();
         self.refresh_button.set_sensitive(false);
         if announce {
+            // An explicit refresh renders every section again, as it always has.
+            *self.shown.borrow_mut() = ShownSettings::default();
             for list in [
                 &self.pinned_list,
                 &self.http_client_list,
@@ -2333,6 +2421,8 @@ l10n::bind_dialog_body(&dialog, msg("Unchanged configs return to their original 
         let bridge = self.bridge.clone();
         gtk::glib::spawn_future_local(async move {
             let result = gtk::gio::spawn_blocking(move || {
+                let access_registry = crate::registry::load()?;
+                let access_key = serde_json::to_value(&access_registry).ok();
                 Ok::<_, String>((
                     crate::registry_controller::essential_settings()?,
                     crate::autostart::is_enabled_linux(NATIVE_AUTOSTART_NAME)?,
@@ -2343,7 +2433,7 @@ l10n::bind_dialog_body(&dialog, msg("Unchanged configs return to their original 
                     crate::registry_controller::http_client_settings()?,
                     crate::registry_controller::pinned_prerequisites()?,
                     bridge.restart_advice(),
-                    crate::registry::load()?,
+                    (access_registry, access_key),
                 ))
             })
             .await;
@@ -2359,7 +2449,7 @@ l10n::bind_dialog_body(&dialog, msg("Unchanged configs return to their original 
                     http_clients,
                     pinned,
                     restart_advice,
-                    access_registry,
+                    (access_registry, access_key),
                 ))) => {
                     // A toggle landed while this read was in flight, so the
                     // snapshot is already out of date. Rendering it would put
@@ -2369,27 +2459,66 @@ l10n::bind_dialog_body(&dialog, msg("Unchanged configs return to their original 
                         page.refresh_button.set_sensitive(true);
                         return;
                     }
+                    // Rebuilding under an open dropdown or menu would close
+                    // it mid-choice. Read again once it closes.
+                    if let Some(popover) = open_popup(page.root.upcast_ref()) {
+                        page.refreshing.set(false);
+                        page.refresh_after_popup(&popover);
+                        return;
+                    }
                     while let Some(child) = page.errors.first_child() {
                         page.errors.remove(&child);
                     }
-                    page.render_access_sets(access_registry);
-                    page.render_settings(settings);
-                    page.render_restart_advice(restart_advice);
+                    let shown = page.shown.clone();
+                    let language = crate::i18n::language();
+                    if shown.borrow().language.as_deref() != Some(language.as_str()) {
+                        *shown.borrow_mut() = ShownSettings {
+                            language: Some(language),
+                            ..ShownSettings::default()
+                        };
+                    }
+                    if access_key.is_none() || shown.borrow().access != access_key {
+                        page.render_access_sets(access_registry);
+                        shown.borrow_mut().access = access_key;
+                    }
+                    if shown.borrow().settings.as_ref() != Some(&settings) {
+                        page.render_settings(settings.clone());
+                        shown.borrow_mut().settings = Some(settings);
+                    }
+                    if shown.borrow().restart.as_ref() != Some(&restart_advice) {
+                        page.render_restart_advice(restart_advice.clone());
+                        shown.borrow_mut().restart = Some(restart_advice);
+                    }
                     page.updating.set(true);
                     set_switch(&page.launch_at_login, launch_at_login);
                     page.launch_at_login.set_sensitive(true);
                     page.updating.set(false);
                     page.refresh_endpoint();
-                    page.render_quarantine(quarantined);
+                    if shown.borrow().quarantine.as_ref() != Some(&quarantined) {
+                        page.render_quarantine(quarantined.clone());
+                        shown.borrow_mut().quarantine = Some(quarantined);
+                    }
                     if let Ok(notice) = baseline_notice {
                         page.baseline_notice
                             .set_label(notice.as_deref().unwrap_or(""));
                         page.baseline_notice.set_visible(notice.is_some());
                     }
-                    page.render_allowed(allowed);
-                    page.render_folder_routing(folder_routing);
-                    page.render_http_clients(http_clients);
-                    page.render_pinned_prerequisites(pinned);
+                    if shown.borrow().allowed.as_ref() != Some(&allowed) {
+                        page.render_allowed(allowed.clone());
+                        shown.borrow_mut().allowed = Some(allowed);
+                    }
+                    if shown.borrow().folders.as_ref() != Some(&folder_routing) {
+                        page.render_folder_routing(folder_routing.clone());
+                        shown.borrow_mut().folders = Some(folder_routing);
+                    }
+                    if shown.borrow().http_clients.as_ref() != Some(&http_clients) {
+                        page.render_http_clients(http_clients.clone());
+                        shown.borrow_mut().http_clients = Some(http_clients);
+                    }
+                    if shown.borrow().pinned.as_ref() != Some(&pinned) {
+                        page.render_pinned_prerequisites(pinned.clone());
+                        shown.borrow_mut().pinned = Some(pinned);
+                    }
                     if announce && !page.feedback.has_css_class("error") {
                         // Clearing, not announcing: the load succeeding is not
                         // news, and a green "up to date" bar stacked above the
@@ -2408,6 +2537,27 @@ l10n::bind_dialog_body(&dialog, msg("Unchanged configs return to their original 
                 }
             }
         });
+    }
+
+    /// One read after `popover` closes, so a change that arrived while it was
+    /// open still shows. A choice made in it starts its own mutation first.
+    fn refresh_after_popup(&self, popover: &gtk::Popover) {
+        const DEFERRED: &str = "toolport-settings-deferred-refresh";
+        if popover.widget_name() == DEFERRED {
+            return;
+        }
+        popover.set_widget_name(DEFERRED);
+        let page = self.clone();
+        let handler = Rc::new(RefCell::new(None));
+        let own = handler.clone();
+        *handler.borrow_mut() = Some(popover.connect_closed(move |popover| {
+            popover.set_widget_name("");
+            if let Some(id) = own.borrow_mut().take() {
+                popover.disconnect(id);
+            }
+            let page = page.clone();
+            gtk::glib::idle_add_local_once(move || page.refresh_quietly());
+        }));
     }
 
     fn finish_quarantine_release(&self, needed: Vec<(String, String)>, preserve_error: bool) {
@@ -2462,6 +2612,7 @@ l10n::bind_dialog_body(&dialog, msg("Unchanged configs return to their original 
     }
 
     fn render_settings(&self, settings: crate::registry_controller::EssentialSettings) {
+        self.shown.borrow_mut().settings = None;
         let (_, guarded) = posture_summary(&settings);
         let posture_settings = settings.clone();
         l10n::bind_label_with(&self.posture, move || posture_summary(&posture_settings).0);
@@ -2566,6 +2717,7 @@ l10n::bind_dialog_body(&dialog, msg("Unchanged configs return to their original 
     }
 
     fn render_quarantine(&self, entries: Result<Vec<QuarantinedTool>, String>) {
+        self.shown.borrow_mut().quarantine = None;
         while let Some(child) = self.quarantine_list.first_child() {
             self.quarantine_list.remove(&child);
         }
@@ -2602,6 +2754,7 @@ l10n::bind_dialog_body(&dialog, msg("Unchanged configs return to their original 
     }
 
     fn render_allowed(&self, entries: Vec<AllowedTool>) {
+        self.shown.borrow_mut().allowed = None;
         while let Some(child) = self.allowed_list.first_child() {
             self.allowed_list.remove(&child);
         }
@@ -2619,7 +2772,7 @@ l10n::bind_dialog_body(&dialog, msg("Unchanged configs return to their original 
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 struct QuarantinedTool {
     record_id: String,
     profile: String,
@@ -3304,7 +3457,7 @@ l10n::bind_formatted_dialog_body(&dialog, msg("Toolport will approve this blocke
     row
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 struct AllowedTool {
     key: String,
     server: String,
@@ -3390,6 +3543,7 @@ fn allowed_row(entry: AllowedTool, page: SettingsPage) -> gtk::Box {
         let key = entry.key.clone();
         let broker = page.broker.clone();
         let page = page.clone();
+        let button = button.clone();
         gtk::glib::spawn_future_local(async move {
             let key_for_write = key.clone();
             let result = gtk::gio::spawn_blocking(move || {
@@ -3407,8 +3561,14 @@ fn allowed_row(entry: AllowedTool, page: SettingsPage) -> gtk::Box {
                     page.feedback.add_css_class("success");
                     page.refresh();
                 }
-                Ok(Err(error)) => page.show_error(&error),
-                Err(_) => page.show_error(&tr("the approval update stopped unexpectedly")),
+                Ok(Err(error)) => {
+                    button.set_sensitive(true);
+                    page.show_error(&error);
+                }
+                Err(_) => {
+                    button.set_sensitive(true);
+                    page.show_error(&tr("the approval update stopped unexpectedly"));
+                }
             }
         });
     });

@@ -1,18 +1,15 @@
 import { msg, Trans, translate, useI18n } from "@/lib/i18n";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useState } from "react";
 import { ShieldAlert } from "lucide-react";
 import { toast } from "sonner";
-import {
-  listQuarantined,
-  releaseAllQuarantine,
-  releaseQuarantine,
-  type QuarantinedTool,
-} from "@/lib/api";
+import { releaseAllQuarantine, releaseQuarantine, type QuarantinedTool } from "@/lib/api";
 import { toastError } from "@/lib/toast";
 import { Button } from "@/components/ui/button";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
 import { QuarantineDefinition } from "@/components/QuarantineDefinition";
 import { fmtTs } from "@/lib/utils";
+import { refreshQuarantine, useQuarantine } from "@/lib/quarantineStore";
+import { useWindowVisible } from "@/lib/windowVisible";
 
 /** Matches the PendingApprovals cadence so the two attention surfaces feel equally live. */
 const POLL_MS = 2000;
@@ -37,6 +34,8 @@ function setSignature(items: QuarantinedTool[]): string {
     .sort()
     .join("|");
 }
+
+const EMPTY: QuarantinedTool[] = [];
 
 function whenLabel(ts: number): string {
   const mins = Math.floor((Date.now() - ts) / 60000);
@@ -64,34 +63,16 @@ function whenLabel(ts: number): string {
  */
 export function QuarantineAlert({ onReview }: { onReview?: () => void }) {
   const { t } = useI18n();
-  const [items, setItems] = useState<QuarantinedTool[]>([]);
+  // One poll shared with the sidebar badge (`quarantineStore`), fast only while the
+  // window is on screen. Before the first answer, or after a failed one, the card keeps
+  // what it last confirmed rather than flashing empty, which would read as "all clear".
+  const visible = useWindowVisible();
+  const items = useQuarantine(POLL_MS, visible).list ?? EMPTY;
   const [releasing, setReleasing] = useState<Set<string>>(new Set());
   const [bulkBusy, setBulkBusy] = useState(false);
   const [bulkReview, setBulkReview] = useState<QuarantinedTool[] | null>(null);
   const [dismissedFor, setDismissedFor] = useState<string | null>(null);
-  // Monotonic request id: `release` refreshes while the interval may already have a poll
-  // in flight, so an older response can land last and momentarily resurrect a tool the
-  // user just re-approved. Only the newest request is allowed to write.
-  const reqId = useRef(0);
-
-  const refresh = useCallback(async () => {
-    const id = ++reqId.current;
-    try {
-      const list = await listQuarantined();
-      if (id === reqId.current) setItems(list);
-      return list;
-    } catch {
-      // Backend not up yet or a transient failure: keep the current list rather than
-      // flashing empty, which would read as "all clear" when nothing was verified.
-    }
-  }, []);
-
-  useEffect(() => {
-    // eslint-disable-next-line react-hooks/set-state-in-effect -- Start the initial quarantine poll on mount.
-    void refresh();
-    const t = setInterval(() => void refresh(), POLL_MS);
-    return () => clearInterval(t);
-  }, [refresh]);
+  const refresh = refreshQuarantine;
 
   const signature = setSignature(items);
   const dismissed = dismissedFor !== null && dismissedFor === signature;

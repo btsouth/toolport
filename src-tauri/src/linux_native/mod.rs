@@ -1554,6 +1554,11 @@ fn install_star_prompt(container: &gtk::Box) {
     container.append(&card);
     let card_for_timer = card.clone();
     gtk::glib::timeout_add_seconds_local_once(8, move || {
+        // A window hidden in the tray or covered by a dialog cannot show the
+        // card, so do not read the registry and Activity log for it.
+        if !star_card_on_screen(&card_for_timer) {
+            return;
+        }
         gtk::glib::spawn_future_local(async move {
             let eligible = gtk::gio::spawn_blocking(|| {
                 crate::registry::load()
@@ -1567,32 +1572,45 @@ fn install_star_prompt(container: &gtk::Box) {
                             })
                             .count()
                     })
-                    .map(|enabled| {
-                        star_value_reached(enabled, &crate::audit::read_all().unwrap_or_default())
-                    })
+                    .map(|enabled| enabled >= 3 && star_days_reached(read_audit_lines()))
                     .unwrap_or(false)
             })
             .await
             .unwrap_or(false);
-            // The card itself is hidden (thus unmapped); "on screen" means its
-            // sidebar parent is mapped, i.e. the window is actually shown.
-            let sidebar_on_screen = card_for_timer
-                .parent()
-                .is_some_and(|parent| parent.is_mapped());
-            let window = card_for_timer.root().and_downcast::<gtk::Window>();
-            let unobstructed = window.as_ref().is_some_and(|window| window.is_active())
-                && !gtk::Window::list_toplevels().iter().any(|widget| {
-                    widget
-                        .downcast_ref::<gtk::Window>()
-                        .is_some_and(|window| window.is_modal() && window.is_visible())
-                });
-            if star_should_show(eligible, sidebar_on_screen, unobstructed)
+            if star_should_show(eligible, true, star_card_on_screen(&card_for_timer))
                 && marker().is_some_and(|marker| spend_star_prompt(&marker))
             {
                 card_for_timer.set_visible(true);
             }
         });
     });
+}
+
+/// The card itself is hidden (thus unmapped); "on screen" means its sidebar
+/// parent is mapped, i.e. the window is actually shown, and nothing covers it.
+fn star_card_on_screen(card: &gtk::Box) -> bool {
+    let sidebar_on_screen = card.parent().is_some_and(|parent| parent.is_mapped());
+    let window = card.root().and_downcast::<gtk::Window>();
+    let unobstructed = window.as_ref().is_some_and(|window| window.is_active())
+        && !gtk::Window::list_toplevels().iter().any(|widget| {
+            widget
+                .downcast_ref::<gtk::Window>()
+                .is_some_and(|window| window.is_modal() && window.is_visible())
+        });
+    sidebar_on_screen && unobstructed
+}
+
+/// Activity rows one at a time, so the star check can stop early instead of
+/// holding a large log in memory.
+fn read_audit_lines() -> impl Iterator<Item = serde_json::Value> {
+    use std::io::BufRead;
+    crate::telemetry::flush();
+    crate::audit::audit_path()
+        .and_then(|path| std::fs::File::open(path).ok())
+        .map(std::io::BufReader::new)
+        .into_iter()
+        .flat_map(|reader| reader.lines().map_while(Result::ok))
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(&line).ok())
 }
 
 fn spend_star_prompt(marker: &std::path::Path) -> bool {
@@ -1603,18 +1621,38 @@ fn spend_star_prompt(marker: &std::path::Path) -> bool {
         .is_ok()
 }
 
+#[cfg(test)]
 fn star_value_reached(enabled: usize, entries: &[serde_json::Value]) -> bool {
-    let days: std::collections::HashSet<_> = entries
-        .iter()
-        .filter(|entry| {
-            crate::audit::tool_call_ok(entry) == Some(true)
-                && entry.get("held").and_then(serde_json::Value::as_bool) != Some(true)
-        })
-        .filter_map(|entry| entry.get("ts").and_then(serde_json::Value::as_u64))
-        .filter(|ts| *ts > 0)
-        .map(|ts| ts / 86_400_000)
-        .collect();
-    enabled >= 3 && days.len() >= 2
+    enabled >= 3 && star_days_reached(entries)
+}
+
+/// Successful tool calls on two different days. Stops reading at the second day.
+fn star_days_reached<E: std::borrow::Borrow<serde_json::Value>>(
+    entries: impl IntoIterator<Item = E>,
+) -> bool {
+    let mut first_day = None;
+    for entry in entries {
+        let entry = entry.borrow();
+        if crate::audit::tool_call_ok(entry) != Some(true)
+            || entry.get("held").and_then(serde_json::Value::as_bool) == Some(true)
+        {
+            continue;
+        }
+        let Some(day) = entry
+            .get("ts")
+            .and_then(serde_json::Value::as_u64)
+            .filter(|ts| *ts > 0)
+            .map(|ts| ts / 86_400_000)
+        else {
+            continue;
+        };
+        match first_day {
+            None => first_day = Some(day),
+            Some(first) if first != day => return true,
+            Some(_) => {}
+        }
+    }
+    false
 }
 fn star_should_show(eligible: bool, mapped: bool, unobstructed: bool) -> bool {
     eligible && mapped && unobstructed
@@ -2263,7 +2301,7 @@ fn show_native_page(
     if target == "servers" {
         server_page.reprobe_if_stale();
     } else if target == "clients" {
-        client_page.refresh();
+        client_page.refresh_quietly();
     } else if target == "activity" {
         activity_page.refresh_quietly();
     } else if target == "catalog" {
@@ -2316,7 +2354,7 @@ fn watch_t3_code_settings(page: &ClientPage) {
                     .borrow_mut()
                     .observe(crate::clients::t3_code_revision())
             {
-                page.refresh();
+                page.refresh_quietly();
             }
             watch.borrow().polls()
         })
@@ -2921,19 +2959,45 @@ impl ServerPage {
             if !page.health.borrow_mut().keep_polling() {
                 return gtk::glib::ControlFlow::Break;
             }
-            if !checking.replace(true) {
-                let page = page.clone();
-                let checking = checking.clone();
-                gtk::glib::spawn_future_local(async move {
-                    let open =
-                        gtk::gio::spawn_blocking(|| !crate::secrets::store_would_prompt()).await;
-                    checking.set(false);
-                    if open.unwrap_or(false) {
-                        page.probe_servers(health::ProbeReason::Unlocked);
-                    }
-                });
+            // Hidden in the tray or on another page: no row shows the lock, so
+            // stop asking the Secret Service and check once when it shows again.
+            if !page.list.is_mapped() {
+                page.resume_keyring_watch_on_map();
+                return gtk::glib::ControlFlow::Break;
             }
+            page.check_keyring(&checking);
             gtk::glib::ControlFlow::Continue
+        });
+    }
+
+    fn resume_keyring_watch_on_map(&self) {
+        let handler = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let page = self.clone();
+        let own = handler.clone();
+        *handler.borrow_mut() = Some(self.list.connect_map(move |list| {
+            if let Some(id) = own.borrow_mut().take() {
+                list.disconnect(id);
+            }
+            page.health.borrow_mut().end_keyring_poll();
+            if page.health.borrow().has_locked() {
+                page.check_keyring(&std::rc::Rc::new(std::cell::Cell::new(false)));
+                page.watch_keyring();
+            }
+        }));
+    }
+
+    fn check_keyring(&self, checking: &std::rc::Rc<std::cell::Cell<bool>>) {
+        if checking.replace(true) {
+            return;
+        }
+        let page = self.clone();
+        let checking = checking.clone();
+        gtk::glib::spawn_future_local(async move {
+            let open = gtk::gio::spawn_blocking(|| !crate::secrets::store_would_prompt()).await;
+            checking.set(false);
+            if open.unwrap_or(false) {
+                page.probe_servers(health::ProbeReason::Unlocked);
+            }
         });
     }
 
@@ -3041,6 +3105,7 @@ struct ClientPage {
     /// The client whose refused Connect or Disconnect the error line shows.
     error_client: std::rc::Rc<std::cell::RefCell<Option<String>>>,
     recoveries: std::rc::Rc<std::cell::RefCell<Vec<crate::clients::recovery::ClientRecovery>>>,
+    recovery_generation: std::rc::Rc<std::cell::Cell<u64>>,
     recovery_feedback: std::rc::Rc<std::cell::RefCell<Vec<(String, String)>>>,
     recovery_busy: std::rc::Rc<std::cell::Cell<bool>>,
     /// The record whose action is running; it shows the working status.
@@ -3080,6 +3145,12 @@ struct ClientPage {
     /// The page's wrapping notice that stays until dismissed, and its text.
     lasting: gtk::Box,
     lasting_card: StatusCard,
+    /// Set while a scan started only to keep the page current (showing the page,
+    /// a settings watcher). Any other refresh clears it, so its render rebuilds.
+    quiet_scan: std::rc::Rc<std::cell::Cell<bool>>,
+    /// What the list last showed. A quiet scan that reads the same keeps the
+    /// rows, their scroll position and focus instead of rebuilding them.
+    rendered: std::rc::Rc<std::cell::Cell<Option<u64>>>,
 }
 
 impl ClientPage {
@@ -3164,6 +3235,7 @@ impl ClientPage {
             list_notice_of: Default::default(),
             error_client: Default::default(),
             recoveries: Default::default(),
+            recovery_generation: Default::default(),
             recovery_feedback: Default::default(),
             recovery_busy: Default::default(),
             recovery_active: Default::default(),
@@ -3191,6 +3263,8 @@ impl ClientPage {
             ended_batch: Default::default(),
             lasting,
             lasting_card,
+            quiet_scan: Default::default(),
+            rendered: Default::default(),
         };
         watch_t3_code_settings(&client_page);
         let page_for_add = client_page.clone();
@@ -3396,6 +3470,11 @@ impl ClientPage {
         self.refresh_with(false);
     }
 
+    /// Rescan to keep the page current. When nothing changed, the rows stay.
+    fn refresh_quietly(&self) {
+        self.scan_clients(false, true);
+    }
+
     /// Connect all ended: read the clients again and show its summary from what that
     /// scan finds. A scan already running started before the batch ended, so its rows
     /// can be out of date: the outcome waits for the next scan, which `after_scan` starts.
@@ -3419,9 +3498,18 @@ impl ClientPage {
     }
 
     fn refresh_with(&self, probe: bool) {
+        self.scan_clients(probe, false);
+    }
+
+    fn scan_clients(&self, probe: bool, quiet: bool) {
+        if !quiet {
+            // A running scan may have started quietly; its result must now be shown.
+            self.quiet_scan.set(false);
+        }
         if self.scanning.replace(true) {
             return;
         }
+        self.quiet_scan.set(quiet);
         // This scan starts after the batch ended, so its render shows the summary.
         if let Some(outcome) = self.ended_batch.borrow_mut().take() {
             *self.pending_batch.borrow_mut() = Some(outcome);
@@ -3448,6 +3536,7 @@ impl ClientPage {
                 .append(&skeleton_rows(crate::i18n::msg("Loading AI clients")));
         }
         let page = self.clone();
+        let recovery_gen = self.recovery_generation.get();
         gtk::glib::spawn_future_local(async move {
             let status = if probe {
                 gtk::gio::spawn_blocking(crate::clients::recovery::refresh_status)
@@ -3456,13 +3545,21 @@ impl ClientPage {
             } else {
                 Ok(())
             };
-            let result = gtk::gio::spawn_blocking(state::detect_client_views).await;
+            // Recovery files are read with the scan, off the main thread.
+            let result = gtk::gio::spawn_blocking(|| {
+                state::detect_client_views().map(|snapshot| {
+                    let recoveries = crate::clients::recovery::list();
+                    let fingerprint = client_scan_fingerprint(&snapshot, &recoveries);
+                    (snapshot, recoveries, fingerprint)
+                })
+            })
+            .await;
             page.scanning.set(false);
             page.refresh_button.set_sensitive(true);
             page.import_button.set_sensitive(true);
             match result {
-                Ok(Ok(snapshot)) => {
-                    page.render(snapshot);
+                Ok(Ok((snapshot, recoveries, fingerprint))) => {
+                    page.render_scan(snapshot, recoveries, Some(fingerprint), Some(recovery_gen));
                     if let Err(error) = status {
                         page.show_error(&error);
                     }
@@ -3486,11 +3583,66 @@ impl ClientPage {
         });
     }
 
+    #[cfg(test)]
     fn render(&self, snapshot: state::ClientSnapshot) {
+        self.render_scan(snapshot, crate::clients::recovery::list(), None, None);
+    }
+
+    /// Show a scan. `fingerprint` (from [`client_scan_fingerprint`]) lets a quiet
+    /// scan that found nothing new keep the rows; `None` always rebuilds.
+    fn render_scan(
+        &self,
+        snapshot: state::ClientSnapshot,
+        recoveries: Result<Vec<crate::clients::recovery::ClientRecovery>, String>,
+        fingerprint: Option<u64>,
+        recovery_gen: Option<u64>,
+    ) {
+        let quiet = self.quiet_scan.replace(false);
         self.loaded.set(true);
-        // Listing reads only the recovery files, so it is safe here, and a
-        // fresh list can never be overwritten by an older scan's copy.
-        self.reload_recoveries();
+        let recoveries_stale =
+            recovery_gen.is_some_and(|gen| gen != self.recovery_generation.get());
+        // Relative times and the language are part of what the rows show.
+        let fingerprint = if recoveries_stale {
+            None
+        } else {
+            fingerprint.map(|fingerprint| {
+                use std::hash::{Hash, Hasher};
+                let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                fingerprint.hash(&mut hasher);
+                crate::i18n::language().hash(&mut hasher);
+                for session in &snapshot.sessions {
+                    client_activity_detail(session).hash(&mut hasher);
+                }
+                for client in &snapshot.clients {
+                    client
+                        .claude_profile
+                        .as_ref()
+                        .and_then(|profile| profile.last_used_ms)
+                        .map(client_rows::ago)
+                        .hash(&mut hasher);
+                }
+                hasher.finish()
+            })
+        };
+        let unchanged = quiet
+            && fingerprint.is_some()
+            && self.rendered.get() == fingerprint
+            && self.pending_batch.borrow().is_none()
+            && self.pending_confirmation.borrow().is_none();
+        self.rendered.set(fingerprint);
+        if unchanged {
+            if let Err(error) = &recoveries {
+                self.show_error(error);
+            }
+            self.cancel_feedback_timer();
+            self.feedback.set_visible(false);
+            return;
+        }
+        // A fresh recovery reload while this scan was in flight must not be
+        // overwritten by the worker's older recovery snapshot.
+        if !recoveries_stale {
+            self.apply_recoveries(recoveries);
+        }
         *self.profiles.borrow_mut() = snapshot.profiles;
         let sessions = snapshot.sessions;
         let clients = snapshot.clients;
@@ -3782,6 +3934,7 @@ impl ClientPage {
     /// `error` titles the first-load callout; `cause` goes in the rescan toast.
     fn show_scan_error(&self, error: &str, cause: &str) {
         self.details.back();
+        self.rendered.set(None);
         if self.loaded.get() {
             // A failed rescan must not blow away a working list, matching React.
             let message = crate::i18n::trf("Couldn't refresh: {value1}", &[("value1", cause)]);
@@ -4092,6 +4245,39 @@ pub(super) fn restart_notice(title: &str, text: &str, on_dismiss: impl Fn() + 's
     let frame = skills::IssueFrame::new(&bin, &layout);
     notice.append(&frame);
     notice
+}
+
+/// A hash of everything a client scan shows, computed on the scan's worker.
+/// Detected configs are hashed whole (they are never printed or kept).
+fn client_scan_fingerprint(
+    snapshot: &state::ClientSnapshot,
+    recoveries: &Result<Vec<crate::clients::recovery::ClientRecovery>, String>,
+) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    for client in &snapshot.clients {
+        format!("{client:?}").hash(&mut hasher);
+        if let Some(detected) = &client.detected {
+            serde_json::to_vec(&(&detected.0, &detected.1, &detected.2))
+                .unwrap_or_default()
+                .hash(&mut hasher);
+        }
+    }
+    format!("{:?}", snapshot.profiles).hash(&mut hasher);
+    serde_json::to_vec(&snapshot.sessions)
+        .unwrap_or_default()
+        .hash(&mut hasher);
+    snapshot.sessions_error.hash(&mut hasher);
+    serde_json::to_vec(&snapshot.t3_others)
+        .unwrap_or_default()
+        .hash(&mut hasher);
+    match recoveries {
+        Ok(records) => serde_json::to_vec(records)
+            .unwrap_or_default()
+            .hash(&mut hasher),
+        Err(error) => error.hash(&mut hasher),
+    }
+    hasher.finish()
 }
 
 fn client_activity_detail(client: &serde_json::Value) -> String {
@@ -22039,6 +22225,61 @@ mod tests {
         assert!(!spend_star_prompt(&marker));
         assert!(!spend_star_prompt(&dir.join("missing/marker")));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A quiet rescan (showing Clients, a settings watcher) that reads the same
+    /// keeps the rows; any other scan, or a different read, rebuilds them.
+    #[test]
+    #[ignore = "requires an isolated GTK desktop; run in omabox"]
+    fn quiet_client_scans_keep_unchanged_rows() {
+        adw::init().unwrap();
+        let _data = crate::registry::DataDirTestEnv::new("clients-quiet-scan");
+        crate::i18n::set_language("en").unwrap();
+        let app = adw::Application::builder()
+            .application_id("com.tsout.Toolport.QuietClientScan")
+            .flags(gtk::gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(gtk::gio::Cancellable::NONE).unwrap();
+        let (_, servers, _) = build_content(&app, crate::approval_broker::start_native());
+        let page = ClientPage::new(&app, servers);
+        let snapshot = |sessions_error: bool| state::ClientSnapshot {
+            clients: Vec::new(),
+            profiles: Vec::new(),
+            sessions: Vec::new(),
+            sessions_error,
+            t3_others: Vec::new(),
+        };
+        let render = |quiet: bool, sessions_error: bool| {
+            let read = snapshot(sessions_error);
+            let fingerprint = client_scan_fingerprint(&read, &Ok(Vec::new()));
+            page.quiet_scan.set(quiet);
+            page.render_scan(read, Ok(Vec::new()), Some(fingerprint), None);
+            page.list.first_child().unwrap()
+        };
+        let first = render(true, false);
+        assert_eq!(
+            render(true, false),
+            first,
+            "an unchanged quiet scan keeps the rows"
+        );
+        let explicit = render(false, false);
+        assert_ne!(explicit, first, "an explicit scan rebuilds");
+        assert_ne!(render(true, true), explicit, "a changed read rebuilds");
+        let changed = page.list.first_child().unwrap();
+        *page.pending_confirmation.borrow_mut() = Some("Connected".into());
+        assert_ne!(render(true, true), changed, "a pending message rebuilds");
+    }
+
+    #[test]
+    fn star_prompt_stops_reading_activity_at_the_second_day() {
+        let rows = [
+            serde_json::json!({"ts":86400000,"ok":true}),
+            serde_json::json!({"ts":86400001,"ok":true}),
+            serde_json::json!({"ts":172800000,"ok":true}),
+        ];
+        let rest =
+            std::iter::repeat_with(|| -> serde_json::Value { panic!("read past the second day") });
+        assert!(star_days_reached(rows.into_iter().chain(rest)));
     }
 
     #[test]
