@@ -108,8 +108,9 @@ pub(super) struct SettingsPage {
 struct ShownSettings {
     /// Active UI language when the cached sections were rendered.
     language: Option<String>,
-    /// The access registry, serialized on the worker.
-    access: Option<String>,
+    /// The access registry, converted to canonical sorted JSON on the worker
+    /// so HashMap iteration order cannot trigger spurious rebuilds.
+    access: Option<serde_json::Value>,
     settings: Option<crate::registry_controller::EssentialSettings>,
     restart: Option<Vec<crate::gateway_publish::ClientNeedingRestart>>,
     quarantine: Option<Result<Vec<QuarantinedTool>, String>>,
@@ -2004,6 +2005,7 @@ l10n::bind_dialog_body(&dialog, msg("Unchanged configs return to their original 
                     button.set_sensitive(false);
                     let id = id.clone();
                     let page = page.clone();
+                    let button = button.clone();
                     gtk::glib::spawn_future_local(async move {
                         let result = gtk::gio::spawn_blocking(move || {
                             crate::registry_controller::remove_http_client(&id)
@@ -2017,9 +2019,15 @@ l10n::bind_dialog_body(&dialog, msg("Unchanged configs return to their original 
                                 page.feedback.remove_css_class("error");
                                 page.feedback.add_css_class("success");
                             }
-                            Ok(Err(error)) => page.show_error(&error),
+                            Ok(Err(error)) => {
+                                button.set_sensitive(true);
+                                page.show_error(&error);
+                            }
                             Err(_) => {
-                                page.show_error(&tr("the HTTP client removal stopped unexpectedly"))
+                                button.set_sensitive(true);
+                                page.show_error(&tr(
+                                    "the HTTP client removal stopped unexpectedly",
+                                ));
                             }
                         }
                     });
@@ -2414,7 +2422,7 @@ l10n::bind_dialog_body(&dialog, msg("Unchanged configs return to their original 
         gtk::glib::spawn_future_local(async move {
             let result = gtk::gio::spawn_blocking(move || {
                 let access_registry = crate::registry::load()?;
-                let access_key = serde_json::to_string(&access_registry).ok();
+                let access_key = serde_json::to_value(&access_registry).ok();
                 Ok::<_, String>((
                     crate::registry_controller::essential_settings()?,
                     crate::autostart::is_enabled_linux(NATIVE_AUTOSTART_NAME)?,
@@ -3535,6 +3543,7 @@ fn allowed_row(entry: AllowedTool, page: SettingsPage) -> gtk::Box {
         let key = entry.key.clone();
         let broker = page.broker.clone();
         let page = page.clone();
+        let button = button.clone();
         gtk::glib::spawn_future_local(async move {
             let key_for_write = key.clone();
             let result = gtk::gio::spawn_blocking(move || {
@@ -3552,8 +3561,14 @@ fn allowed_row(entry: AllowedTool, page: SettingsPage) -> gtk::Box {
                     page.feedback.add_css_class("success");
                     page.refresh();
                 }
-                Ok(Err(error)) => page.show_error(&error),
-                Err(_) => page.show_error(&tr("the approval update stopped unexpectedly")),
+                Ok(Err(error)) => {
+                    button.set_sensitive(true);
+                    page.show_error(&error);
+                }
+                Err(_) => {
+                    button.set_sensitive(true);
+                    page.show_error(&tr("the approval update stopped unexpectedly"));
+                }
             }
         });
     });
