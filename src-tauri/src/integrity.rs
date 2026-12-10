@@ -1590,17 +1590,38 @@ fn baselines_stamp() -> Option<ReviewStamp> {
                 && (name.starts_with("tool-pins") || name.starts_with("registry."))
         });
         if input {
+            let path = entry.path();
             files.insert(
-                entry.path(),
-                review_file_stamp(&entry.path(), &entry.metadata().ok()?)?,
+                path.clone(),
+                review_file_stamp(&path, &std::fs::metadata(&path).ok()?)?,
             );
         }
     }
-    if let Some(target) =
-        crate::registry::resolved_path().and_then(|path| std::fs::canonicalize(path).ok())
-    {
-        if let Ok(metadata) = std::fs::metadata(&target) {
-            files.insert(target.clone(), review_file_stamp(&target, &metadata)?);
+    if let Some(resolved) = crate::registry::resolved_path() {
+        if let Some(target) = std::fs::canonicalize(&resolved).ok() {
+            if let Ok(metadata) = std::fs::metadata(&target) {
+                files.insert(target.clone(), review_file_stamp(&target, &metadata)?);
+            }
+        }
+        if let Some(parent) = resolved.parent().filter(|parent| *parent != dir.as_path()) {
+            if let Some(stem) = resolved.file_name().and_then(|n| n.to_str()) {
+                let prefix = format!("{stem}.");
+                if let Ok(entries) = std::fs::read_dir(parent) {
+                    for entry in entries {
+                        let entry = entry.ok()?;
+                        let name = entry.file_name();
+                        if name
+                            .to_str()
+                            .is_some_and(|n| !n.ends_with(".lock") && n.starts_with(&prefix))
+                        {
+                            let path = entry.path();
+                            if let Ok(metadata) = std::fs::metadata(&path) {
+                                files.insert(path.clone(), review_file_stamp(&path, &metadata)?);
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
     Some(ReviewStamp {

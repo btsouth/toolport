@@ -2375,7 +2375,8 @@ fn report_log_stamp(prefixes: &[&str]) -> Option<(std::path::PathBuf, LogStamp)>
         if name.ends_with(".lock") || !prefixes.iter().any(|prefix| name.starts_with(prefix)) {
             continue;
         }
-        let metadata = entry.metadata().ok()?;
+        let path = entry.path();
+        let metadata = std::fs::metadata(&path).ok()?;
         #[cfg(unix)]
         let identity = {
             use std::os::unix::fs::MetadataExt;
@@ -2383,12 +2384,7 @@ fn report_log_stamp(prefixes: &[&str]) -> Option<(std::path::PathBuf, LogStamp)>
         };
         #[cfg(not(unix))]
         let identity = 0;
-        files.push((
-            entry.path(),
-            metadata.len(),
-            metadata.modified().ok(),
-            identity,
-        ));
+        files.push((path, metadata.len(), metadata.modified().ok(), identity));
     }
     files.sort();
     Some((dir, LogStamp(files)))
