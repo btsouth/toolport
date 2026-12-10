@@ -2120,6 +2120,11 @@ export function ActivityView({
     fetchedKey.current = key;
     let alive = true;
     let pending = 4;
+    let anyFailed = false;
+    const markFailed = () => {
+      anyFailed = true;
+      if (fetchedKey.current === key) fetchedKey.current = null;
+    };
     const settled = () => {
       pending -= 1;
     };
@@ -2133,6 +2138,7 @@ export function ActivityView({
       })
       .catch((error: unknown) => {
         if (!alive || generation !== auditGeneration.current) return;
+        markFailed();
         // Tauri rejects with the command's message; an Error carries it in `message`.
         setAuditError(error instanceof Error ? error.message : String(error));
         // Never replace a last-known audit trail with a false empty state.
@@ -2143,7 +2149,11 @@ export function ActivityView({
       .finally(settled);
     getAuditStats()
       .then((s) => alive && setStats(s))
-      .catch(() => alive && setStats(null))
+      .catch(() => {
+        if (!alive) return;
+        markFailed();
+        setStats(null);
+      })
       .finally(settled);
     getSavingsSummary()
       .then((s) => {
@@ -2153,6 +2163,7 @@ export function ActivityView({
       })
       .catch(() => {
         if (!alive) return;
+        markFailed();
         setSavingsLoadStatus((status) =>
           status === "ready" || status === "stale" ? "stale" : "error",
         );
@@ -2177,6 +2188,7 @@ export function ActivityView({
           setSecurity((previous) => (sameSecurityEvents(previous, s) ? previous : s));
           setSecurityLoadStatus("ready");
         } else {
+          markFailed();
           // A failed refresh must preserve prior findings and must never produce
           // the reassuring verified-empty state.
           setSecurityLoadStatus((status) =>
@@ -2187,8 +2199,10 @@ export function ActivityView({
       .finally(settled);
     return () => {
       alive = false;
-      // Hidden before every answer landed: read again on the next show.
-      if (pending > 0 && fetchedKey.current === key) fetchedKey.current = null;
+      // Hidden before every answer landed or any read failed: read again on the next show.
+      if ((pending > 0 || anyFailed) && fetchedKey.current === key) {
+        fetchedKey.current = null;
+      }
     };
   }, [liveKey, reloadTick, windowVisible, liveTick, baselineWaitOver]);
 

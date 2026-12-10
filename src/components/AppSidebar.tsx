@@ -508,10 +508,10 @@ export const AppSidebar = memo(function AppSidebar({
     if (!visible) return;
     let alive = true;
     const load = () => {
-      savingsLoadedAt.current = Date.now();
       getSavingsSummary()
         .then((s) => {
           if (!alive) return;
+          savingsLoadedAt.current = Date.now();
           setSavings(s);
           setSavingsStale(false);
         })

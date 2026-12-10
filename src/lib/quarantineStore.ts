@@ -43,6 +43,27 @@ function publish(next: QuarantineSnapshot) {
   for (const l of listeners) l();
 }
 
+function sameQuarantineList(
+  prev: QuarantinedTool[] | null,
+  next: QuarantinedTool[],
+): boolean {
+  if (prev === null || prev.length !== next.length) return false;
+  for (let i = 0; i < prev.length; i += 1) {
+    const a = prev[i];
+    const b = next[i];
+    if (
+      a.profile !== b.profile ||
+      a.tool !== b.tool ||
+      a.ts !== b.ts ||
+      a.record_id !== b.record_id ||
+      a.reason !== b.reason
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
 /** Read the quarantine list now and publish it. Resolves with the list on success
  * (even if a newer request superseded it) and `undefined` on failure. */
 export async function refreshQuarantine(): Promise<QuarantinedTool[] | undefined> {
@@ -50,7 +71,9 @@ export async function refreshQuarantine(): Promise<QuarantinedTool[] | undefined
   lastStartedAt = Date.now();
   try {
     const list = await listQuarantined();
-    if (id === reqId) publish({ list, stale: false });
+    if (id === reqId && (snapshot.stale || !sameQuarantineList(snapshot.list, list))) {
+      publish({ list, stale: false });
+    }
     return list;
   } catch {
     // A failed poll must not read as a confirmed zero, and must not erase a
