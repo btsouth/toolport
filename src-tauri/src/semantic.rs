@@ -117,13 +117,18 @@ fn current<'a>(slot: &'a mut Option<Loaded>, path: &Path) -> &'a mut HashMap<Str
         .as_ref()
         .is_some_and(|loaded| loaded.path == path && loaded.stamp == now && now.is_some());
     if !fresh {
-        let vectors = std::fs::read_to_string(path)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default();
+        let (vectors, loaded_stamp) = match std::fs::read_to_string(path) {
+            Ok(text) => match serde_json::from_str(&text) {
+                Ok(vectors) => (vectors, now),
+                Err(_) => (HashMap::new(), now),
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (HashMap::new(), None),
+            // A transient read error must not stamp an empty map as fresh for this file.
+            Err(_) => (HashMap::new(), None),
+        };
         *slot = Some(Loaded {
             path: path.to_path_buf(),
-            stamp: now,
+            stamp: loaded_stamp,
             vectors,
         });
     }

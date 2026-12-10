@@ -22867,9 +22867,26 @@ fn run_http_proxy_listeners(
                     };
                     let state = Arc::clone(&state);
                     let active = Arc::clone(&active);
-                    std::thread::spawn(move || {
+                    let Ok(mut client_for_err) = client.try_clone() else {
+                        write_ingress_response(
+                            &mut client,
+                            503,
+                            "Service Unavailable",
+                            "gateway busy; retry later",
+                        );
+                        continue;
+                    };
+                    if let Err(error) = std::thread::Builder::new().spawn(move || {
                         proxy_public_http_connection(client, &state, pending, &active)
-                    });
+                    }) {
+                        glog(&format!("HTTP proxy worker spawn failed: {error}"));
+                        write_ingress_response(
+                            &mut client_for_err,
+                            503,
+                            "Service Unavailable",
+                            "gateway busy; retry later",
+                        );
+                    }
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
                 Err(error) => {

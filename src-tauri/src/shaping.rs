@@ -102,9 +102,10 @@ pub fn budget() -> (usize, Option<String>) {
 }
 
 /// A text body's JSON as queries read it (parsed, Toolport voice neutralized and
-/// secrets redacted), worked out by the first query that needs it and shared by the
-/// later ones. The inner `None` records a body that is not JSON.
-type ParsedBody = Arc<OnceLock<Option<Arc<Value>>>>;
+/// secrets redacted), paired with the secret-redaction generation it was scrubbed
+/// under so newly learned secrets invalidate older parses. The inner `None` records
+/// a body that is not JSON.
+type ParsedBody = Arc<std::sync::RwLock<Option<(u64, Option<Arc<Value>>)>>>;
 
 struct Cached {
     server: Option<String>,
@@ -1511,18 +1512,29 @@ fn parsed_body(
     parsed: &ParsedBody,
     base_size: usize,
 ) -> Option<Arc<Value>> {
-    if let Some(done) = parsed.get() {
-        return done.clone();
+    let current_gen = crate::secret_redact::generation();
+    if let Some((gen, done)) = parsed.read().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        if *gen == current_gen {
+            return done.clone();
+        }
     }
     let value = parse_query_body(body).map(Arc::new);
     let cost = value.as_deref().map(shared_value_size).unwrap_or(0);
     let mut store = cache().lock().unwrap_or_else(|e| e.into_inner());
     match store.peek(cursor, |c| Arc::ptr_eq(&c.parsed, parsed)) {
         Some(true) => {
-            if store.weight(|c| c.size) + cost <= MAX_CACHE_BYTES
-                && parsed.set(value.clone()).is_ok()
-            {
-                store.with(cursor, |c| c.size += cost);
+            let mut slot = parsed.write().unwrap_or_else(|e| e.into_inner());
+            let prev_cost = slot
+                .as_ref()
+                .and_then(|(_, v)| v.as_deref().map(shared_value_size))
+                .unwrap_or(0);
+            let total_without_prev = store.weight(|c| c.size).saturating_sub(prev_cost);
+            if total_without_prev.saturating_add(cost) <= MAX_CACHE_BYTES {
+                *slot = Some((current_gen, value.clone()));
+                drop(slot);
+                store.with(cursor, |c| {
+                    c.size = c.size.saturating_sub(prev_cost).saturating_add(cost);
+                });
             }
         }
         // Another entry under this cursor: leave it alone.
@@ -1532,7 +1544,8 @@ fn parsed_body(
         None => {
             drop(store);
             if base_size.saturating_add(cost) <= MAX_CACHE_BYTES {
-                let _ = parsed.set(value.clone());
+                let mut slot = parsed.write().unwrap_or_else(|e| e.into_inner());
+                *slot = Some((current_gen, value.clone()));
             }
         }
     }
@@ -3494,10 +3507,16 @@ mod spill {
             let _ = std::fs::remove_dir_all(&root);
         }
 
+        fn test_key() -> [u8; 32] {
+            let mut key = [0u8; 32];
+            getrandom::getrandom(&mut key).expect("random test key");
+            key
+        }
+
         #[test]
         fn a_decoded_spill_is_reused_only_while_its_entry_lives_for_its_owner() {
             let root = case_root("decoded");
-            let mut state = State::new(Some(root.clone()), Some([7; 32]));
+            let mut state = State::new(Some(root.clone()), Some(test_key()));
             let secs = Duration::from_secs;
             super::super::set_lifetimes_for_tests(Some((secs(600), secs(1_000))));
             let stored = Instant::now();
@@ -3527,7 +3546,7 @@ mod spill {
         #[test]
         fn a_decoded_spill_goes_with_its_entry() {
             let root = case_root("decoded-expiry");
-            let mut state = State::new(Some(root.clone()), Some([7; 32]));
+            let mut state = State::new(Some(root.clone()), Some(test_key()));
             let secs = Duration::from_secs;
             super::super::set_lifetimes_for_tests(Some((secs(30), secs(1_000))));
             let stored = Instant::now();
@@ -3540,7 +3559,7 @@ mod spill {
             let dropped = state.decoded.is_none();
             super::super::set_lifetimes_for_tests(None);
             // A dropped entry takes its copy along.
-            let mut state = State::new(Some(root.clone()), Some([7; 32]));
+            let mut state = State::new(Some(root.clone()), Some(test_key()));
             assert!(state.keep("r3", &entry("body"), Instant::now()).is_ok());
             assert!(state.load("r3", None).is_some());
             assert!(state.decoded.is_some());
@@ -5405,7 +5424,12 @@ mod tests {
         // While in memory, its size counts the kept parse exactly.
         let store = cache().lock().unwrap_or_else(|e| e.into_inner());
         if let Some(entry) = store.get(&cursor) {
-            let parsed = entry.parsed.get().cloned().flatten();
+            let parsed = entry
+                .parsed
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .and_then(|(_, v)| v.clone());
             assert_eq!(
                 entry.size,
                 retained_size(&entry.body, None) + parsed.as_deref().map_or(0, shared_value_size)
@@ -5452,7 +5476,7 @@ mod tests {
         // A cell no stored entry holds is filled without touching any entry's size.
         let orphan = ParsedBody::default();
         assert!(parsed_body(&next_cursor(), "not json", &orphan, 0).is_none());
-        assert_eq!(orphan.get(), Some(&None));
+        assert!(matches!(orphan.read().unwrap().as_ref(), Some((_, None))));
     }
 
     #[test]
