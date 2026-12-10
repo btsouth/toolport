@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { render, screen, act, fireEvent } from "@testing-library/react";
-import { PendingApprovals } from "./PendingApprovals";
+import { APPROVALS_POLL_MS, PendingApprovals } from "./PendingApprovals";
 import type { PendingApproval } from "@/lib/types";
 import { toastError } from "@/lib/toast";
 
@@ -15,6 +15,9 @@ vi.mock("@/lib/api", () => ({
 vi.mock("@tauri-apps/api/event", () => ({
   listen: vi.fn(() => Promise.resolve(() => {})),
 }));
+
+let windowVisible = true;
+vi.mock("@/lib/windowVisible", () => ({ useWindowVisible: () => windowVisible }));
 
 vi.mock("@/lib/openUrl", () => ({ openExternal: vi.fn() }));
 vi.mock("@/lib/toast", () => ({ toastError: vi.fn() }));
@@ -47,6 +50,7 @@ const release = approval({
 });
 
 beforeEach(() => {
+  windowVisible = true;
   listPendingApprovals.mockResolvedValue([]);
 });
 
@@ -150,7 +154,7 @@ describe("PendingApprovals refresh ordering", () => {
         fireEvent.click(screen.getByRole("button", { name: /^Deny$/ }));
       });
       await act(async () => {
-        vi.advanceTimersByTime(2000);
+        vi.advanceTimersByTime(APPROVALS_POLL_MS);
       });
       expect(listPendingApprovals).toHaveBeenCalledTimes(3);
       await act(async () => settleDecision([]));
@@ -191,7 +195,7 @@ describe("PendingApprovals refresh ordering", () => {
   });
 
   it("discards a stale list that lands after a newer one", async () => {
-    // The mount refresh is still in flight when the 2s poll starts a newer one, so the
+    // The mount refresh is still in flight when the backstop poll starts a newer one, so the
     // older response can land last. Writing it would resurrect a row the newer list had
     // already dropped (or hide one that just arrived).
     vi.useFakeTimers();
@@ -205,7 +209,7 @@ describe("PendingApprovals refresh ordering", () => {
       render(<PendingApprovals />);
       await act(async () => {});
       await act(async () => {
-        vi.advanceTimersByTime(2000);
+        vi.advanceTimersByTime(APPROVALS_POLL_MS);
       });
 
       settleFresh([approval({ id: "fresh", tool: "mailer__send" })]);
@@ -378,4 +382,30 @@ it("omits a redundant report and limits long reports with a full tooltip", async
   const report = screen.getByText(/Reports itself as:/);
   expect(report).toHaveAttribute("title", label);
   expect(report.textContent).toBe(`Reports itself as: ${"界".repeat(59)}…`);
+});
+
+it("does not poll while the window is hidden and reads the queue when it is shown", async () => {
+  vi.useFakeTimers();
+  try {
+    windowVisible = false;
+    const view = render(<PendingApprovals />);
+    await act(async () => {});
+    await act(async () => {
+      vi.advanceTimersByTime(APPROVALS_POLL_MS * 5);
+    });
+    expect(listPendingApprovals).not.toHaveBeenCalled();
+
+    listPendingApprovals.mockResolvedValue([approval()]);
+    windowVisible = true;
+    view.rerender(<PendingApprovals />);
+    await act(async () => {});
+    expect(listPendingApprovals).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole("alertdialog")).toBeInTheDocument();
+    await act(async () => {
+      vi.advanceTimersByTime(APPROVALS_POLL_MS);
+    });
+    expect(listPendingApprovals).toHaveBeenCalledTimes(2);
+  } finally {
+    vi.useRealTimers();
+  }
 });

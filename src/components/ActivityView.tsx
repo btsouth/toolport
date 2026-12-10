@@ -143,6 +143,23 @@ function eventBadge(e: SecurityEvent): { label: string; cls: string } {
   return { label: tr("new tool"), cls: "bg-owned/15 text-owned" };
 }
 
+/** How long the first panel read waits for a revision baseline before starting. */
+const FIRST_BASELINE_WAIT_MS = 250;
+
+/**
+ * Whether a refresh returned the same security events, so an unchanged list keeps its
+ * identity and the derived views do not recompute. Length and the newest and oldest
+ * entries settle most real changes without serializing up to 2,000 events.
+ */
+function sameSecurityEvents(a: SecurityEvent[], b: SecurityEvent[]): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  if (a.length === 0) return true;
+  const last = a.length - 1;
+  if (a[0].ts !== b[0].ts || a[last].ts !== b[last].ts) return false;
+  return JSON.stringify(a) === JSON.stringify(b);
+}
+
 const SECURITY_DISMISSED_KEY = "toolport.security.dismissed";
 const SECURITY_DISMISSED_KEY_LEGACY = "conduit.security.dismissed";
 
@@ -1999,10 +2016,14 @@ export function ActivityView({
   const [liveTick, setLiveTick] = useState(0);
   const [revisionUnavailable, setRevisionUnavailable] = useState(false);
   const revisionChecking = useRef(false);
+  // The last revision seen, kept across hide and show: coming back to an unchanged
+  // store must only cost this check, never a full reread of every panel.
+  const lastRevision = useRef<string | undefined>(undefined);
+  // Set once the first panel read may start without a revision baseline (see below).
+  const [baselineWaitOver, setBaselineWaitOver] = useState(false);
   useEffect(() => {
     if (!windowVisible) return;
     let alive = true;
-    let previous: string | undefined;
     async function checkRevision() {
       if (revisionChecking.current) return;
       revisionChecking.current = true;
@@ -2010,10 +2031,11 @@ export function ActivityView({
         const revision = await getActivityRevision();
         if (!alive) return;
         setRevisionUnavailable(false);
-        // Initial panel reads can precede a delayed digest. Reconcile once after
-        // the first successful baseline, then leave genuinely idle rows alone.
-        if (previous !== revision) setLiveTick((t) => t + 1);
-        previous = revision;
+        // The first baseline always ticks once: it either starts the first read or
+        // reconciles one that started before a delayed digest. After that only a
+        // real change rereads, including across hide and show.
+        if (lastRevision.current !== revision) setLiveTick((t) => t + 1);
+        lastRevision.current = revision;
       } catch {
         // Let panel readers surface an unreadable store rather than masking it
         // with a successful old revision.
@@ -2033,6 +2055,15 @@ export function ActivityView({
       void releaseActivityRevision().catch(() => {});
     };
   }, [windowVisible]);
+  // Normally the first read waits for the first baseline, so changes after the
+  // baseline are always caught and the page is read once. A slow first digest must
+  // not hold the page empty, so after a short wait the read starts anyway and the
+  // baseline then reconciles it.
+  useEffect(() => {
+    if (!windowVisible || baselineWaitOver || liveTick > 0) return;
+    const id = setTimeout(() => setBaselineWaitOver(true), FIRST_BASELINE_WAIT_MS);
+    return () => clearTimeout(id);
+  }, [windowVisible, baselineWaitOver, liveTick]);
   const [liveHealth, setLiveHealth] = useState<Pick<
     AuditStats,
     "telemetry" | "gatewayNotes"
@@ -2080,9 +2111,18 @@ export function ActivityView({
   // only increase, so the sum always changes when either does (no collisions).
   const liveKey = refreshKey + liveTick;
 
+  // What the panels last started reading, so a show with nothing new reads nothing.
+  const fetchedKey = useRef<string | null>(null);
   useEffect(() => {
-    if (!windowVisible) return;
+    if (!windowVisible || (liveTick === 0 && !baselineWaitOver)) return;
+    const key = `${liveKey}:${reloadTick}`;
+    if (fetchedKey.current === key) return;
+    fetchedKey.current = key;
     let alive = true;
+    let pending = 4;
+    const settled = () => {
+      pending -= 1;
+    };
     const generation = auditGeneration.current;
     getAuditLog(200)
       .then((e) => {
@@ -2099,10 +2139,12 @@ export function ActivityView({
         setAuditLoadStatus((status) =>
           status === "ready" || status === "stale" ? "stale" : "error",
         );
-      });
+      })
+      .finally(settled);
     getAuditStats()
       .then((s) => alive && setStats(s))
-      .catch(() => alive && setStats(null));
+      .catch(() => alive && setStats(null))
+      .finally(settled);
     getSavingsSummary()
       .then((s) => {
         if (!alive) return;
@@ -2114,12 +2156,13 @@ export function ActivityView({
         setSavingsLoadStatus((status) =>
           status === "ready" || status === "stale" ? "stale" : "error",
         );
-      });
+      })
+      .finally(settled);
     // Safety and security events land in one render: the Off card hides when a
     // tool is held, so it must never pair fresh events with an older Safety
     // answer. Rust decides from the registry on disk; any failure keeps reviews on.
-    void Promise.allSettled([getActivitySafety(), getSecurityEvents(2000)]).then(
-      ([safetyResult, eventsResult]) => {
+    void Promise.allSettled([getActivitySafety(), getSecurityEvents(2000)])
+      .then(([safetyResult, eventsResult]) => {
         if (!alive) return;
         const answer = safetyResult.status === "fulfilled" ? safetyResult.value : null;
         setSafety({
@@ -2131,9 +2174,7 @@ export function ActivityView({
         });
         if (eventsResult.status === "fulfilled") {
           const s = eventsResult.value;
-          setSecurity((previous) =>
-            JSON.stringify(previous) === JSON.stringify(s) ? previous : s,
-          );
+          setSecurity((previous) => (sameSecurityEvents(previous, s) ? previous : s));
           setSecurityLoadStatus("ready");
         } else {
           // A failed refresh must preserve prior findings and must never produce
@@ -2142,12 +2183,14 @@ export function ActivityView({
             status === "ready" || status === "stale" ? "stale" : "error",
           );
         }
-      },
-    );
+      })
+      .finally(settled);
     return () => {
       alive = false;
+      // Hidden before every answer landed: read again on the next show.
+      if (pending > 0 && fetchedKey.current === key) fetchedKey.current = null;
     };
-  }, [liveKey, reloadTick, windowVisible]);
+  }, [liveKey, reloadTick, windowVisible, liveTick, baselineWaitOver]);
 
   // Export the full retained audit log in the format picked from the Export menu;
   // the save dialog offers that format only. CSV is formula-injection-safe in the

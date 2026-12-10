@@ -3,6 +3,7 @@ import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { QuarantineAlert } from "./QuarantineAlert";
 import type { QuarantinedTool } from "@/lib/api";
+import { resetQuarantineStoreForTests } from "@/lib/quarantineStore";
 
 const listQuarantined = vi.fn();
 const releaseQuarantine = vi.fn();
@@ -15,6 +16,8 @@ vi.mock("@/lib/api", () => ({
   releaseQuarantine: (...a: unknown[]) => releaseQuarantine(...a),
   releaseAllQuarantine: (...a: unknown[]) => releaseAllQuarantine(...a),
 }));
+// The window counts as on screen; windowVisible.test.ts covers the signal itself.
+vi.mock("@/lib/windowVisible", () => ({ useWindowVisible: () => true }));
 vi.mock("@/lib/toast", () => ({ toastError: (...a: unknown[]) => toastError(...a) }));
 vi.mock("sonner", () => ({
   toast: { success: (...a: unknown[]) => toastSuccess(...a) },
@@ -42,6 +45,7 @@ function tool(over: Partial<QuarantinedTool> = {}): QuarantinedTool {
 }
 
 beforeEach(() => {
+  resetQuarantineStoreForTests();
   listQuarantined.mockReset();
   releaseQuarantine.mockReset();
   releaseAllQuarantine.mockReset();

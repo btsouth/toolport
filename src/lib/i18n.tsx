@@ -173,6 +173,10 @@ async function applyLanguage(
 export async function initializeLanguage(): Promise<void> {
   const request = ++generation;
   const cached = readLanguage();
+  // Start the cached language's dictionary while the saved setting is read, so a
+  // non-English first paint waits for the slower of the two, not both in turn. If the
+  // saved setting differs, its own dictionary loads below; this one stays cached.
+  void loadMessages(cached === "system" ? systemLocale() : cached).catch(() => {});
   const response = Promise.resolve()
     .then(getUiLanguage)
     .then((saved) => {

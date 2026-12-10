@@ -5,6 +5,7 @@ import { isPersonalSync } from "@/lib/personalSync";
 import { invoke } from "@tauri-apps/api/core";
 import {
   lazy,
+  memo,
   Suspense,
   useEffect,
   useCallback,
@@ -34,7 +35,7 @@ import { Switch } from "@/components/ui/switch";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { LazySecretsDialog as SecretsDialog } from "@/components/LazySecretsDialog";
 import { LazyServerDialog as ServerDialog } from "@/components/LazyServerDialog";
-import { LaunchSetupDialog } from "@/components/LaunchSetupDialog";
+import { LazyLaunchSetupDialog as LaunchSetupDialog } from "@/components/LazyDialogs";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
 import { ServerLogo } from "@/components/ServerLogo";
 import {
@@ -60,15 +61,16 @@ const ServerToolsPanel = lazy(() =>
 interface Props {
   openTools?: boolean;
   detail?: boolean;
-  onOpen?: (tab: "overview" | "tools") => void;
+  /** Keyed by server id so one stable callback serves every row (rows are memoized). */
+  onOpen?: (serverId: string, tab: "overview" | "tools") => void;
   server: ServerEntry;
   registry: Registry | null;
   enabled: boolean;
   busy?: boolean;
   health?: ProbeResult;
-  onToggle: (enabled: boolean) => void;
+  onToggle: (serverId: string, enabled: boolean) => void;
   onSwitchRef?: (id: string, node: HTMLButtonElement | null) => void;
-  onRemove: () => void;
+  onRemove: (serverId: string, name: string) => void;
   onRegistryChange: (registry: Registry) => void;
   /** Re-run the health probe (e.g. after authenticating). */
   onReprobe?: () => void;
@@ -126,7 +128,7 @@ const SEGMENT =
 const ACTION =
   "inline-flex items-center gap-1.5 rounded-md px-2 py-1 text-xs text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring";
 
-export function RegistryServerRow({
+export const RegistryServerRow = memo(function RegistryServerRow({
   registry,
   server,
   enabled,
@@ -258,7 +260,7 @@ export function RegistryServerRow({
   >(null);
   const closeDialog = () => setDialog(null);
   const editable = !isTeam && ["stdio", "http", "sse"].includes(server.transport);
-  const open = () => (onOpen ? onOpen("overview") : setExpanded((v) => !v));
+  const open = () => (onOpen ? onOpen(server.id, "overview") : setExpanded((v) => !v));
 
   // Test connection: the GTK row menu's check of the saved server, with its messages.
   async function testConnection() {
@@ -452,7 +454,7 @@ export function RegistryServerRow({
                   className={ACTION}
                   onClick={(e) => {
                     stop(e);
-                    if (onOpen && !detail) onOpen("overview");
+                    if (onOpen && !detail) onOpen(server.id, "overview");
                     else {
                       setExpanded(true);
                       setDetailTab("overview");
@@ -473,7 +475,7 @@ export function RegistryServerRow({
               aria-disabled={busy || undefined}
               data-disabled={busy ? "" : undefined}
               onCheckedChange={(next) => {
-                if (!busy) onToggle(next);
+                if (!busy) onToggle(server.id, next);
               }}
               // Names what the switch does now, as the GTK switch does.
               aria-label={
@@ -509,7 +511,9 @@ export function RegistryServerRow({
                   {t("Test connection")}
                 </DropdownMenuItem>
                 <DropdownMenuItem
-                  onSelect={() => (onOpen ? onOpen("tools") : setExpanded(true))}
+                  onSelect={() =>
+                    onOpen ? onOpen(server.id, "tools") : setExpanded(true)
+                  }
                 >
                   {t("Server details and tools")}
                 </DropdownMenuItem>
@@ -601,7 +605,7 @@ export function RegistryServerRow({
           }
           confirmLabel={translate("Remove")}
           destructive
-          onConfirm={onRemove}
+          onConfirm={() => onRemove(server.id, server.name)}
         />
       )}
 
@@ -856,7 +860,7 @@ export function RegistryServerRow({
                       }
                       confirmLabel={translate("Remove")}
                       destructive
-                      onConfirm={onRemove}
+                      onConfirm={() => onRemove(server.id, server.name)}
                     />
                   </>
                 )}
@@ -867,7 +871,7 @@ export function RegistryServerRow({
       )}
     </div>
   );
-}
+});
 
 function StatusLabel({
   status,

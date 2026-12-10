@@ -406,3 +406,33 @@ describe("pushed detail navigation", () => {
     },
   );
 });
+
+describe("Clients tab rescans", () => {
+  const fullScans = () =>
+    detectClients.mock.calls.filter(([inspect]) => inspect === true);
+
+  it("reuses a moment-old inspect, but rescans once the registry changed", async () => {
+    const user = userEvent.setup();
+    const enabled = registryWithServer();
+    enabled.profiles[0].enabledServerIds = ["files"];
+    setServerEnabled.mockResolvedValue(enabled);
+    render(<App />);
+    await screen.findByRole("button", { name: "Show Files details" });
+
+    await user.click(screen.getByRole("button", { name: "Clients" }));
+    await waitFor(() => expect(fullScans()).toHaveLength(1));
+    await user.click(screen.getByRole("button", { name: "Servers" }));
+    await user.click(screen.getByRole("button", { name: "Clients" }));
+    await act(async () => {});
+    expect(fullScans()).toHaveLength(1);
+
+    // A change made elsewhere can change what each client needs, so look again.
+    await user.click(screen.getByRole("button", { name: "Servers" }));
+    await user.click(
+      await screen.findByRole("switch", { name: /^(Enable|Disable) Files$/ }),
+    );
+    await waitFor(() => expect(setServerEnabled).toHaveBeenCalled());
+    await user.click(screen.getByRole("button", { name: "Clients" }));
+    await waitFor(() => expect(fullScans()).toHaveLength(2));
+  });
+});

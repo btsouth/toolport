@@ -15,10 +15,15 @@ import {
 import { toastError } from "@/lib/toast";
 import { hostedClientName, hostThreadChip } from "@/lib/hostAttribution";
 import { HostThreadChip } from "@/components/HostThreadChip";
+import { useWindowVisible } from "@/lib/windowVisible";
 
 /** Fail-closed window (must match approval::DEFAULT_TIMEOUT_SECS on the gateway). A
  * pending call that isn't decided within this is auto-denied, so we show a countdown. */
 const TIMEOUT_MS = 120_000;
+
+/** Backstop poll while the window is on screen. The `approval-pending` and
+ * `approval-resolved` events refresh at once, so this only covers a missed event. */
+export const APPROVALS_POLL_MS = 12_000;
 
 type Reason = PendingApproval["reason"];
 
@@ -87,6 +92,10 @@ export function PendingApprovals({
   // outstanding requests so a slow IPC call is not starved by every newer poll.
   const reqId = useRef(0);
   const appliedId = useRef(0);
+  // The last applied queue, serialized, so an idle poll returning the same queue does
+  // not re-render every row.
+  const appliedList = useRef("[]");
+  const visible = useWindowVisible();
 
   const refresh = useCallback(async () => {
     const id = ++reqId.current;
@@ -95,7 +104,11 @@ export function PendingApprovals({
       // A response older than the last applied list must not write.
       if (id <= appliedId.current) return;
       appliedId.current = id;
-      setPending(list);
+      const serialized = JSON.stringify(list);
+      if (serialized !== appliedList.current) {
+        appliedList.current = serialized;
+        setPending(list);
+      }
       // Prune resolving ids the backend has confirmed gone (authoritative removal).
       setResolving((s) => {
         const ids = new Set(list.map((p) => p.id));
@@ -107,19 +120,26 @@ export function PendingApprovals({
     }
   }, []);
 
+  // The gateway's events refresh at once whether or not the window is on screen.
   useEffect(() => {
-    // eslint-disable-next-line react-hooks/set-state-in-effect -- Start the initial broker poll on mount.
-    void refresh();
-    const poll = setInterval(() => void refresh(), 2000);
     const unlisten = Promise.all([
       listen("approval-pending", () => void refresh()),
       listen("approval-resolved", () => void refresh()),
     ]);
     return () => {
-      clearInterval(poll);
       void unlisten.then((fns) => fns.forEach((f) => f()));
     };
   }, [refresh]);
+
+  // Read the queue whenever the window comes on screen (launch, tray reveal, focus),
+  // then keep a slow backstop poll only while it stays there.
+  useEffect(() => {
+    if (!visible) return;
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- Read the broker queue when the window is shown.
+    void refresh();
+    const poll = setInterval(() => void refresh(), APPROVALS_POLL_MS);
+    return () => clearInterval(poll);
+  }, [refresh, visible]);
 
   useEffect(() => {
     onCountChange?.(pending.length);

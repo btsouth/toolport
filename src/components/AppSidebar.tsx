@@ -1,7 +1,7 @@
 import { translate, translate as t, useI18n, msg, type SourceMessage } from "@/lib/i18n";
 import { SETTINGS_PAGES, type SettingsSubpage } from "@/lib/settingsPages";
 import { isPersonalSync } from "@/lib/personalSync";
-import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
+import { lazy, memo, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import {
   Shield,
@@ -36,12 +36,7 @@ import { toast } from "sonner";
 import { toastError } from "@/lib/toast";
 import type { Update } from "@tauri-apps/plugin-updater";
 import { type Registry, type SavingsSummary, type View } from "@/lib/types";
-import {
-  gatherDiagnostics,
-  getSavingsSummary,
-  listQuarantined,
-  openDataDir,
-} from "@/lib/api";
+import { gatherDiagnostics, getSavingsSummary, openDataDir } from "@/lib/api";
 import { fmtTokens } from "@/lib/utils";
 import {
   checkForUpdate,
@@ -54,6 +49,8 @@ import {
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { navItemTitle } from "@/lib/shortcuts";
+import { useQuarantine } from "@/lib/quarantineStore";
+import { useWindowVisible } from "@/lib/windowVisible";
 
 const ShareDialog = lazy(() =>
   import("@/components/ShareDialog").then((m) => ({ default: m.ShareDialog })),
@@ -64,6 +61,9 @@ const FOCUS_RING =
 const NAV_ITEM = `flex w-full items-center gap-2.5 rounded-md px-2.5 py-2 text-left text-sm transition-colors hover:bg-accent ${FOCUS_RING}`;
 const HELP_ITEM = `flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-sm hover:bg-accent ${FOCUS_RING}`;
 const UPDATE_CHECK_INTERVAL_MS = 24 * 60 * 60 * 1000;
+const SAVINGS_POLL_MS = 60_000;
+/** The badge is a persistent indicator, slower than the alert card's own cadence. */
+const QUARANTINE_POLL_MS = 10_000;
 
 function updateProgressLabel(progress: UpdateProgress | null): string {
   if (!progress) return t("Preparing update…");
@@ -471,7 +471,7 @@ interface Props {
   onShortcuts: () => void;
 }
 
-export function AppSidebar({
+export const AppSidebar = memo(function AppSidebar({
   settingsPage = "general",
   onSettingsPageChange,
   pendingCount = 0,
@@ -485,21 +485,30 @@ export function AppSidebar({
   const { t } = useI18n();
   const [savings, setSavings] = useState<SavingsSummary | null>(null);
   const [savingsStale, setSavingsStale] = useState(false);
+  const visible = useWindowVisible();
+  // Keep a blocked-tool count on the Settings row, so the state stays discoverable after
+  // the QuarantineAlert card is dismissed (SOU-293). It reads the poll the card already
+  // runs (`quarantineStore`) instead of a second timer of its own.
   // `null` means "no confirmed count": the first poll hasn't answered yet. It
   // must render distinctly from a confirmed zero so a gateway that never
   // answered never reads as "all clear" (#741).
-  const [quarantinedCount, setQuarantinedCount] = useState<number | null>(null);
   // A failed poll keeps the last confirmed count and flags it stale instead of
   // dropping back to `null`, so one transient blip never erases a real number.
   // Before the first poll answers (`null`, not stale) no badge renders at all —
   // the "?" glyph and its "Could not reach the gateway" tooltip must only appear
   // once a poll has actually failed, not on every app start (#742).
-  const [quarantineStale, setQuarantineStale] = useState(false);
+  const quarantine = useQuarantine(QUARANTINE_POLL_MS, visible);
+  const quarantinedCount = quarantine.list?.length ?? null;
+  const quarantineStale = quarantine.stale;
   // Surface the running catalog estimate in the sidebar so the headline number isn't
-  // hidden one click away in Activity. Refresh on a light interval as calls flow.
+  // hidden one click away in Activity. Refresh on a light interval as calls flow, only
+  // while the window is on screen; coming back reads it again once it is due.
+  const savingsLoadedAt = useRef(0);
   useEffect(() => {
+    if (!visible) return;
     let alive = true;
-    const load = () =>
+    const load = () => {
+      savingsLoadedAt.current = Date.now();
       getSavingsSummary()
         .then((s) => {
           if (!alive) return;
@@ -507,47 +516,21 @@ export function AppSidebar({
           setSavingsStale(false);
         })
         .catch(() => alive && setSavingsStale(true));
-    load();
-    const id = setInterval(load, 60_000);
+    };
+    let id: ReturnType<typeof setInterval> | undefined;
+    const start = () => {
+      load();
+      id = setInterval(load, SAVINGS_POLL_MS);
+    };
+    const due = SAVINGS_POLL_MS - (Date.now() - savingsLoadedAt.current);
+    const first = due > 0 ? setTimeout(start, due) : undefined;
+    if (first === undefined) start();
     return () => {
       alive = false;
-      clearInterval(id);
+      clearTimeout(first);
+      if (id !== undefined) clearInterval(id);
     };
-  }, []);
-
-  // Keep a blocked-tool count on the Settings row, so the state stays discoverable after
-  // the QuarantineAlert card is dismissed (SOU-293). Slower than the card's own poll:
-  // this is a persistent indicator, not the thing that has to catch your eye.
-  useEffect(() => {
-    let alive = true;
-    // Monotonic request id alongside `alive`: that flag only covers unmount, so a slow
-    // response could still land after a newer one and pin the badge to a stale count
-    // until the next tick. Only the newest request may write.
-    let latest = 0;
-    const load = () => {
-      const id = ++latest;
-      return listQuarantined()
-        .then((q) => {
-          if (alive && id === latest) {
-            setQuarantinedCount(q.length);
-            setQuarantineStale(false);
-          }
-        })
-        .catch(() => {
-          // A failed poll must not read as a confirmed zero, but it must not
-          // erase a confirmed count either: keep the last answer and mark it
-          // stale so the badge never claims "all clear" and never loses a
-          // real number over one blip (#741, #742).
-          if (alive && id === latest) setQuarantineStale(true);
-        });
-    };
-    load();
-    const id = setInterval(load, 10_000);
-    return () => {
-      alive = false;
-      clearInterval(id);
-    };
-  }, []);
+  }, [visible]);
 
   // One sidebar nav row. The active row gets the accent background, a foreground
   // icon (not muted), and aria-current so screen readers announce the selection.
@@ -717,4 +700,4 @@ export function AppSidebar({
       />
     </aside>
   );
-}
+});
