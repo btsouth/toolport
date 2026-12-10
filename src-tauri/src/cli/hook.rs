@@ -523,14 +523,21 @@ fn parse_agent(value: Option<&str>) -> Result<Option<Agent>, CliError> {
     }
 }
 
+/// How long `hook check` waits for a store lock before reading on without it.
+const HOOK_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(250);
+
 pub fn command(ctx: &Ctx, args: &Args) -> Result<i32, CliError> {
     let action = args.positionals[0].as_str();
     let agent = parse_agent(args.value("agent"))?;
     match action {
         "check" => {
-            // Never fail or block the session that runs this.
+            // Never fail or block the session that runs this. A save holding the
+            // registry lock must not stall session start for the full 5 s store
+            // deadline; a lock that stays busy reads as no registry, like any error.
             let project = ctx.project_str();
-            let snapshot = Snapshot::read(project.as_deref());
+            let snapshot = crate::registry::with_lock_timeout_cap(HOOK_LOCK_TIMEOUT, || {
+                Snapshot::read(project.as_deref())
+            });
             let h = health(&snapshot);
             if ctx.json {
                 let _ = ctx.emit_json(&h);
