@@ -1132,6 +1132,7 @@
   "Warp skills": "Warp のスキル",
   "Auggie skills": "Auggie のスキル",
   "Command Code skills": "Command Code のスキル",
+  "AiderDesk skills": "AiderDesk のスキル",
   "Tabnine skills": "Tabnine のスキル",
   "Uses the disabled list under [skills] in Grok's config.toml.": "Grok の config.toml の [skills] にある disabled リストを使います。",
   "Uses options.disabled_skills in Crush's crush.json.": "Crush の crush.json の options.disabled_skills を使います。",

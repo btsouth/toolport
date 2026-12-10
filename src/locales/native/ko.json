@@ -1132,6 +1132,7 @@
   "Warp skills": "Warp 스킬",
   "Auggie skills": "Auggie 스킬",
   "Command Code skills": "Command Code 스킬",
+  "AiderDesk skills": "AiderDesk 스킬",
   "Tabnine skills": "Tabnine 스킬",
   "Uses the disabled list under [skills] in Grok's config.toml.": "Grok의 config.toml에서 [skills] 아래 disabled 목록을 사용합니다.",
   "Uses options.disabled_skills in Crush's crush.json.": "Crush의 crush.json에 있는 options.disabled_skills를 사용합니다.",

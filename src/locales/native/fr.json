@@ -1132,6 +1132,7 @@
   "Warp skills": "Skills Warp",
   "Auggie skills": "Skills Auggie",
   "Command Code skills": "Skills Command Code",
+  "AiderDesk skills": "Skills AiderDesk",
   "Tabnine skills": "Skills Tabnine",
   "Uses the disabled list under [skills] in Grok's config.toml.": "Utilise la liste disabled sous [skills] dans le config.toml de Grok.",
   "Uses options.disabled_skills in Crush's crush.json.": "Utilise options.disabled_skills dans le crush.json de Crush.",
