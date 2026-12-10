@@ -490,6 +490,9 @@ jobs:
             setup::tests::successful_review_shows_restart_and_only_done
             setup::tests::a_review_closed_while_connecting_only_refreshes
             teams::tests::disconnect_warning_survives_subsequent_refreshes
+            tests::quiet_client_scans_keep_unchanged_rows
+            skills::tests::skill_search_filters_built_rows_in_place
+            tools::tests::the_tool_filter_hides_rows_without_rebuilding_them
           )
           logdir="$(mktemp -d)"
           pids=()
