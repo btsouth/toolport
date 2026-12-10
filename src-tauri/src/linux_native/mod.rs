@@ -3613,6 +3613,14 @@ impl ClientPage {
                 for session in &snapshot.sessions {
                     client_activity_detail(session).hash(&mut hasher);
                 }
+                for client in &snapshot.clients {
+                    client
+                        .claude_profile
+                        .as_ref()
+                        .and_then(|profile| profile.last_used_ms)
+                        .map(client_rows::ago)
+                        .hash(&mut hasher);
+                }
                 hasher.finish()
             })
         };

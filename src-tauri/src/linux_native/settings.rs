@@ -106,6 +106,8 @@ pub(super) struct SettingsPage {
 /// makes the next refresh render it again.
 #[derive(Default)]
 struct ShownSettings {
+    /// Active UI language when the cached sections were rendered.
+    language: Option<String>,
     /// The access registry, serialized on the worker.
     access: Option<String>,
     settings: Option<crate::registry_controller::EssentialSettings>,
@@ -946,6 +948,11 @@ l10n::bind_dialog_heading(&error_dialog, msg("Could not start data removal"));
             shown: Rc::default(),
         };
         settings_page.connect_switches();
+        let lang_page = settings_page.clone();
+        l10n::on_language_change(&settings_page.root, move || {
+            *lang_page.shown.borrow_mut() = ShownSettings::default();
+            lang_page.refresh_quietly();
+        });
         let remove_page = settings_page.clone();
         remove_clients.connect_clicked(move |button| {
             let parent = remove_page.root.root().and_downcast::<gtk::Window>();
@@ -1532,8 +1539,14 @@ l10n::bind_dialog_body(&dialog, msg("Unchanged configs return to their original 
         gtk::glib::spawn_future_local(async move {
             match gtk::gio::spawn_blocking(operation).await {
                 Ok(Ok(registry)) => page.render_access_sets(registry),
-                Ok(Err(error)) => page.show_error(&error),
-                Err(_) => page.show_error(&tr("The access update stopped unexpectedly")),
+                Ok(Err(error)) => {
+                    page.shown.borrow_mut().access = None;
+                    page.show_error(&error);
+                }
+                Err(_) => {
+                    page.shown.borrow_mut().access = None;
+                    page.show_error(&tr("The access update stopped unexpectedly"));
+                }
             }
         });
     }
@@ -2449,6 +2462,13 @@ l10n::bind_dialog_body(&dialog, msg("Unchanged configs return to their original 
                         page.errors.remove(&child);
                     }
                     let shown = page.shown.clone();
+                    let language = crate::i18n::language();
+                    if shown.borrow().language.as_deref() != Some(language.as_str()) {
+                        *shown.borrow_mut() = ShownSettings {
+                            language: Some(language),
+                            ..ShownSettings::default()
+                        };
+                    }
                     if access_key.is_none() || shown.borrow().access != access_key {
                         page.render_access_sets(access_registry);
                         shown.borrow_mut().access = access_key;
