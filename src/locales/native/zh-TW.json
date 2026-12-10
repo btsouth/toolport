@@ -1132,6 +1132,7 @@
   "Warp skills": "Warp 技能",
   "Auggie skills": "Auggie 技能",
   "Command Code skills": "Command Code 技能",
+  "AiderDesk skills": "AiderDesk 技能",
   "Tabnine skills": "Tabnine 技能",
   "Uses the disabled list under [skills] in Grok's config.toml.": "使用 Grok 的 config.toml 中 [skills] 下的 disabled 清單。",
   "Uses options.disabled_skills in Crush's crush.json.": "使用 Crush 的 crush.json 中的 options.disabled_skills。",

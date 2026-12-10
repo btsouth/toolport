@@ -6,9 +6,42 @@ Entries before the rename below shipped under the project's former name, Conduit
 
 ## [Unreleased]
 
+## [2.4.8] - 2026-12-10
+
+Toolport 2.4.8 adds support for AiderDesk and Snowflake Cortex Code and makes
+the desktop apps, gateway, and command line faster and quieter in the
+background.
+
 ### Added
 
-- Support for Snowflake Cortex Code (`cortex-code`), using the shared CLI and Desktop MCP configuration. (#1483)
+- Support for Snowflake Cortex Code (`cortex-code`), reading and writing the
+  shared CLI and Desktop MCP configuration at `~/.snowflake/cortex/mcp.json`
+  (or `$SNOWFLAKE_HOME/cortex/mcp.json`). (#1483, #1527)
+- Support for AiderDesk (`aiderdesk`), managing its
+  `~/.aider-desk/mcp-servers.json` configuration (or `AIDER_DESK_HOME_DIR` /
+  `AIDER_DESK_DIR`). (#1484, #1521)
+
+### Changed
+
+- Desktop app responsiveness and idle usage: moved blocking desktop commands
+  off the main thread and cut background polling while idle or hidden. On
+  Linux (GTK), unchanged Settings and Clients screens no longer rebuild on
+  background ticks, redraws wait while menus are open, and keyring polling
+  pauses while hidden in the tray. (#1530, #1532)
+- Gateway performance: the HTTP proxy reuses its cached daemon descriptor
+  instead of probing on every request and waits on blocking socket accepts
+  instead of polling, destructive tool checks no longer clone full tool
+  schemas, and reading spilled large results no longer blocks other gateway
+  work. (#1529)
+- Command-line startup and logging: skipped unnecessary retries when no
+  registry file exists yet, capped session-start hook lock waits at 250 ms,
+  and trimmed rotated logs by byte size so large log files stop rewriting on
+  every append. (#1528)
+
+### Thanks
+
+- AiderDesk support came from @raghavendrashivam474 (#1521) and Snowflake
+  Cortex Code support from @stan270 (#1527).
 
 ## [2.4.7] - 2026-12-07
 
@@ -19,7 +52,6 @@ get a security update to their JSON parser and no other changes.
 
 ### Added
 
-- Support for AiderDesk (`aiderdesk`), managing its `~/.aider-desk/mcp-servers.json` configuration. (#1484)
 - `toolport` and `toolport scan` now say when a newer Toolport release is
   available, with how to update this copy. They check at most once a day, only
   in a terminal and outside CI; set `TOOLPORT_NO_UPDATE_CHECK=1` to turn it off.
