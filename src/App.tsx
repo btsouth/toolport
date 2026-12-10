@@ -13,6 +13,7 @@ import {
   useCallback,
   useEffect,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
 } from "react";
@@ -69,7 +70,6 @@ import { AccessUpgradeNotice } from "@/components/AccessUpgradeNotice";
 import { RemovedFeaturesNotice } from "@/components/RemovedFeaturesNotice";
 import { AppSidebar } from "@/components/AppSidebar";
 import { ClientLogo } from "@/components/ClientLogo";
-import { AddClientLocationDialog } from "@/components/AddClientLocationDialog";
 import { PageHeader, PageHeaderActionsSlot } from "@/components/PageHeader";
 import { PendingApprovals } from "@/components/PendingApprovals";
 import { TeamPairingDialog } from "@/components/TeamPairingDialog";
@@ -78,11 +78,20 @@ import { ServerLogo } from "@/components/ServerLogo";
 import { RegistryServerRow } from "@/components/RegistryServerRow";
 import { SectionHeader } from "@/components/ui/section-header";
 import { LazyServerDialog as ServerDialog } from "@/components/LazyServerDialog";
-import { ImportReviewDialog } from "@/components/ImportReviewDialog";
+import {
+  LazyAddClientLocationDialog as AddClientLocationDialog,
+  LazyImportReviewDialog as ImportReviewDialog,
+} from "@/components/LazyDialogs";
 
 // Secondary destinations are code-split so the initial bundle only carries the
 // default Servers view and the app chrome. Each mounts behind a Suspense
 // fallback the first time it's opened. (Named exports, hence the .then wrap.)
+/** Returning to the window probes again only after this long since the last probe;
+ * Refresh always probes at once. */
+const FOCUS_PROBE_COOLDOWN_MS = 60_000;
+/** Switching to the Clients tab reuses a full inspect this recent. */
+const CLIENTS_RESCAN_AFTER_MS = 30_000;
+
 const Onboarding = lazy(() =>
   import("@/components/Onboarding").then((m) => ({ default: m.Onboarding })),
 );
@@ -143,6 +152,11 @@ function App() {
   const { resolved: resolvedTheme } = useTheme();
   const [registry, setRegistry] = useState<Registry | null>(null);
   const registryRef = useRef<Registry | null>(null);
+  // The last full Clients inspect and the registry it saw, so switching back to the
+  // Clients tab moments later does not inspect every client again.
+  const lastClientsInspect = useRef<{ at: number; registry: Registry | null } | null>(
+    null,
+  );
   const [clients, setClients] = useState<DetectedClient[]>([]);
   // The T3 Code settings revision these clients match; Clients unmounts behind details.
   const t3Seen = useRef<T3CodeSeen>(null);
@@ -355,7 +369,8 @@ function App() {
   // refresh. Guarded so rapid alt-tabbing doesn't re-spawn every server.
   useEffect(() => {
     const onFocus = () => {
-      if (Date.now() - lastProbeRef.current > 20_000) void reprobe().catch(() => {});
+      if (Date.now() - lastProbeRef.current > FOCUS_PROBE_COOLDOWN_MS)
+        void reprobe().catch(() => {});
     };
     window.addEventListener("focus", onFocus);
     return () => window.removeEventListener("focus", onFocus);
@@ -371,8 +386,9 @@ function App() {
       setError(null);
       setDetailError(null);
       try {
+        const inspect = viewRef.current === "clients";
         const [dc, recovery] = await Promise.all([
-          detectClients(viewRef.current === "clients"),
+          detectClients(inspect),
           takeRegistryRecoveryNotice(),
         ]);
         // Inspecting locations can adopt an existing gateway and its access.
@@ -380,6 +396,7 @@ function App() {
         registryRef.current = reg;
         setRegistry(reg);
         setClients(dc);
+        if (inspect) lastClientsInspect.current = { at: Date.now(), registry: reg };
         if (recovery) {
           const when = fmtTs(recovery.recoveredAtMs);
           const detail =
@@ -481,12 +498,23 @@ function App() {
 
   useEffect(() => {
     if (view !== "clients") return;
+    // A full inspect that finished moments ago against this same registry already
+    // answered. Any registry change since (an edit in details, an import, a gateway
+    // write) rescans, as does Refresh.
+    const last = lastClientsInspect.current;
+    if (
+      last &&
+      last.registry === registryRef.current &&
+      Date.now() - last.at < CLIENTS_RESCAN_AFTER_MS
+    )
+      return;
     let active = true;
     void detectClients(true)
       .then(async (detected) => {
         const registry = await getRegistry();
         if (!active) return;
         registryRef.current = registry;
+        lastClientsInspect.current = { at: Date.now(), registry };
         setRegistry(registry);
         setClients(detected);
       })
@@ -731,62 +759,96 @@ function App() {
   const profileId = registry
     ? (registry.defaultAccessProfileId ?? registry.profiles[0]?.id)
     : undefined;
-  // The gateway entry is Toolport itself, not a server it proxies - never list it.
-  const servers = (registry?.servers ?? []).filter((s) => !isGatewayServer(s));
-  const enabledCount = registry
-    ? servers.filter((s) => isEnabled(registry, s.id)).length
-    : 0;
-  // Probe results can outlive a profile toggle, so only count servers that are
-  // still enabled. Otherwise a newly disabled server makes the posture claim
-  // more reachable "enabled servers" than the profile actually contains.
-  const connectedCount = registry
-    ? servers.filter((s) => isEnabled(registry, s.id) && health[s.id]?.ok).length
-    : 0;
+  // Derived once per registry or health change rather than on every root render, so
+  // typing, toggling views or a ticking child does not rescan every server.
+  const {
+    servers,
+    enabledCount,
+    connectedCount,
+    attentionServers,
+    checkedCount,
+    authAttention,
+    lockedAttention,
+    errorAttention,
+  } = useMemo(() => {
+    // The gateway entry is Toolport itself, not a server it proxies - never list it.
+    const servers = (registry?.servers ?? []).filter((s) => !isGatewayServer(s));
+    const enabledCount = registry
+      ? servers.filter((s) => isEnabled(registry, s.id)).length
+      : 0;
+    // Probe results can outlive a profile toggle, so only count servers that are
+    // still enabled. Otherwise a newly disabled server makes the posture claim
+    // more reachable "enabled servers" than the profile actually contains.
+    const connectedCount = registry
+      ? servers.filter((s) => isEnabled(registry, s.id) && health[s.id]?.ok).length
+      : 0;
 
-  // Bucket each server so the list can lead with what needs action. A server
-  // needs attention when it's enabled but its probe failed (auth or error).
-  type Group = "attention" | "checking" | "active" | "disabled";
-  const groupOf = (s: ServerEntry): Group => {
-    if (!registry || !isEnabled(registry, s.id)) return "disabled";
-    const h = health[s.id];
-    if (!h) return "checking";
-    return h.ok ? "active" : "attention";
-  };
-  const attentionServers = servers.filter((s) => groupOf(s) === "attention");
+    // Bucket each server so the list can lead with what needs action. A server
+    // needs attention when it's enabled but its probe failed (auth or error).
+    type Group = "attention" | "checking" | "active" | "disabled";
+    const groupOf = (s: ServerEntry): Group => {
+      if (!registry || !isEnabled(registry, s.id)) return "disabled";
+      const h = health[s.id];
+      if (!h) return "checking";
+      return h.ok ? "active" : "attention";
+    };
+    const attentionServers = servers.filter((s) => groupOf(s) === "attention");
+    const checkedCount = registry
+      ? servers.filter((s) => isEnabled(registry, s.id) && health[s.id]).length
+      : 0;
+    // The posture and next action summarize the profile, not the current search.
+    // Keep these counts independent of `visible` so a filter cannot produce a
+    // misleading "0 servers" action while hiding an affected row.
+    const authAttention = attentionServers.filter((s) => health[s.id]?.authRequired);
+    // Not failing: not checked, because the keyring is locked.
+    const lockedAttention = attentionServers.filter(
+      (s) => !health[s.id]?.authRequired && health[s.id]?.keyringLocked,
+    );
+    const errorAttention = attentionServers.filter(
+      (s) => !health[s.id]?.authRequired && !health[s.id]?.keyringLocked,
+    );
+    return {
+      servers,
+      enabledCount,
+      connectedCount,
+      attentionServers,
+      checkedCount,
+      authAttention,
+      lockedAttention,
+      errorAttention,
+    };
+  }, [registry, health]);
   const attentionCount = attentionServers.length;
-  const checkedCount = registry
-    ? servers.filter((s) => isEnabled(registry, s.id) && health[s.id]).length
-    : 0;
 
   const q = query.trim().toLowerCase();
-  const matches = (s: ServerEntry) =>
-    !q ||
-    s.name.toLowerCase().includes(q) ||
-    (s.url ?? "").toLowerCase().includes(q) ||
-    (s.command ?? "").toLowerCase().includes(q);
-  const visible = servers.filter(matches).sort(serverNameOrder);
-  // The posture and next action summarize the profile, not the current search.
-  // Keep these counts independent of `visible` so a filter cannot produce a
-  // misleading "0 servers" action while hiding an affected row.
-  const authAttention = attentionServers.filter((s) => health[s.id]?.authRequired);
-  // Not failing: not checked, because the keyring is locked.
-  const lockedAttention = attentionServers.filter(
-    (s) => !health[s.id]?.authRequired && health[s.id]?.keyringLocked,
-  );
-  const errorAttention = attentionServers.filter(
-    (s) => !health[s.id]?.authRequired && !health[s.id]?.keyringLocked,
+  const visible = useMemo(
+    () =>
+      servers
+        .filter(
+          (s) =>
+            !q ||
+            s.name.toLowerCase().includes(q) ||
+            (s.url ?? "").toLowerCase().includes(q) ||
+            (s.command ?? "").toLowerCase().includes(q),
+        )
+        .sort(serverNameOrder),
+    [servers, q],
   );
 
   // Count what would actually be imported: the backend's candidates, deduped
   // across clients by connection as the import does. Using raw server counts here
   // made the banner promise imports that the importer then correctly skipped.
-  const importable = new Set(
-    clients.flatMap(
-      (c) =>
-        c.importableKeys ??
-        importableServers(c, registry).map((s) => s.name.toLowerCase()),
-    ),
-  ).size;
+  const importable = useMemo(
+    () =>
+      new Set(
+        clients.flatMap(
+          (c) =>
+            c.importableKeys ??
+            importableServers(c, registry).map((s) => s.name.toLowerCase()),
+        ),
+      ).size,
+    [clients, registry],
+  );
   const selectedServer = selectedServerId
     ? servers.find((s) => s.id === selectedServerId)
     : undefined;
@@ -1018,20 +1080,59 @@ function App() {
                       ? translate("Loading…")
                       : translate("One gateway in front of every MCP server you run");
 
+  // Stable, id-keyed callbacks for the memoized rows and sidebar: each reads the
+  // latest handlers at call time, so a root render does not re-render every row.
+  const latestHandlers = useRef({
+    handleToggle,
+    handleRemove,
+    selectServer,
+    selectView,
+    backFromDetail,
+  });
+  useLayoutEffect(() => {
+    latestHandlers.current = {
+      handleToggle,
+      handleRemove,
+      selectServer,
+      selectView,
+      backFromDetail,
+    };
+  });
+  const onRowToggle = useCallback((serverId: string, enabled: boolean) => {
+    void latestHandlers.current.handleToggle(serverId, enabled);
+  }, []);
+  const onRowOpen = useCallback((serverId: string, tab: "overview" | "tools") => {
+    latestHandlers.current.selectServer(serverId, tab);
+  }, []);
+  const onRowRemove = useCallback((serverId: string, name: string) => {
+    void latestHandlers.current.handleRemove(serverId, name);
+  }, []);
+  const onDetailRemove = useCallback(async (serverId: string, name: string) => {
+    if (await latestHandlers.current.handleRemove(serverId, name))
+      latestHandlers.current.backFromDetail("servers");
+  }, []);
+  const onRowReprobe = useCallback(() => void retryProbe().catch(() => {}), [retryProbe]);
+  const onSelectView = useCallback((v: View) => latestHandlers.current.selectView(v), []);
+  const onShortcuts = useCallback(() => setShortcutsOpen(true), []);
+  const onReplayOnboarding = useCallback(() => {
+    setOnboardingStep(0);
+    setShowOnboarding(true);
+  }, []);
+
   const serverRow = (server: ServerEntry) => (
     <RegistryServerRow
       key={server.id}
       server={server}
-      onOpen={(tab) => selectServer(server.id, tab)}
+      onOpen={onRowOpen}
       registry={registry}
       enabled={registry ? isEnabled(registry, server.id) : false}
       busy={busyId === server.id}
       health={health[server.id]}
-      onToggle={(en) => handleToggle(server.id, en)}
+      onToggle={onRowToggle}
       onSwitchRef={registerServerSwitch}
-      onRemove={() => handleRemove(server.id, server.name)}
+      onRemove={onRowRemove}
       onRegistryChange={applyRegistryChange}
-      onReprobe={() => void retryProbe().catch(() => {})}
+      onReprobe={onRowReprobe}
     />
   );
 
@@ -1042,15 +1143,12 @@ function App() {
           registry={registry}
           onRegistryChange={applyRegistryChange}
           view={view}
-          onSelectView={selectView}
+          onSelectView={onSelectView}
           settingsPage={settingsPage}
           onSettingsPageChange={setSettingsPage}
           pendingCount={pendingCount}
-          onShortcuts={() => setShortcutsOpen(true)}
-          onReplayOnboarding={() => {
-            setOnboardingStep(0);
-            setShowOnboarding(true);
-          }}
+          onShortcuts={onShortcuts}
+          onReplayOnboarding={onReplayOnboarding}
         />
 
         <main className="flex min-w-0 flex-1 flex-col">
@@ -1381,16 +1479,11 @@ function App() {
                           enabled={!!registry && isEnabled(registry, selectedServer.id)}
                           busy={busyId === selectedServer.id}
                           health={health[selectedServer.id]}
-                          onToggle={(en) => handleToggle(selectedServer.id, en)}
+                          onToggle={onRowToggle}
                           onSwitchRef={registerServerSwitch}
-                          onRemove={async () => {
-                            if (
-                              await handleRemove(selectedServer.id, selectedServer.name)
-                            )
-                              backFromDetail("servers");
-                          }}
+                          onRemove={onDetailRemove}
                           onRegistryChange={applyRegistryChange}
-                          onReprobe={() => void retryProbe().catch(() => {})}
+                          onReprobe={onRowReprobe}
                         />
                       ) : (
                         <SharedEmptyState

@@ -480,7 +480,7 @@ describe("RegistryServerRow actions menu", () => {
       </TooltipProvider>,
     );
     await user.click(screen.getByRole("button", { name: "Show Example details" }));
-    expect(onOpen).toHaveBeenCalledWith("overview");
+    expect(onOpen).toHaveBeenCalledWith(server.id, "overview");
   });
 
   it("offers Retry for a locked keyring, with no log to view", () => {

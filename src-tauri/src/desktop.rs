@@ -63,6 +63,88 @@ async fn set_ui_language(app: AppHandle, language: String) -> Result<(), String>
 
 type RegistryState = Mutex<Registry>;
 
+/// Run a command's registry work on the blocking pool instead of the Tauri main
+/// thread, so a registry write, file lock or slow disk never freezes the window.
+async fn on_registry<T, F>(app: AppHandle, f: F) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce(&RegistryState) -> Result<T, String> + Send + 'static,
+{
+    off_main_thread(move || {
+        let state = app.state::<RegistryState>();
+        f(state.inner())
+    })
+    .await
+}
+
+/// Run blocking work for a command on the blocking pool, in the order the commands
+/// arrived. These commands used to run one at a time on the main thread; the ticket
+/// keeps that order, so two quick toggles of one setting can never land reversed
+/// while a third write holds the registry lock.
+async fn off_main_thread<T, F>(f: F) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, String> + Send + 'static,
+{
+    // Taken before the task is spawned, with no await in between, so every ticket is
+    // always served and the queue cannot stall on a dropped future.
+    let ticket = COMMAND_ORDER.take_ticket();
+    tauri::async_runtime::spawn_blocking(move || {
+        let _turn = COMMAND_ORDER.wait_for(ticket);
+        f()
+    })
+    .await
+    .map_err(|e| format!("background task join failed: {e}"))?
+}
+
+/// A FIFO ticket gate for [`off_main_thread`].
+struct CommandOrder {
+    next: std::sync::atomic::AtomicU64,
+    serving: Mutex<u64>,
+    turn: std::sync::Condvar,
+}
+
+static COMMAND_ORDER: CommandOrder = CommandOrder {
+    next: std::sync::atomic::AtomicU64::new(0),
+    serving: Mutex::new(0),
+    turn: std::sync::Condvar::new(),
+};
+
+/// Holds a command's turn; dropping it, even on a panic, lets the next one run.
+struct CommandTurn(&'static CommandOrder);
+
+impl Drop for CommandTurn {
+    fn drop(&mut self) {
+        let mut serving = self
+            .0
+            .serving
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *serving += 1;
+        self.0.turn.notify_all();
+    }
+}
+
+impl CommandOrder {
+    fn take_ticket(&'static self) -> u64 {
+        self.next.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn wait_for(&'static self, ticket: u64) -> CommandTurn {
+        let mut serving = self
+            .serving
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while *serving != ticket {
+            serving = self
+                .turn
+                .wait(serving)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        CommandTurn(self)
+    }
+}
+
 struct TrayMenuState {
     pending_approvals: MenuItem<tauri::Wry>,
     open: MenuItem<tauri::Wry>,
@@ -399,14 +481,17 @@ fn parse_server_snippet(text: String) -> Result<Vec<clients::ParsedSnippetServer
 }
 
 #[tauri::command]
-fn add_server(state: State<RegistryState>, mut entry: ServerEntry) -> Result<Registry, String> {
-    entry.enabled = false;
-    let (_, id) = crate::registry_controller::add_reviewed_entry(entry)?;
-    let reg = reload_into_state(state.inner())?;
-    if let Some(saved) = reg.servers.iter().find(|s| s.id == id) {
-        prewarm_launcher(saved);
-    }
-    Ok(reg)
+async fn add_server(app: AppHandle, mut entry: ServerEntry) -> Result<Registry, String> {
+    on_registry(app, move |state| {
+        entry.enabled = false;
+        let (_, id) = crate::registry_controller::add_reviewed_entry(entry)?;
+        let reg = reload_into_state(state)?;
+        if let Some(saved) = reg.servers.iter().find(|s| s.id == id) {
+            prewarm_launcher(saved);
+        }
+        Ok(reg)
+    })
+    .await
 }
 
 /// Add a server from the Add server dialog in one step: the entry, its values
@@ -528,11 +613,14 @@ async fn update_server(
 }
 
 #[tauri::command]
-fn remove_server(state: State<RegistryState>, id: String) -> Result<Registry, String> {
-    let (reg, _) = write_registry(state.inner(), |reg| {
-        crate::registry_controller::apply_remove_server(reg, &id)
-    })?;
-    Ok(reg)
+async fn remove_server(app: AppHandle, id: String) -> Result<Registry, String> {
+    on_registry(app, move |state| {
+        let (reg, _) = write_registry(state, |reg| {
+            crate::registry_controller::apply_remove_server(reg, &id)
+        })?;
+        Ok(reg)
+    })
+    .await
 }
 
 /// `reviewed` is the caller asserting the member saw the Teams review dialog for
@@ -544,123 +632,145 @@ fn remove_server(state: State<RegistryState>, id: String) -> Result<Registry, St
 /// future caller of this command would have inherited the same hole. Deciding it
 /// here means the frontend heuristic is now an affordance rather than the boundary.
 #[tauri::command]
-fn set_server_enabled(
-    state: State<RegistryState>,
+async fn set_server_enabled(
+    app: AppHandle,
     profile_id: String,
     server_id: String,
     enabled: bool,
     reviewed: Option<bool>,
     reviewed_definition: Option<ServerEntry>,
 ) -> Result<Registry, String> {
-    let reviewed = reviewed.unwrap_or(false);
-    let (reg, _) = write_registry(state.inner(), |reg| {
-        // Checked inside the write closure so it sees the registry that will be
-        // persisted: a team_sync_wait replace landing between a pre-lock check and
-        // this write could swap the entry for one that needs review.
-        if enabled && reviewed {
-            if let Some(server) = reg.servers.iter().find(|s| s.id == server_id) {
-                crate::personal_sync::check_review(reg, server, reviewed_definition.as_ref())?;
+    on_registry(app, move |state| {
+        let reviewed = reviewed.unwrap_or(false);
+        let (reg, _) = write_registry(state, |reg| {
+            // Checked inside the write closure so it sees the registry that will be
+            // persisted: a team_sync_wait replace landing between a pre-lock check and
+            // this write could swap the entry for one that needs review.
+            if enabled && reviewed {
+                if let Some(server) = reg.servers.iter().find(|s| s.id == server_id) {
+                    crate::personal_sync::check_review(reg, server, reviewed_definition.as_ref())?;
+                }
             }
-        }
-        crate::registry_controller::apply_server_enabled(
-            reg,
-            &profile_id,
-            &server_id,
-            enabled,
-            reviewed,
-        )
-    })?;
-    Ok(reg)
+            crate::registry_controller::apply_server_enabled(
+                reg,
+                &profile_id,
+                &server_id,
+                enabled,
+                reviewed,
+            )
+        })?;
+        Ok(reg)
+    })
+    .await
 }
 
 #[tauri::command]
-fn set_all_enabled(
-    state: State<RegistryState>,
+async fn set_all_enabled(
+    app: AppHandle,
     profile_id: String,
     enabled: bool,
 ) -> Result<Registry, String> {
-    let (reg, _) = write_registry(state.inner(), |reg| {
-        reg.set_all_enabled(&profile_id, enabled)
-    })?;
-    Ok(reg)
+    on_registry(app, move |state| {
+        let (reg, _) = write_registry(state, |reg| reg.set_all_enabled(&profile_id, enabled))?;
+        Ok(reg)
+    })
+    .await
 }
 
 #[tauri::command]
-fn set_default_access(
-    state: State<RegistryState>,
-    profile: Option<String>,
-) -> Result<Registry, String> {
-    write_registry(state.inner(), |r| r.set_default_access(profile.as_deref())).map(|(r, ())| r)
+async fn set_default_access(app: AppHandle, profile: Option<String>) -> Result<Registry, String> {
+    on_registry(app, move |state| {
+        write_registry(state, |r| r.set_default_access(profile.as_deref())).map(|(r, ())| r)
+    })
+    .await
 }
 
 #[tauri::command]
-fn set_access_server(
-    state: State<RegistryState>,
+async fn set_access_server(
+    app: AppHandle,
     profile_id: String,
     server_id: String,
     included: bool,
 ) -> Result<Registry, String> {
-    write_registry(state.inner(), |r| {
-        r.set_access_server(&profile_id, &server_id, included)
+    on_registry(app, move |state| {
+        write_registry(state, |r| {
+            r.set_access_server(&profile_id, &server_id, included)
+        })
+        .map(|(r, ())| r)
     })
-    .map(|(r, ())| r)
+    .await
 }
 
 #[tauri::command]
-fn create_profile(state: State<RegistryState>, name: String) -> Result<Registry, String> {
-    let (reg, _) = write_registry(state.inner(), |reg| {
-        crate::registry_controller::apply_create_profile(reg, &name)
-    })?;
-    Ok(reg)
-}
-
-#[tauri::command]
-fn delete_profile(state: State<RegistryState>, id: String) -> Result<Registry, String> {
-    let (reg, _) = write_registry(state.inner(), |reg| {
-        crate::registry_controller::apply_delete_profile(reg, &id)
-    })?;
-    crate::registry_controller::cleanup_deleted_profile_reviews(&id, &reg);
-    Ok(reg)
-}
-
-#[tauri::command]
-fn dismiss_access_upgrade_notice(state: State<RegistryState>) -> Result<Registry, String> {
-    write_registry(state.inner(), |reg| {
-        reg.dismiss_access_upgrade_notice();
-        Ok(())
+async fn create_profile(app: AppHandle, name: String) -> Result<Registry, String> {
+    on_registry(app, move |state| {
+        let (reg, _) = write_registry(state, |reg| {
+            crate::registry_controller::apply_create_profile(reg, &name)
+        })?;
+        Ok(reg)
     })
-    .map(|(reg, ())| reg)
+    .await
+}
+
+#[tauri::command]
+async fn delete_profile(app: AppHandle, id: String) -> Result<Registry, String> {
+    on_registry(app, move |state| {
+        let (reg, _) = write_registry(state, |reg| {
+            crate::registry_controller::apply_delete_profile(reg, &id)
+        })?;
+        crate::registry_controller::cleanup_deleted_profile_reviews(&id, &reg);
+        Ok(reg)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn dismiss_access_upgrade_notice(app: AppHandle) -> Result<Registry, String> {
+    on_registry(app, move |state| {
+        write_registry(state, |reg| {
+            reg.dismiss_access_upgrade_notice();
+            Ok(())
+        })
+        .map(|(reg, ())| reg)
+    })
+    .await
 }
 
 /// Replace the folder -> profile auto-routing mappings (SOU-188). A gateway serving a client
 /// whose reported project root is under a mapped path auto-scopes to that profile. Returns
 /// the saved registry so the UI reflects the persisted list.
 #[tauri::command]
-fn set_folder_profiles(
-    state: State<RegistryState>,
+async fn set_folder_profiles(
+    app: AppHandle,
     mappings: Vec<FolderProfile>,
 ) -> Result<Registry, String> {
-    let (reg, _) = write_registry(state.inner(), |reg| {
-        reg.set_folder_profiles(mappings);
-        Ok(())
-    })?;
-    Ok(reg)
+    on_registry(app, move |state| {
+        let (reg, _) = write_registry(state, |reg| {
+            reg.set_folder_profiles(mappings);
+            Ok(())
+        })?;
+        Ok(reg)
+    })
+    .await
 }
 
 /// Set (or clear) a profile's tool-granular scope for one server (SOU-189). `tools = Some(list)`
 /// narrows that server to exactly those original tool names within the profile; `None` (or an
 /// empty list) clears it, restoring all tools on that server. Returns the saved registry.
 #[tauri::command]
-fn set_profile_server_tools(
-    state: State<RegistryState>,
+async fn set_profile_server_tools(
+    app: AppHandle,
     profile_id: String,
     server_id: String,
     tools: Option<Vec<String>>,
 ) -> Result<Registry, String> {
-    let (reg, _) = write_registry(state.inner(), |reg| {
-        reg.set_profile_server_tools(&profile_id, &server_id, tools)
-    })?;
-    Ok(reg)
+    on_registry(app, move |state| {
+        let (reg, _) = write_registry(state, |reg| {
+            reg.set_profile_server_tools(&profile_id, &server_id, tools)
+        })?;
+        Ok(reg)
+    })
+    .await
 }
 
 /// Connect a client through the stdio adapter, optionally scoped to a profile.
@@ -821,8 +931,8 @@ fn disconnect_client_in_app(
 }
 
 #[tauri::command]
-fn data_removal_plan() -> Result<crate::purge::Plan, String> {
-    crate::purge::plan()
+async fn data_removal_plan() -> Result<crate::purge::Plan, String> {
+    off_main_thread(crate::purge::plan).await
 }
 
 #[tauri::command]
@@ -866,38 +976,44 @@ struct AddedHttpClient {
 /// token as its API key; the multi-tenant bridge resolves it to this profile per
 /// request, so several HTTP clients on one bridge get different server sets.
 #[tauri::command]
-fn add_http_client(
-    state: State<RegistryState>,
+async fn add_http_client(
+    app: AppHandle,
     label: String,
     profile: Option<String>,
 ) -> Result<AddedHttpClient, String> {
-    let token = random_hex()?;
-    let id = random_hex()?;
-    let (reg, _) = write_registry(state.inner(), |reg| {
-        reg.http_clients.push(registry::HttpClient {
-            id,
-            label: label.trim().to_string(),
-            token_sha256: registry::sha256_hex(&token),
-            profile: profile.unwrap_or_default().trim().to_string(),
-            unknown_fields: Default::default(),
-        });
-        Ok(())
-    })?;
-    Ok(AddedHttpClient {
-        registry: reg,
-        token,
+    on_registry(app, move |state| {
+        let token = random_hex()?;
+        let id = random_hex()?;
+        let (reg, _) = write_registry(state, |reg| {
+            reg.http_clients.push(registry::HttpClient {
+                id,
+                label: label.trim().to_string(),
+                token_sha256: registry::sha256_hex(&token),
+                profile: profile.unwrap_or_default().trim().to_string(),
+                unknown_fields: Default::default(),
+            });
+            Ok(())
+        })?;
+        Ok(AddedHttpClient {
+            registry: reg,
+            token,
+        })
     })
+    .await
 }
 
 /// Remove a registered HTTP-bridge client (revokes its token). A managed
 /// `client:` entry is refused, as in GTK: Disconnect on the Clients page removes
 /// it together with that client's config.
 #[tauri::command]
-fn remove_http_client(state: State<RegistryState>, id: String) -> Result<Registry, String> {
-    let (reg, _) = write_registry(state.inner(), |reg| {
-        crate::registry_controller::apply_remove_http_client(reg, &id)
-    })?;
-    Ok(reg)
+async fn remove_http_client(app: AppHandle, id: String) -> Result<Registry, String> {
+    on_registry(app, move |state| {
+        let (reg, _) = write_registry(state, |reg| {
+            crate::registry_controller::apply_remove_http_client(reg, &id)
+        })?;
+        Ok(reg)
+    })
+    .await
 }
 
 #[derive(serde::Serialize)]
@@ -1112,16 +1228,19 @@ async fn set_launch_secret(
 }
 
 #[tauri::command]
-fn set_launch_input_value(
-    state: State<RegistryState>,
+async fn set_launch_input_value(
+    app: AppHandle,
     server_id: String,
     key: String,
     value: Option<String>,
 ) -> Result<Registry, String> {
-    let (registry, ()) = write_registry(state.inner(), |registry| {
-        crate::registry_controller::apply_launch_input_value(registry, &server_id, &key, value)
-    })?;
-    Ok(registry)
+    on_registry(app, move |state| {
+        let (registry, ()) = write_registry(state, |registry| {
+            crate::registry_controller::apply_launch_input_value(registry, &server_id, &key, value)
+        })?;
+        Ok(registry)
+    })
+    .await
 }
 
 /// Remove a secret from the keychain and drop the env var from the server entry.
@@ -1690,47 +1809,56 @@ async fn get_prompt(
 /// tools from `tools/list` and rejects calls to them; the change propagates live
 /// via the registry watcher. Returns the updated registry.
 #[tauri::command]
-fn set_tool_enabled(
-    state: State<RegistryState>,
+async fn set_tool_enabled(
+    app: AppHandle,
     server_id: String,
     tool: String,
     enabled: bool,
 ) -> Result<Registry, String> {
-    let (reg, _) = write_registry(state.inner(), |reg| {
-        reg.set_tool_enabled(&server_id, &tool, enabled)
-    })?;
-    Ok(reg)
+    on_registry(app, move |state| {
+        let (reg, _) = write_registry(state, |reg| {
+            reg.set_tool_enabled(&server_id, &tool, enabled)
+        })?;
+        Ok(reg)
+    })
+    .await
 }
 
 /// Pin (or unpin) a tool as a lazy-discovery prerequisite: search always surfaces a
 /// pinned tool with its full schema, regardless of the query's match score, so a
 /// load-bearing tool is never hidden. Propagates live via the registry watcher.
 #[tauri::command]
-fn set_tool_pinned(
-    state: State<RegistryState>,
+async fn set_tool_pinned(
+    app: AppHandle,
     server_id: String,
     tool: String,
     pinned: bool,
 ) -> Result<Registry, String> {
-    let (reg, _) = write_registry(state.inner(), |reg| {
-        reg.set_tool_pinned(&server_id, &tool, pinned);
-        Ok(())
-    })?;
-    Ok(reg)
+    on_registry(app, move |state| {
+        let (reg, _) = write_registry(state, |reg| {
+            reg.set_tool_pinned(&server_id, &tool, pinned);
+            Ok(())
+        })?;
+        Ok(reg)
+    })
+    .await
 }
 
 /// Set the member's safety level while preserving team policy.
 #[tauri::command]
-fn set_safety_level(
-    state: State<RegistryState>,
+async fn set_safety_level(
+    app: AppHandle,
     level: registry::SafetyLevel,
 ) -> Result<Registry, String> {
-    let (reg, _) = write_registry(state.inner(), |reg| {
-        reg.validate_safety_level(level)?;
-        reg.set_safety_level(level);
-        Ok(())
-    })?;
-    Ok(reg)
+    on_registry(app, move |state| {
+        let (reg, _) = write_registry(state, |reg| {
+            reg.validate_safety_level(level)?;
+            reg.set_safety_level(level);
+            Ok(())
+        })?;
+        Ok(reg)
+    })
+    .await
 }
 
 /// The tool calls currently held awaiting a human decision (for the Pending Approvals UI).
@@ -1747,32 +1875,35 @@ fn list_pending_approvals(
 /// the prompt: `once` (default, remember nothing), `session` (until the app restarts), or
 /// `always` (persisted). `Err` if the id is unknown (already resolved or timed out).
 #[tauri::command]
-fn decide_approval(
-    broker: State<approval_broker::ApprovalBroker>,
-    state: State<RegistryState>,
+async fn decide_approval(
+    app: AppHandle,
     id: String,
     approved: bool,
     scope: String,
 ) -> Result<(), String> {
-    let view = broker.decide(&id, approved)?;
-    if approved && scope != "once" && view.url_elicitation.is_none() {
-        // Persist only when we can bind the allow to the current definition
-        // fingerprint. If it's unavailable (the tool is no longer resolvable),
-        // the call itself already went through via `decide` above; we simply
-        // can't remember it, so degrade to a one-time approval rather than
-        // returning an error for a decision that already succeeded.
-        if let Some(fp) = view.tool_fingerprint.as_deref() {
-            let key = approval::fingerprint_allow_key(&view.server, &view.tool, fp);
-            broker.add_session_allow(key.clone());
-            if scope == "always" {
-                write_registry(state.inner(), |reg| {
-                    reg.allow_tool(key);
-                    Ok(())
-                })?;
+    on_registry(app.clone(), move |state| {
+        let broker = app.state::<approval_broker::ApprovalBroker>();
+        let view = broker.decide(&id, approved)?;
+        if approved && scope != "once" && view.url_elicitation.is_none() {
+            // Persist only when we can bind the allow to the current definition
+            // fingerprint. If it's unavailable (the tool is no longer resolvable),
+            // the call itself already went through via `decide` above; we simply
+            // can't remember it, so degrade to a one-time approval rather than
+            // returning an error for a decision that already succeeded.
+            if let Some(fp) = view.tool_fingerprint.as_deref() {
+                let key = approval::fingerprint_allow_key(&view.server, &view.tool, fp);
+                broker.add_session_allow(key.clone());
+                if scope == "always" {
+                    write_registry(state, |reg| {
+                        reg.allow_tool(key);
+                        Ok(())
+                    })?;
+                }
             }
         }
-    }
-    Ok(())
+        Ok(())
+    })
+    .await
 }
 
 /// A tool allowed to skip human approval, for the Settings "Allowed tools" list.
@@ -1839,17 +1970,17 @@ fn list_allowed_tools(
 /// Revoke an allowed tool (re-require approval): drop it from both the persistent registry
 /// list and this session's allowlist.
 #[tauri::command]
-fn revoke_allowed_tool(
-    state: State<RegistryState>,
-    broker: State<approval_broker::ApprovalBroker>,
-    key: String,
-) -> Result<(), String> {
-    write_registry(state.inner(), |reg| {
-        reg.revoke_tool(&key);
+async fn revoke_allowed_tool(app: AppHandle, key: String) -> Result<(), String> {
+    on_registry(app.clone(), move |state| {
+        write_registry(state, |reg| {
+            reg.revoke_tool(&key);
+            Ok(())
+        })?;
+        app.state::<approval_broker::ApprovalBroker>()
+            .remove_session_allow(&key);
         Ok(())
-    })?;
-    broker.remove_session_allow(&key);
-    Ok(())
+    })
+    .await
 }
 
 /// Set (or clear) a per-tool exposure override, keyed by `(server, original tool)`: rename
@@ -1858,41 +1989,47 @@ fn revoke_allowed_tool(
 /// still routes to the original downstream tool; gateways pick up the change via the registry
 /// watcher.
 #[tauri::command]
-fn set_tool_override(
-    state: State<RegistryState>,
+async fn set_tool_override(
+    app: AppHandle,
     server: String,
     tool: String,
     name: Option<String>,
     description: Option<String>,
 ) -> Result<Registry, String> {
-    let norm = |s: Option<String>| s.map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
-    let (reg, _) = write_registry(state.inner(), |reg| {
-        reg.set_tool_override(
-            server,
-            tool,
-            registry::ToolOverride {
-                name: norm(name),
-                description: norm(description),
-                unknown_fields: Default::default(),
-            },
-        );
-        Ok(())
-    })?;
-    Ok(reg)
+    on_registry(app, move |state| {
+        let norm = |s: Option<String>| s.map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+        let (reg, _) = write_registry(state, |reg| {
+            reg.set_tool_override(
+                server,
+                tool,
+                registry::ToolOverride {
+                    name: norm(name),
+                    description: norm(description),
+                    unknown_fields: Default::default(),
+                },
+            );
+            Ok(())
+        })?;
+        Ok(reg)
+    })
+    .await
 }
 
 /// Remove a tool's exposure override, restoring the server's own name and description.
 #[tauri::command]
-fn clear_tool_override(
-    state: State<RegistryState>,
+async fn clear_tool_override(
+    app: AppHandle,
     server: String,
     tool: String,
 ) -> Result<Registry, String> {
-    let (reg, _) = write_registry(state.inner(), |reg| {
-        reg.clear_tool_override(&server, &tool);
-        Ok(())
-    })?;
-    Ok(reg)
+    on_registry(app, move |state| {
+        let (reg, _) = write_registry(state, |reg| {
+            reg.clear_tool_override(&server, &tool);
+            Ok(())
+        })?;
+        Ok(reg)
+    })
+    .await
 }
 
 /// Toggle live request/response inspection. When enabled, the gateway captures each
@@ -1901,12 +2038,15 @@ fn clear_tool_override(
 /// show. Off by default; the governance audit log is never touched by this. Turning
 /// it off in the UI should also clear the ring (see `clear_inspect_log`).
 #[tauri::command]
-fn set_live_inspect(state: State<RegistryState>, enabled: bool) -> Result<Registry, String> {
-    let (reg, _) = write_registry(state.inner(), |reg| {
-        reg.set_live_inspect(enabled);
-        Ok(())
-    })?;
-    Ok(reg)
+async fn set_live_inspect(app: AppHandle, enabled: bool) -> Result<Registry, String> {
+    on_registry(app, move |state| {
+        let (reg, _) = write_registry(state, |reg| {
+            reg.set_live_inspect(enabled);
+            Ok(())
+        })?;
+        Ok(reg)
+    })
+    .await
 }
 
 /// The most recent live-inspection captures (newest first): each tool call's args and
@@ -1924,8 +2064,11 @@ async fn get_inspect_log(limit: usize) -> Result<Vec<serde_json::Value>, String>
 /// linger. Called when the user turns live inspection off. Surfaces a real removal
 /// failure so the UI never confirms a delete that did not happen.
 #[tauri::command]
-fn clear_inspect_log() -> Result<(), String> {
-    inspect::try_clear().map_err(|e| format!("Couldn't clear the inspector log: {e}"))
+async fn clear_inspect_log() -> Result<(), String> {
+    off_main_thread(move || {
+        inspect::try_clear().map_err(|e| format!("Couldn't clear the inspector log: {e}"))
+    })
+    .await
 }
 
 /// Recent lazy-discovery search traces (newest first): what the model searched for,
@@ -1950,8 +2093,8 @@ async fn get_search_traces(limit: usize) -> Result<Vec<serde_json::Value>, Strin
 /// rest un-cleared), then reports exactly which could not be removed. Never confirms a
 /// delete that did not happen: a leftover sensitive log must not read as "cleared".
 #[tauri::command]
-fn clear_activity_logs() -> Result<(), String> {
-    crate::observability_controller::clear_activity_logs()
+async fn clear_activity_logs() -> Result<(), String> {
+    off_main_thread(crate::observability_controller::clear_activity_logs).await
 }
 
 use crate::integrity::ToolIdentity;
@@ -1961,21 +2104,27 @@ use crate::integrity::ToolIdentity;
 /// pins by the CONDUIT_PROFILE it ran under (often None -> tool-pins.json), which need
 /// not equal the app's active profile. Empty until the gateway has pinned a baseline.
 #[tauri::command]
-fn list_tool_identities(state: State<RegistryState>) -> Result<Vec<ToolIdentity>, String> {
-    let reg = state
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    integrity::tool_identities(&reg.servers, &reg.profiles)
+async fn list_tool_identities(app: AppHandle) -> Result<Vec<ToolIdentity>, String> {
+    on_registry(app, move |state| {
+        let reg = state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        integrity::tool_identities(&reg.servers, &reg.profiles)
+    })
+    .await
 }
 
 /// Toggle PII pseudonymization of tool results (SBS-346).
 #[tauri::command]
-fn set_pii_redaction(state: State<RegistryState>, on: bool) -> Result<Registry, String> {
-    let (reg, _) = write_registry(state.inner(), |reg| {
-        reg.pii_redaction = on;
-        Ok(())
-    })?;
-    Ok(reg)
+async fn set_pii_redaction(app: AppHandle, on: bool) -> Result<Registry, String> {
+    on_registry(app, move |state| {
+        let (reg, _) = write_registry(state, |reg| {
+            reg.pii_redaction = on;
+            Ok(())
+        })?;
+        Ok(reg)
+    })
+    .await
 }
 
 /// Tools currently quarantined (blocked after a high-risk drift), across all profiles.
@@ -2049,31 +2198,34 @@ fn notify_new_quarantines(app: &AppHandle, list: &[serde_json::Value]) {
 /// Re-approve a quarantined tool so the gateway re-exposes it. Re-saving the registry
 /// nudges the gateway (which watches it) to rebuild and re-read the smaller set.
 #[tauri::command]
-fn release_quarantine(
-    state: State<RegistryState>,
+async fn release_quarantine(
+    app: AppHandle,
     profile: String,
     tool: String,
     expected_fingerprint: Option<String>,
     expected_record_id: Option<String>,
 ) -> Result<(), String> {
-    let prof = if profile.is_empty() {
-        None
-    } else {
-        Some(profile.as_str())
-    };
-    if let Some(expected) = expected_record_id {
-        integrity::release_record(prof, &tool, &expected)?;
-    } else if let Some(expected) = expected_fingerprint {
-        integrity::release_definition(prof, &tool, &expected)?;
-    } else {
-        crate::registry_controller::release_quarantine(prof, &tool)?;
-    }
-    // The quarantine release lives in the separate tool-pins file; the former blind re-save
-    // here was only a gateway mtime-nudge (which the no-op guard usually swallowed anyway)
-    // and it could revert a concurrent gateway/team write (SOU-23). Refresh the cache
-    // instead of blind-writing the possibly-stale snapshot.
-    reload_into_state(state.inner())?;
-    Ok(())
+    on_registry(app, move |state| {
+        let prof = if profile.is_empty() {
+            None
+        } else {
+            Some(profile.as_str())
+        };
+        if let Some(expected) = expected_record_id {
+            integrity::release_record(prof, &tool, &expected)?;
+        } else if let Some(expected) = expected_fingerprint {
+            integrity::release_definition(prof, &tool, &expected)?;
+        } else {
+            crate::registry_controller::release_quarantine(prof, &tool)?;
+        }
+        // The quarantine release lives in the separate tool-pins file; the former blind re-save
+        // here was only a gateway mtime-nudge (which the no-op guard usually swallowed anyway)
+        // and it could revert a concurrent gateway/team write (SOU-23). Refresh the cache
+        // instead of blind-writing the possibly-stale snapshot.
+        reload_into_state(state)?;
+        Ok(())
+    })
+    .await
 }
 
 /// Re-approve every quarantined tool for a profile in one action.
@@ -2116,12 +2268,15 @@ async fn release_all_quarantine(
 /// takes effect for every client (including ones that don't forward env vars).
 /// Clients pick it up the next time they (re)spawn the gateway.
 #[tauri::command]
-fn set_lazy_discovery(state: State<RegistryState>, lazy: bool) -> Result<Registry, String> {
-    let (reg, _) = write_registry(state.inner(), |reg| {
-        reg.set_lazy_discovery(lazy);
-        Ok(())
-    })?;
-    Ok(reg)
+async fn set_lazy_discovery(app: AppHandle, lazy: bool) -> Result<Registry, String> {
+    on_registry(app, move |state| {
+        let (reg, _) = write_registry(state, |reg| {
+            reg.set_lazy_discovery(lazy);
+            Ok(())
+        })?;
+        Ok(reg)
+    })
+    .await
 }
 
 /// Enable or disable server-side "code mode" (the `toolport_run_script` meta-tool). The
@@ -2129,12 +2284,15 @@ fn set_lazy_discovery(state: State<RegistryState>, lazy: bool) -> Result<Registr
 /// it applies to every client without forwarding an env var. On by default (SOU-397);
 /// pass `enabled: false` as the kill switch.
 #[tauri::command]
-fn set_code_mode(state: State<RegistryState>, enabled: bool) -> Result<Registry, String> {
-    let (reg, _) = write_registry(state.inner(), |reg| {
-        reg.set_code_mode(enabled);
-        Ok(())
-    })?;
-    Ok(reg)
+async fn set_code_mode(app: AppHandle, enabled: bool) -> Result<Registry, String> {
+    on_registry(app, move |state| {
+        let (reg, _) = write_registry(state, |reg| {
+            reg.set_code_mode(enabled);
+            Ok(())
+        })?;
+        Ok(reg)
+    })
+    .await
 }
 
 /// Set (or clear) a client's discovery-mode override. `mode` is `"full" | "lazy" |
@@ -2142,16 +2300,19 @@ fn set_code_mode(state: State<RegistryState>, enabled: bool) -> Result<Registry,
 /// mode. The gateway resolves this live via `CONDUIT_CLIENT_ID`, so the change applies
 /// without reinstalling the client.
 #[tauri::command]
-fn set_client_discovery(
-    state: State<RegistryState>,
+async fn set_client_discovery(
+    app: AppHandle,
     client_id: String,
     mode: Option<String>,
 ) -> Result<Registry, String> {
-    let (reg, _) = write_registry(state.inner(), |reg| {
-        reg.set_client_discovery(&client_id, mode.as_deref());
-        Ok(())
-    })?;
-    Ok(reg)
+    on_registry(app, move |state| {
+        let (reg, _) = write_registry(state, |reg| {
+            reg.set_client_discovery(&client_id, mode.as_deref());
+            Ok(())
+        })?;
+        Ok(reg)
+    })
+    .await
 }
 
 /// Flush the in-memory registry to disk so the teams module (which reads the registry
@@ -2677,13 +2838,16 @@ async fn team_sync_status() -> crate::team_sync_status::SyncStatus {
 
 /// Leave the team: remove its merged servers, clear the connection and the token.
 #[tauri::command]
-fn personal_sync_local_only(
-    state: State<RegistryState>,
+async fn personal_sync_local_only(
+    app: AppHandle,
     server_id: String,
     local_only: bool,
 ) -> Result<Registry, String> {
-    crate::personal_sync::set_local_only(&server_id, local_only)?;
-    reload_into_state(state.inner())
+    on_registry(app, move |state| {
+        crate::personal_sync::set_local_only(&server_id, local_only)?;
+        reload_into_state(state)
+    })
+    .await
 }
 /// Pair this machine again with its own account after its sign-in went missing.
 #[tauri::command]
@@ -2694,15 +2858,18 @@ fn reconnect_sync(app: AppHandle) -> Result<(), String> {
     Ok(())
 }
 #[tauri::command]
-fn personal_sync_portable(
-    state: State<RegistryState>,
+async fn personal_sync_portable(
+    app: AppHandle,
     server_id: String,
     kind: String,
     key: String,
     enabled: bool,
 ) -> Result<Registry, String> {
-    crate::personal_sync::set_portable(&server_id, &kind, &key, enabled)?;
-    reload_into_state(state.inner())
+    on_registry(app, move |state| {
+        crate::personal_sync::set_portable(&server_id, &kind, &key, enabled)?;
+        reload_into_state(state)
+    })
+    .await
 }
 #[derive(serde::Deserialize)]
 struct PortableMark {
@@ -2712,41 +2879,53 @@ struct PortableMark {
 }
 /// All of a server's portable marks in one registry write, so a failure saves none.
 #[tauri::command]
-fn personal_sync_portable_many(
-    state: State<RegistryState>,
+async fn personal_sync_portable_many(
+    app: AppHandle,
     server_id: String,
     marks: Vec<PortableMark>,
 ) -> Result<Registry, String> {
-    let marks: Vec<_> = marks
-        .into_iter()
-        .map(|m| (m.kind, m.key, m.enabled))
-        .collect();
-    crate::personal_sync::set_portable_many(&server_id, &marks)?;
-    reload_into_state(state.inner())
+    on_registry(app, move |state| {
+        let marks: Vec<_> = marks
+            .into_iter()
+            .map(|m| (m.kind, m.key, m.enabled))
+            .collect();
+        crate::personal_sync::set_portable_many(&server_id, &marks)?;
+        reload_into_state(state)
+    })
+    .await
 }
 #[tauri::command]
-fn personal_sync_new_servers_local_only(
-    state: State<RegistryState>,
+async fn personal_sync_new_servers_local_only(
+    app: AppHandle,
     local_only: bool,
 ) -> Result<Registry, String> {
-    crate::personal_sync::set_new_servers_local_only(local_only)?;
-    reload_into_state(state.inner())
+    on_registry(app, move |state| {
+        crate::personal_sync::set_new_servers_local_only(local_only)?;
+        reload_into_state(state)
+    })
+    .await
 }
 #[tauri::command]
-fn personal_sync_finish_selection(state: State<RegistryState>) -> Result<Registry, String> {
-    crate::personal_sync::finish_local_selection()?;
-    reload_into_state(state.inner())
+async fn personal_sync_finish_selection(app: AppHandle) -> Result<Registry, String> {
+    on_registry(app, move |state| {
+        crate::personal_sync::finish_local_selection()?;
+        reload_into_state(state)
+    })
+    .await
 }
 
 #[tauri::command]
-fn personal_sync_resolve_conflict(
-    state: State<RegistryState>,
+async fn personal_sync_resolve_conflict(
+    app: AppHandle,
     id: String,
     expected: String,
     keep_mine: bool,
 ) -> Result<Registry, String> {
-    crate::personal_sync::resolve_conflict(&id, &expected, keep_mine)?;
-    reload_into_state(state.inner())
+    on_registry(app, move |state| {
+        crate::personal_sync::resolve_conflict(&id, &expected, keep_mine)?;
+        reload_into_state(state)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -3043,12 +3222,15 @@ fn open_exports_dir() -> Result<(), String> {
 }
 
 #[tauri::command]
-fn dismiss_removed_features_notice(state: State<RegistryState>) -> Result<Registry, String> {
-    let (reg, _) = write_registry(state.inner(), |reg| {
-        reg.dismiss_removed_features_notice();
-        Ok(())
-    })?;
-    Ok(reg)
+async fn dismiss_removed_features_notice(app: AppHandle) -> Result<Registry, String> {
+    on_registry(app, move |state| {
+        let (reg, _) = write_registry(state, |reg| {
+            reg.dismiss_removed_features_notice();
+            Ok(())
+        })?;
+        Ok(reg)
+    })
+    .await
 }
 
 /// Serialize the user's servers into a shareable setup (server definitions only,
@@ -3056,35 +3238,13 @@ fn dismiss_removed_features_notice(state: State<RegistryState>) -> Result<Regist
 /// curated server set can be shared without leaking any credentials. An optional
 /// name/description lets the sharer label the set.
 #[tauri::command]
-fn export_config(
-    state: State<RegistryState>,
+async fn export_config(
+    app: AppHandle,
     name: Option<String>,
     description: Option<String>,
     server_ids: Option<Vec<String>>,
 ) -> Result<String, String> {
-    let reg = state
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    serde_json::to_string_pretty(&build_export(
-        &reg,
-        name.as_deref(),
-        description.as_deref(),
-        server_ids.as_deref(),
-    ))
-    .map_err(|e| e.to_string())
-}
-
-/// Write a shareable setup to a file on disk (the path comes from a save dialog).
-/// Same content as export_config; just easier to hand to a teammate than a paste.
-#[tauri::command]
-fn export_config_to_path(
-    state: State<RegistryState>,
-    path: String,
-    name: Option<String>,
-    description: Option<String>,
-    server_ids: Option<Vec<String>>,
-) -> Result<(), String> {
-    let json = {
+    on_registry(app, move |state| {
         let reg = state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -3094,9 +3254,37 @@ fn export_config_to_path(
             description.as_deref(),
             server_ids.as_deref(),
         ))
-        .map_err(|e| e.to_string())?
-    };
-    std::fs::write(&path, json).map_err(|e| format!("Couldn't write the file: {e}"))
+        .map_err(|e| e.to_string())
+    })
+    .await
+}
+
+/// Write a shareable setup to a file on disk (the path comes from a save dialog).
+/// Same content as export_config; just easier to hand to a teammate than a paste.
+#[tauri::command]
+async fn export_config_to_path(
+    app: AppHandle,
+    path: String,
+    name: Option<String>,
+    description: Option<String>,
+    server_ids: Option<Vec<String>>,
+) -> Result<(), String> {
+    on_registry(app, move |state| {
+        let json = {
+            let reg = state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            serde_json::to_string_pretty(&build_export(
+                &reg,
+                name.as_deref(),
+                description.as_deref(),
+                server_ids.as_deref(),
+            ))
+            .map_err(|e| e.to_string())?
+        };
+        std::fs::write(&path, json).map_err(|e| format!("Couldn't write the file: {e}"))
+    })
+    .await
 }
 
 /// Export the audit log to a file (path from a save dialog). `format` is "csv" or
@@ -3104,8 +3292,11 @@ fn export_config_to_path(
 /// error text come from untrusted downstream servers. Exports the full retained
 /// log, which the audit module already caps.
 #[tauri::command]
-fn export_audit_to_path(path: String, format: String) -> Result<(), String> {
-    crate::diagnostics_controller::export_audit(std::path::Path::new(&path), &format)
+async fn export_audit_to_path(path: String, format: String) -> Result<(), String> {
+    off_main_thread(move || {
+        crate::diagnostics_controller::export_audit(std::path::Path::new(&path), &format)
+    })
+    .await
 }
 
 /// POST a shareable setup (the secret-stripped JSON from `export_config`) to the
@@ -3205,29 +3396,33 @@ fn deliver_shared_import(handle: &tauri::AppHandle, id: String) {
 /// the reviewed names in `selected`; secret values are never included, so each
 /// new server is left for the user to vault.
 #[tauri::command]
-fn import_config(
-    state: State<RegistryState>,
+async fn import_config(
+    app: AppHandle,
     json: String,
     selected: Option<Vec<String>>,
 ) -> Result<Registry, String> {
-    let (reg, _) = write_registry(state.inner(), |reg| {
-        apply_import(reg, &json, selected.as_deref())
-    })?;
-    Ok(reg)
+    on_registry(app, move |state| {
+        let (reg, _) = write_registry(state, |reg| apply_import(reg, &json, selected.as_deref()))?;
+        Ok(reg)
+    })
+    .await
 }
 
 /// Read a shared-setup file from disk (path from an open dialog), capped so a
 /// malicious or accidental huge file can't OOM the app. The contents go to the UI
 /// for a preview/confirm step; nothing is imported here.
 #[tauri::command]
-fn read_setup_file(path: String) -> Result<String, String> {
-    const MAX_SETUP_BYTES: u64 = 4 * 1024 * 1024;
-    if let Ok(meta) = std::fs::metadata(&path) {
-        if meta.len() > MAX_SETUP_BYTES {
-            return Err("That file is too large to be a Toolport setup.".to_string());
+async fn read_setup_file(path: String) -> Result<String, String> {
+    off_main_thread(move || {
+        const MAX_SETUP_BYTES: u64 = 4 * 1024 * 1024;
+        if let Ok(meta) = std::fs::metadata(&path) {
+            if meta.len() > MAX_SETUP_BYTES {
+                return Err("That file is too large to be a Toolport setup.".to_string());
+            }
         }
-    }
-    std::fs::read_to_string(&path).map_err(|e| format!("Couldn't read the file: {e}"))
+        std::fs::read_to_string(&path).map_err(|e| format!("Couldn't read the file: {e}"))
+    })
+    .await
 }
 
 /// One server a shared setup would add. The UI shows the exact command/args/url so
@@ -3292,40 +3487,43 @@ async fn preview_import_servers(
 
 /// Parse a shared setup and report what it WOULD add, without importing anything.
 #[tauri::command]
-fn preview_import(state: State<RegistryState>, json: String) -> Result<Vec<ImportItem>, String> {
-    #[derive(serde::Deserialize)]
-    struct Doc {
-        servers: Vec<ServerEntry>,
-    }
-    let doc: Doc =
-        serde_json::from_str(&json).map_err(|e| crate::sharing_controller::not_a_setup(&e))?;
-    let reg = state
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    Ok(doc
-        .servers
-        .into_iter()
-        .map(|s| {
-            let is_new = !reg
-                .servers
-                .iter()
-                .any(|e| e.name.eq_ignore_ascii_case(&s.name));
-            ImportItem {
-                reference_review: crate::sharing_controller::import_review_lines(&s),
-                key: None,
-                name: s.name,
-                transport: s.transport,
-                command: s.command,
-                args: s.args,
-                url: s.url,
-                is_new,
-                credentials: Vec::new(),
-                unsupported: None,
-                source_name: None,
-                connection: None,
-            }
-        })
-        .collect())
+async fn preview_import(app: AppHandle, json: String) -> Result<Vec<ImportItem>, String> {
+    on_registry(app, move |state| {
+        #[derive(serde::Deserialize)]
+        struct Doc {
+            servers: Vec<ServerEntry>,
+        }
+        let doc: Doc =
+            serde_json::from_str(&json).map_err(|e| crate::sharing_controller::not_a_setup(&e))?;
+        let reg = state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Ok(doc
+            .servers
+            .into_iter()
+            .map(|s| {
+                let is_new = !reg
+                    .servers
+                    .iter()
+                    .any(|e| e.name.eq_ignore_ascii_case(&s.name));
+                ImportItem {
+                    reference_review: crate::sharing_controller::import_review_lines(&s),
+                    key: None,
+                    name: s.name,
+                    transport: s.transport,
+                    command: s.command,
+                    args: s.args,
+                    url: s.url,
+                    is_new,
+                    credentials: Vec::new(),
+                    unsupported: None,
+                    source_name: None,
+                    connection: None,
+                }
+            })
+            .collect())
+    })
+    .await
 }
 
 /// Build a shareable setup document: server definitions only, with the gateway
@@ -5504,6 +5702,52 @@ mod tests {
     use crate::registry::{arg_looks_secret, redact_url_userinfo};
     use crate::registry_controller::import_client_servers_for_migration;
     use registry::EnvVar;
+
+    #[test]
+    fn blocking_commands_run_in_the_order_they_arrived() {
+        // Workers start in reverse ticket order, as a busy pool might schedule them;
+        // each must still wait its turn, so the later write cannot land first.
+        let order: &'static CommandOrder = Box::leak(Box::new(CommandOrder {
+            next: std::sync::atomic::AtomicU64::new(0),
+            serving: Mutex::new(0),
+            turn: std::sync::Condvar::new(),
+        }));
+        let tickets: Vec<u64> = (0..4).map(|_| order.take_ticket()).collect();
+        let ran = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let workers: Vec<_> = tickets
+            .into_iter()
+            .rev()
+            .map(|ticket| {
+                let ran = ran.clone();
+                std::thread::spawn(move || {
+                    let _turn = order.wait_for(ticket);
+                    ran.lock().unwrap().push(ticket);
+                })
+            })
+            .collect();
+        for worker in workers {
+            worker.join().unwrap();
+        }
+        assert_eq!(*ran.lock().unwrap(), vec![0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn a_panicking_command_still_hands_over_its_turn() {
+        let order: &'static CommandOrder = Box::leak(Box::new(CommandOrder {
+            next: std::sync::atomic::AtomicU64::new(0),
+            serving: Mutex::new(0),
+            turn: std::sync::Condvar::new(),
+        }));
+        let first = order.take_ticket();
+        let second = order.take_ticket();
+        let panicked = std::thread::spawn(move || {
+            let _turn = order.wait_for(first);
+            panic!("command failed");
+        })
+        .join();
+        assert!(panicked.is_err());
+        let _turn = order.wait_for(second);
+    }
 
     #[test]
     fn editor_test_server_snapshot_clears_recreated_credentials_before_connecting() {
