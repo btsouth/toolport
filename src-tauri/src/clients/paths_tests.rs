@@ -151,6 +151,9 @@ const CLIENT_PATHS: &[(&str, &str, Expect)] = &[
     ("aiderdesk", "JsonMcpServers", |h, _| {
         h.join(".aider-desk/mcp-servers.json")
     }),
+    ("cortex-code", "JsonDroidMcpServers", |h, _| {
+        h.join(".snowflake/cortex/mcp.json")
+    }),
     ("tabnine", "JsonMcpServers", |h, _| {
         h.join(".tabnine/mcp_servers.json")
     }),
@@ -2154,4 +2157,49 @@ fn aiderdesk_connect_and_disconnect_round_trip() {
     finish_uninstall("aiderdesk", &outcome).unwrap();
     let restored = std::fs::read_to_string(&file).unwrap();
     assert_eq!(restored, original);
+}
+
+#[test]
+fn cortex_code_ignores_relative_snowflake_home() {
+    let fixture = Fixture::new("cortex-code-relative-home");
+    let _env = EnvRestore::set("SNOWFLAKE_HOME", Path::new("relative-snowflake-home"));
+    assert_eq!(
+        cortex_code_path(),
+        Some(fixture.home.join(".snowflake/cortex/mcp.json"))
+    );
+}
+
+#[test]
+fn cortex_code_detects_only_the_active_config_directory() {
+    let fixture = Fixture::new("cortex-code-detect");
+    let detect = || detect_client("cortex-code").unwrap();
+    let default = fixture.home.join(".snowflake/cortex/mcp.json");
+    {
+        let _env = EnvRestore::unset("SNOWFLAKE_HOME");
+        let row = detect();
+        assert_eq!(Path::new(&row.config_path), default);
+        assert!(!row.app_present);
+    }
+
+    // The fixture sets SNOWFLAKE_HOME to an empty value.
+    std::fs::create_dir_all(default.parent().unwrap()).unwrap();
+    let row = detect();
+    assert_eq!(Path::new(&row.config_path), default);
+    assert!(row.app_present);
+    assert!(!row.config_exists);
+    write(&default, &json!({"mcpServers": {}}));
+
+    let override_root = fixture.data.dir.join("override-snowflake");
+    let override_path = override_root.join("cortex/mcp.json");
+    let _env = EnvRestore::set("SNOWFLAKE_HOME", &override_root);
+    let row = detect();
+    assert_eq!(Path::new(&row.config_path), override_path);
+    assert!(!row.app_present);
+    assert!(!row.config_exists);
+    assert!(!override_root.exists());
+
+    std::fs::create_dir_all(override_path.parent().unwrap()).unwrap();
+    let row = detect();
+    assert!(row.app_present);
+    assert!(!row.config_exists);
 }

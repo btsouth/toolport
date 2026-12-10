@@ -1144,6 +1144,7 @@ fn resolve_client_config_path(
         "workbuddy-ai" => home.join(".workbuddy-ai").join("mcp.json"),
         "codebuddy-code" => home.join(".codebuddy").join(".mcp.json"),
         "aiderdesk" => home.join(".aider-desk").join("mcp-servers.json"),
+        "cortex-code" => home.join(".snowflake").join("cortex").join("mcp.json"),
         "tabnine" => home.join(".tabnine").join("mcp_servers.json"),
         "tabnine-cli" => home.join(".tabnine").join("agent").join("settings.json"),
         "lm-studio" => home.join(".lmstudio").join("mcp.json"),
@@ -1848,6 +1849,7 @@ fn resolve_client_config_path_linux_in(
         "workbuddy-ai" => home.join(".workbuddy-ai").join("mcp.json"),
         "codebuddy-code" => home.join(".codebuddy").join(".mcp.json"),
         "aiderdesk" => home.join(".aider-desk").join("mcp-servers.json"),
+        "cortex-code" => home.join(".snowflake").join("cortex").join("mcp.json"),
         "tabnine" => home.join(".tabnine").join("mcp_servers.json"),
         "tabnine-cli" => home.join(".tabnine").join("agent").join("settings.json"),
         "lm-studio" => home.join(".lmstudio").join("mcp.json"),
@@ -2881,6 +2883,15 @@ fn resolve_aiderdesk_path_without_home(
     Some(resolve_aiderdesk_path(home?, env))
 }
 
+/// Per the maintainer's guidance, ignore empty or relative `SNOWFLAKE_HOME`
+/// values and fall back to `~/.snowflake/cortex/mcp.json`.
+fn cortex_code_path() -> Option<PathBuf> {
+    if let Some(root) = absolute_env_dir(client_path_env("SNOWFLAKE_HOME")) {
+        return Some(root.join("cortex").join("mcp.json"));
+    }
+    client_config_path("cortex-code")
+}
+
 fn lm_studio_path() -> Option<PathBuf> {
     Some(resolve_lm_studio_home(&home()?).join("mcp.json"))
 }
@@ -3798,6 +3809,19 @@ fn defs() -> Vec<ClientDef> {
             // Relocated by an absolute `AIDER_DESK_HOME_DIR` or a single directory name in
             // `AIDER_DESK_DIR`.
             path: aiderdesk_path,
+            plugin_scan: None,
+        },
+        ClientDef {
+            location: None,
+            id: "cortex-code",
+            discovery: discovery::capabilities("cortex-code"),
+            tool_names: None,
+            name: "Snowflake Cortex Code",
+            format: Format::JsonDroidMcpServers,
+            uses_connectors: false,
+            // CLI and Desktop share ~/.snowflake/cortex/mcp.json (mcpServers).
+            // https://docs.snowflake.com/en/user-guide/cortex-code/cortex-code-mcp#configuration-file
+            path: cortex_code_path,
             plugin_scan: None,
         },
         ClientDef {
@@ -11929,6 +11953,7 @@ fn isolated_client_env(root: &Path) -> Vec<EnvRestore> {
         "CODEBUDDY_CONFIG_DIR",
         "AIDER_DESK_HOME_DIR",
         "AIDER_DESK_DIR",
+        "SNOWFLAKE_HOME",
     ]
     .into_iter()
     .map(|key| EnvRestore::set(key, Path::new("")))
@@ -17878,6 +17903,93 @@ command = "npx"
             assert_eq!(rules.path, home.join(".commandcode").join("AGENTS.md"));
             assert_eq!(rules.strategy, crate::instructions::Strategy::SentinelBlock);
         }
+    }
+
+    #[test]
+    fn cortex_code_reads_typed_and_untyped_servers() {
+        let content = r#"{
+          "mcpServers": {
+            "local": {"type": "stdio", "command": "uvx", "args": ["example-mcp"], "env": {"MODE": "dev"}},
+            "remote": {"type": "http", "url": "https://example.com/mcp", "headers": {"Authorization": "Bearer fixture"}},
+            "events": {"type": "sse", "url": "https://example.com/events"},
+            "desktop-local": {"command": "npx"},
+            "desktop-remote": {"url": "https://example.com/desktop"}
+          }
+        }"#;
+        let def = find_def("cortex-code").unwrap();
+        let servers = parse_client_content(def.format, content).unwrap();
+        assert_eq!(servers.len(), 5);
+        let by_name = |name: &str| servers.iter().find(|server| server.name == name).unwrap();
+
+        let local = by_name("local");
+        assert_eq!(local.transport, "stdio");
+        assert_eq!(local.command.as_deref(), Some("uvx"));
+        assert_eq!(local.args, ["example-mcp"]);
+        assert_eq!(local.env_keys, ["MODE"]);
+        let remote = by_name("remote");
+        assert_eq!(remote.transport, "http");
+        assert_eq!(remote.url.as_deref(), Some("https://example.com/mcp"));
+        assert_eq!(remote.env_keys, ["Authorization"]);
+        assert_eq!(by_name("events").transport, "sse");
+        assert_eq!(by_name("desktop-local").transport, "stdio");
+        assert_eq!(by_name("desktop-remote").transport, "http");
+    }
+
+    #[test]
+    fn cortex_code_writes_explicit_transport_types() {
+        let fixture = paths_tests::Fixture::new("cortex-code-transports");
+        let path = fixture.home.join(".snowflake/cortex/mcp.json");
+        let servers = [
+            stdio("local"),
+            remote("remote-http", "http"),
+            remote("remote-sse", "sse"),
+        ];
+        write_servers("cortex-code", &servers).unwrap();
+
+        let root = paths_tests::read(&path);
+        let written = &root["mcpServers"];
+        assert_eq!(written["local"]["type"], "stdio");
+        assert_eq!(written["local"]["env"]["TOKEN"], "plain-value");
+        for (name, transport) in [("remote-http", "http"), ("remote-sse", "sse")] {
+            assert_eq!(written[name]["type"], transport);
+            assert_eq!(written[name]["headers"]["Authorization"], "Bearer fixture");
+        }
+    }
+
+    #[test]
+    fn cortex_code_connect_and_disconnect_preserve_unrelated_config() {
+        let fixture = paths_tests::Fixture::new("cortex-code-connect");
+        let custom_home = fixture.data.dir.join("custom-snowflake");
+        let _env = EnvRestore::set("SNOWFLAKE_HOME", &custom_home);
+        let path = custom_home.join("cortex/mcp.json");
+        let original = serde_json::json!({
+            "mcpServers": {
+                "local": {"command": "uvx", "args": ["example-mcp"], "enabled": true},
+                "remote": {"type": "http", "url": "https://example.com/mcp", "headers": {"X-Mode": "dev"}}
+            },
+            "preferences": {"enabled": true}
+        });
+        paths_tests::write(&path, &original);
+
+        install_gateway("cortex-code", None).unwrap();
+        let mut connected = paths_tests::read(&path);
+        let gateway = connected["mcpServers"]
+            .as_object_mut()
+            .unwrap()
+            .remove(GATEWAY_ENTRY_NAME)
+            .unwrap();
+        assert_eq!(gateway["type"], "stdio");
+        assert_eq!(gateway["env"][crate::brand::CLIENT_ID], "cortex-code");
+        assert_eq!(connected, original);
+
+        // Disconnect also preserves user edits made since Connect.
+        connected["mcpServers"]["local"]["enabled"] = serde_json::json!(false);
+        let mut edited = connected.clone();
+        edited["mcpServers"][GATEWAY_ENTRY_NAME] = gateway;
+        paths_tests::write(&path, &edited);
+        let outcome = uninstall_gateway("cortex-code").unwrap();
+        finish_uninstall("cortex-code", &outcome).unwrap();
+        assert_eq!(paths_tests::read(&path), connected);
     }
 
     #[test]

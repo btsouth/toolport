@@ -2468,6 +2468,18 @@
       }
     },
     {
+      "id": "cortex-code",
+      "evidence": "documentation only",
+      "initialize": null,
+      "initialMethods": [],
+      "listChanged": {
+        "supported": null,
+        "detail": "unverified"
+      },
+      "source": "https://docs.snowflake.com/en/user-guide/cortex-code/cortex-code-mcp#configuration-file",
+      "observedSessionKind": null
+    },
+    {
       "id": "tabnine",
       "evidence": "documentation only",
       "initialize": null,
