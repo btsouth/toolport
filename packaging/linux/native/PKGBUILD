@@ -22,7 +22,9 @@ makedepends=('cargo' 'desktop-file-utils' 'appstream' 'zip')
 # existing preview install in place.
 conflicts=('toolport-bin' 'toolport-native-preview')
 replaces=('toolport-native-preview')
-options=('!lto')
+# Cargo's release profile strips symbols and enables thin LTO with codegen-units=1;
+# Arch's default debug option injects -C debuginfo=2 and OOM-kills rustc in CI.
+options=('!lto' '!debug')
 source=("toolport-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz"
         "toolport.install"
         "disconnect-users.sh")
@@ -32,8 +34,11 @@ sha256sums=('96b76f5cd08959c83df5e6ba317725b7326916019f9895d2a3ebce8756d681ff'
 
 build() {
   cd "toolport-$pkgver/src-tauri"
+  # Link one binary at a time so thin LTO stays within runner memory limits.
   cargo build --release --locked --no-default-features \
-    --features gtk-desktop,search-static --bin toolport-gtk --bin toolport-gateway
+    --features gtk-desktop,search-static --bin toolport-gtk
+  cargo build --release --locked --no-default-features \
+    --features gtk-desktop,search-static --bin toolport-gateway
 }
 
 check() {
