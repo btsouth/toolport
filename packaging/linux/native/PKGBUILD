@@ -26,7 +26,7 @@ options=('!lto')
 source=("toolport-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz"
         "toolport.install"
         "disconnect-users.sh")
-sha256sums=('SKIP'
+sha256sums=('96b76f5cd08959c83df5e6ba317725b7326916019f9895d2a3ebce8756d681ff'
             '0083ee13186ff966eb3c5379a75e2f1107e4f51fbeb9cd213ffa807acc7b97ab'
             '84fab489c8c11413a32f51e7cc4d8f00a52ca63a1ff35b560d7bbd8e9b8dc68b')
 
