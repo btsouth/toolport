@@ -6,6 +6,11 @@ Entries before the rename below shipped under the project's former name, Conduit
 
 ## [Unreleased]
 
+### Added
+
+- Support for NullClaw's stdio and HTTP MCP servers in `~/.nullclaw/config.json`
+  or the directory selected by `NULLCLAW_HOME` (#1488).
+
 ## [2.4.8] - 2026-12-10
 
 Toolport 2.4.8 adds support for AiderDesk and Snowflake Cortex Code and makes

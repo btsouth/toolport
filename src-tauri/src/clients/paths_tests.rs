@@ -154,6 +154,9 @@ const CLIENT_PATHS: &[(&str, &str, Expect)] = &[
     ("cortex-code", "JsonDroidMcpServers", |h, _| {
         h.join(".snowflake/cortex/mcp.json")
     }),
+    ("nullclaw", "JsonNullClawMcpServers", |h, _| {
+        h.join(".nullclaw/config.json")
+    }),
     ("tabnine", "JsonMcpServers", |h, _| {
         h.join(".tabnine/mcp_servers.json")
     }),

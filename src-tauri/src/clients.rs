@@ -53,6 +53,7 @@ pub use t3code::{
 mod legacy_shared_http_tests;
 mod moved;
 mod mutation;
+mod nullclaw;
 #[cfg(test)]
 mod paths_tests;
 pub mod recovery;
@@ -193,6 +194,8 @@ enum Format {
     /// Amp's shared settings file stores servers under the literal dotted
     /// top-level key `amp.mcpServers` (not a nested `amp` object).
     JsonAmpMcpServers,
+    /// NullClaw stores a top-level mcp_servers map in its shared config.json.
+    JsonNullClawMcpServers,
     /// Qwen Code's top-level `mcpServers` object. Stdio entries use the standard
     /// command/args/env shape, while remote entries distinguish SSE (`url`) from
     /// streamable HTTP (`httpUrl`) and store credentials under `headers`.
@@ -1145,6 +1148,7 @@ fn resolve_client_config_path(
         "codebuddy-code" => home.join(".codebuddy").join(".mcp.json"),
         "aiderdesk" => home.join(".aider-desk").join("mcp-servers.json"),
         "cortex-code" => home.join(".snowflake").join("cortex").join("mcp.json"),
+        "nullclaw" => home.join(".nullclaw").join("config.json"),
         "tabnine" => home.join(".tabnine").join("mcp_servers.json"),
         "tabnine-cli" => home.join(".tabnine").join("agent").join("settings.json"),
         "lm-studio" => home.join(".lmstudio").join("mcp.json"),
@@ -1850,6 +1854,7 @@ fn resolve_client_config_path_linux_in(
         "codebuddy-code" => home.join(".codebuddy").join(".mcp.json"),
         "aiderdesk" => home.join(".aider-desk").join("mcp-servers.json"),
         "cortex-code" => home.join(".snowflake").join("cortex").join("mcp.json"),
+        "nullclaw" => home.join(".nullclaw").join("config.json"),
         "tabnine" => home.join(".tabnine").join("mcp_servers.json"),
         "tabnine-cli" => home.join(".tabnine").join("agent").join("settings.json"),
         "lm-studio" => home.join(".lmstudio").join("mcp.json"),
@@ -3822,6 +3827,19 @@ fn defs() -> Vec<ClientDef> {
             // CLI and Desktop share ~/.snowflake/cortex/mcp.json (mcpServers).
             // https://docs.snowflake.com/en/user-guide/cortex-code/cortex-code-mcp#configuration-file
             path: cortex_code_path,
+            plugin_scan: None,
+        },
+        ClientDef {
+            location: None,
+            id: "nullclaw",
+            discovery: discovery::capabilities("nullclaw"),
+            tool_names: None,
+            name: "NullClaw",
+            format: Format::JsonNullClawMcpServers,
+            uses_connectors: false,
+            // ~/.nullclaw/config.json or $NULLCLAW_HOME/config.json.
+            // https://github.com/nullclaw/nullclaw/blob/main/src/config_paths.zig
+            path: nullclaw::path,
             plugin_scan: None,
         },
         ClientDef {
@@ -5971,6 +5989,11 @@ pub(crate) fn import_definition(
     let def = find_def(&client.id).ok_or("Unknown client")?;
     let definition = moved::definition(def.format, Path::new(&client.config_path), name)
         .map_err(|_| "Could not read imported credentials. Client config unchanged.".to_string())?;
+    if matches!(def.format, Format::JsonNullClawMcpServers) {
+        return definition
+            .map(|definition| nullclaw::normalized_server(name, &definition))
+            .transpose();
+    }
     if matches!(def.format, Format::JsonNanobotMcp) {
         return definition
             .map(|definition| nanobot::normalized_server(name, &definition))
@@ -6010,6 +6033,7 @@ fn parse_client_content(format: Format, content: &str) -> Result<Vec<McpServer>,
         Format::JsonCopilotMcpServers => parse_json(content, "mcpServers"),
         Format::JsonDroidMcpServers => parse_json(content, "mcpServers"),
         Format::JsonAmpMcpServers => parse_json(content, "amp.mcpServers"),
+        Format::JsonNullClawMcpServers => nullclaw::parse(content),
         Format::JsonQwenMcpServers => parse_qwen_json(content),
         Format::JsonKimiMcpServers => parse_json(content, "mcpServers"),
         Format::JsonAuggieMcpServers => parse_json(content, "mcpServers"),
@@ -9343,6 +9367,7 @@ fn write_format(
         Format::JsonCopilotMcpServers => write_copilot_json(path, servers)?,
         Format::JsonDroidMcpServers => write_droid_json(path, servers)?,
         Format::JsonAmpMcpServers => write_json(path, "amp.mcpServers", servers, true)?,
+        Format::JsonNullClawMcpServers => nullclaw::write_servers(path, servers)?,
         Format::JsonQwenMcpServers => write_qwen_json(path, servers)?,
         Format::JsonKimiMcpServers => write_kimi_json(path, servers)?,
         Format::JsonAuggieMcpServers => write_auggie_json(path, servers)?,
@@ -10286,6 +10311,7 @@ fn config_is_whole_app_state(client_id: &str) -> bool {
             | "reasonix"
             | "openclaw"
             | "nanobot"
+            | "nullclaw"
             | "tabnine-cli"
             | "codebuddy-code"
     )
@@ -10355,6 +10381,7 @@ fn edit_format(
         Format::JsonCopilotMcpServers => edit_copilot_json_gateway(path, entry)?,
         Format::JsonDroidMcpServers => edit_droid_json_gateway(path, entry)?,
         Format::JsonAmpMcpServers => edit_json_gateway(path, "amp.mcpServers", entry, true)?,
+        Format::JsonNullClawMcpServers => nullclaw::edit_gateway(path, entry)?,
         Format::JsonQwenMcpServers => edit_qwen_json_gateway(path, entry)?,
         Format::JsonKimiMcpServers => edit_kimi_json_gateway(path, entry)?,
         Format::JsonAuggieMcpServers => edit_auggie_json_gateway(path, entry)?,
@@ -11954,6 +11981,7 @@ fn isolated_client_env(root: &Path) -> Vec<EnvRestore> {
         "AIDER_DESK_HOME_DIR",
         "AIDER_DESK_DIR",
         "SNOWFLAKE_HOME",
+        "NULLCLAW_HOME",
     ]
     .into_iter()
     .map(|key| EnvRestore::set(key, Path::new("")))
@@ -17990,6 +18018,120 @@ command = "npx"
         let outcome = uninstall_gateway("cortex-code").unwrap();
         finish_uninstall("cortex-code", &outcome).unwrap();
         assert_eq!(paths_tests::read(&path), connected);
+    }
+
+    #[test]
+    fn nullclaw_reads_native_stdio_and_http_without_exposing_values() {
+        let format = find_def("nullclaw").unwrap().format;
+        let content = r#"{"mcp_servers":{
+            "local":{"command":"uvx","args":["example"],"env":{"MODE":"dev"}},
+            "remote":{"transport":"http","url":"https://example.com/mcp","headers":{"Authorization":"Bearer fixture"}},
+            "inferred":{"url":"https://example.org/mcp"}
+        }}"#;
+        let servers = parse_client_content(format, content).unwrap();
+        assert_eq!(servers.len(), 3);
+        assert_eq!(servers[0].transport, "http");
+        assert_eq!(servers[1].transport, "stdio");
+        assert_eq!(servers[1].command.as_deref(), Some("uvx"));
+        assert_eq!(servers[1].args, ["example"]);
+        assert_eq!(servers[1].env_keys, ["MODE"]);
+        assert_eq!(servers[2].transport, "http");
+        assert_eq!(servers[2].url.as_deref(), Some("https://example.com/mcp"));
+        assert_eq!(servers[2].env_keys, ["Authorization"]);
+        assert!(!serde_json::to_string(&servers)
+            .unwrap()
+            .contains("Bearer fixture"));
+    }
+
+    #[test]
+    fn nullclaw_import_only_uses_the_selected_transport() {
+        let def = serde_json::json!({
+            "transport":"http", "url":"https://example.org/mcp", "headers":{"X-Mode":"dev"},
+            "command":"unused", "env":{"IGNORED":"value"}, "type":"sse"
+        });
+        let http = nullclaw::normalized_server("test", &def).unwrap();
+        assert_eq!(
+            http,
+            serde_json::json!({"url":"https://example.org/mcp", "headers":{"X-Mode":"dev"}})
+        );
+        let local = nullclaw::normalized_server(
+            "test",
+            &serde_json::json!({
+                "transport":"stdio", "command":"uvx", "url":"https://unused.example.com"
+            }),
+        )
+        .unwrap();
+        assert_eq!(local, serde_json::json!({"command":"uvx"}));
+    }
+
+    #[test]
+    fn nullclaw_writes_round_trip_and_rejects_sse() {
+        let fixture = paths_tests::Fixture::new("nullclaw-write");
+        let path = fixture.home.join(".nullclaw/config.json");
+        let _relative = EnvRestore::set("NULLCLAW_HOME", Path::new("relative"));
+        paths_tests::write(&path, &serde_json::json!({"agents":{"defaults":{}}}));
+        write_servers("nullclaw", &[stdio("local"), remote("remote", "http")]).unwrap();
+        let root = paths_tests::read(&path);
+        assert_eq!(root["agents"]["defaults"], serde_json::json!({}));
+        assert_eq!(root["mcp_servers"]["local"]["env"]["TOKEN"], "plain-value");
+        let http = &root["mcp_servers"]["remote"];
+        assert_eq!(http["transport"], "http");
+        assert_eq!(http["headers"]["Authorization"], "Bearer fixture");
+        assert!(http.get("type").is_none());
+        let format = find_def("nullclaw").unwrap().format;
+        let servers = parse_client_content(format, &root.to_string()).unwrap();
+        assert_eq!(servers.len(), 2);
+        assert_eq!(servers[0].transport, "stdio");
+        assert_eq!(servers[1].transport, "http");
+        assert_eq!(
+            servers[1].url.as_deref(),
+            Some("https://remote.example.com/mcp")
+        );
+        assert!(write_servers("nullclaw", &[remote("events", "sse")]).is_err());
+        assert_eq!(paths_tests::read(&path), root);
+    }
+
+    #[test]
+    fn nullclaw_connect_and_disconnect_preserve_user_changes_in_custom_home() {
+        let fixture = paths_tests::Fixture::new("nullclaw-connect");
+        let custom = fixture.data.dir.join("custom-nullclaw");
+        let _env = EnvRestore::set("NULLCLAW_HOME", &custom);
+        let path = custom.join("config.json");
+        let mut original = serde_json::json!({
+            "mcp_servers":{"native":{"command":"node","timeout_ms":1234}},
+            "agents":{"defaults":{"model":"before"}}
+        });
+        paths_tests::write(&path, &original);
+        let installed = install_gateway("nullclaw", None).unwrap();
+        let mut connected = paths_tests::read(&path);
+        let gateway = &connected["mcp_servers"][GATEWAY_ENTRY_NAME];
+        assert_eq!(gateway["env"][crate::brand::CLIENT_ID], "nullclaw");
+        assert_eq!(gateway["command"], installed.managed.unwrap().command);
+        connected["agents"]["defaults"]["model"] = serde_json::json!("after");
+        original["agents"] = connected["agents"].clone();
+        paths_tests::write(&path, &connected);
+        let outcome = uninstall_gateway("nullclaw").unwrap();
+        finish_uninstall("nullclaw", &outcome).unwrap();
+        assert_eq!(paths_tests::read(&path), original);
+    }
+
+    #[test]
+    fn nullclaw_refuses_to_overwrite_invalid_shared_config() {
+        assert!(find_def("nullclaw").is_some());
+        let fixture = paths_tests::Fixture::new("nullclaw-invalid");
+        let path = fixture.home.join(".nullclaw/config.json");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        for content in [
+            "[]",
+            r#"{"mcp_servers":[]}"#,
+            r#"{"mcp_servers":{},"mcp_servers":{}}"#,
+            r#"{"mcp_servers":{"bad":{"transport":"sse","url":"https://example.org"}}}"#,
+        ] {
+            std::fs::write(&path, content).unwrap();
+            assert!(install_gateway("nullclaw", None).is_err());
+            assert!(write_servers("nullclaw", &[stdio("local")]).is_err());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), content);
+        }
     }
 
     #[test]

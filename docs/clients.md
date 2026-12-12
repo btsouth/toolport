@@ -45,6 +45,7 @@ below for you, so you never have to edit these by hand.
 | CodeBuddy Code          | `~/.codebuddy/.mcp.json` (or `~/.codebuddy/mcp.json`, `~/.codebuddy.json`, `CODEBUDDY_CONFIG_DIR`)                                                                           | JSONC (`mcpServers`)               |
 | AiderDesk               | `~/.aider-desk/mcp-servers.json` (or `AIDER_DESK_HOME_DIR`, `AIDER_DESK_DIR`)                                                                                                | JSON (`mcpServers`)                |
 | Snowflake Cortex Code   | `$SNOWFLAKE_HOME/cortex/mcp.json` (default `~/.snowflake/cortex/mcp.json`)                                                                                                   | JSON (`mcpServers`, `type`)        |
+| NullClaw                | `$NULLCLAW_HOME/config.json` (default `~/.nullclaw/config.json`)                                                                                                             | JSON (`mcp_servers`)               |
 | Tabnine Agent           | `~/.tabnine/mcp_servers.json`                                                                                                                                                | JSON (`mcpServers`)                |
 | Tabnine CLI             | `~/.tabnine/agent/settings.json`                                                                                                                                             | JSON (`mcpServers`)                |
 | Zed                     | `~/.config/zed/settings.json`                                                                                                                                                | JSON (`context_servers`)           |
@@ -409,6 +410,18 @@ Toolport writes explicit `stdio`, `http`, and `sse` types and can read entries
 that omit `type`. Cortex Code can move credentials from `env` and `headers` into
 the OS keychain. File-based imports use the credentials in `mcp.json`.
 [Snowflake MCP configuration and credential storage](https://docs.snowflake.com/en/user-guide/cortex-code/cortex-code-mcp#configuration-file)
+
+### NullClaw
+
+Toolport reads `~/.nullclaw/config.json` on macOS and Linux and
+`%USERPROFILE%\.nullclaw\config.json` on Windows. To use another directory,
+set `NULLCLAW_HOME` to the same absolute path for both programs. Toolport
+ignores empty and relative overrides.
+
+NullClaw keeps its MCP servers under `mcp_servers` alongside other settings.
+Local servers use `command`, `args`, and `env`. Remote servers use
+`"transport": "http"`, `url`, and `headers`. A URL without an explicit transport
+also selects HTTP. Use HTTPS for non-local endpoints. NullClaw does not support SSE.
 
 ### Tabnine Agent setup
 

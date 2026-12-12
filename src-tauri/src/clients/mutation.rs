@@ -319,6 +319,9 @@ fn run_inner<T>(
                 Format::JsonOpenClawMcp => {
                     super::openclaw::root_from_content(text)?;
                 }
+                Format::JsonNullClawMcpServers => {
+                    super::nullclaw::root(text)?;
+                }
                 Format::JsonNanobotMcp => {
                     super::nanobot::root_from_content(text)?;
                 }

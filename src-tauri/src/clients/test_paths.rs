@@ -71,6 +71,7 @@ pub(super) fn is_client_path_key(key: &str) -> bool {
             | "AIDER_DESK_HOME_DIR"
             | "AIDER_DESK_DIR"
             | "SNOWFLAKE_HOME"
+            | "NULLCLAW_HOME"
     )
 }
 
@@ -127,6 +128,7 @@ fn parallel_client_overrides_leave_process_paths_and_other_threads_untouched() {
         "QWEN_HOME",
         "KIMI_CODE_HOME",
         "SNOWFLAKE_HOME",
+        "NULLCLAW_HOME",
     ];
     let inherited: Vec<_> = keys.iter().map(std::env::var_os).collect();
     let _env: Vec<_> = keys
