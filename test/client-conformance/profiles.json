@@ -2480,6 +2480,18 @@
       "observedSessionKind": null
     },
     {
+      "id": "nullclaw",
+      "evidence": "documentation only",
+      "initialize": null,
+      "initialMethods": [],
+      "listChanged": {
+        "supported": null,
+        "detail": "unverified"
+      },
+      "source": "https://github.com/nullclaw/nullclaw/blob/5f1cade05c19b6ecdfb9565ae3305e892e484da9/src/config_parse.zig#L1393-L1481",
+      "observedSessionKind": null
+    },
+    {
       "id": "tabnine",
       "evidence": "documentation only",
       "initialize": null,

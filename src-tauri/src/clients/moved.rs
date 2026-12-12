@@ -108,6 +108,7 @@ fn container(format: Format) -> Container {
         | Format::JsonAuggieMcpServers
         | Format::JsonOpenHandsMcpServers => json("mcpServers"),
         Format::JsonAmpMcpServers => json("amp.mcpServers"),
+        Format::JsonNullClawMcpServers => json("mcp_servers"),
         Format::JsonZCodeMcp | Format::JsonOpenClawMcp => Container::Json {
             key: "mcp",
             nested: Some("servers"),

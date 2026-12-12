@@ -566,7 +566,9 @@ fn key(format: Format) -> &'static str {
         Format::JsonNanobotMcp => "tools",
         Format::JsonAmpMcpServers => "amp.mcpServers",
         Format::JsonContextServers => "context_servers",
-        Format::TomlMcpServers | Format::YamlMcpServers => "mcp_servers",
+        Format::JsonNullClawMcpServers | Format::TomlMcpServers | Format::YamlMcpServers => {
+            "mcp_servers"
+        }
         Format::YamlExtensions => "extensions",
         _ => "mcpServers",
     }
@@ -1797,6 +1799,7 @@ mod tests {
             (Format::JsonDroidMcpServers, r#"{"mcpServers":{"native":{"command":"native","type":"stdio"}}}"#),
             (Format::JsonQwenMcpServers, r#"{"mcpServers":{"native":{"httpUrl":"https://example.test","headers":{"Authorization":"fixture"}}}}"#),
             (Format::JsonKimiMcpServers, r#"{"mcpServers":{"native":{"command":"native"}}}"#),
+            (Format::JsonNullClawMcpServers, r#"{"mcp_servers":{"native":{"command":"native"}},"agents":{}}"#),
             (Format::JsonAmpMcpServers, r#"{"amp.mcpServers":{"native":{"command":"native"}},"theme":"dark"}"#),
             (Format::JsonZCodeMcp, r#"{"mcp":{"servers":{"native":{"command":"native"}}},"theme":"dark"}"#),
             (Format::JsonOpenClawMcp, "{\n  // gateway\n  gateway: { port: 18789 },\n  mcp: { servers: { native: { command: 'native', args: [] } } },\n}\n"),
