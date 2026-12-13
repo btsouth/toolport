@@ -6,6 +6,13 @@ Entries before the rename below shipped under the project's former name, Conduit
 
 ## [Unreleased]
 
+### Added
+
+- Support for Deep Agents Code (`dcode`), managing its strict JSON user MCP
+  configuration at `~/.deepagents/.mcp.json` or `$DEEPAGENTS_HOME/.mcp.json`.
+  Invalid relative `DEEPAGENTS_HOME` values fall back to the default, and
+  Disconnect never leaves an empty `mcpServers` file behind. (#1480)
+
 ## [2.4.8] - 2026-12-10
 
 Toolport 2.4.8 adds support for AiderDesk and Snowflake Cortex Code and makes

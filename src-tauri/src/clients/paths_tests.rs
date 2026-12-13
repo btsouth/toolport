@@ -85,6 +85,9 @@ const CLIENT_PATHS: &[(&str, &str, Expect)] = &[
     ("claude-code", "JsonMcpServers", |h, _| {
         h.join(".claude.json")
     }),
+    ("dcode", "JsonMcpServers", |h, _| {
+        h.join(".deepagents/.mcp.json")
+    }),
     ("gemini-cli", "JsonMcpServers", |h, _| {
         h.join(".gemini/settings.json")
     }),
@@ -2157,6 +2160,85 @@ fn aiderdesk_connect_and_disconnect_round_trip() {
     finish_uninstall("aiderdesk", &outcome).unwrap();
     let restored = std::fs::read_to_string(&file).unwrap();
     assert_eq!(restored, original);
+}
+
+#[test]
+fn deep_agents_code_follows_valid_home_overrides_and_rejects_relative_ones() {
+    let fixture = Fixture::new("deep-agents-code-home");
+    let absolute = fixture.data.dir.join("deepagents-profile");
+
+    let env = EnvRestore::set("DEEPAGENTS_HOME", &absolute);
+    assert_eq!(deep_agents_code_path(), Some(absolute.join(".mcp.json")));
+    assert_eq!(
+        client_config_path_with_home("dcode", None),
+        Some(absolute.join(".mcp.json")),
+        "an absolute profile does not require a resolvable home"
+    );
+    drop(env);
+
+    let env = EnvRestore::set("DEEPAGENTS_HOME", Path::new("~/profiles/work"));
+    assert_eq!(
+        deep_agents_code_path(),
+        Some(fixture.home.join("profiles/work/.mcp.json"))
+    );
+    drop(env);
+
+    let _env = EnvRestore::set("DEEPAGENTS_HOME", Path::new("profiles/work"));
+    assert_eq!(
+        deep_agents_code_path(),
+        Some(fixture.home.join(".deepagents/.mcp.json"))
+    );
+}
+
+#[test]
+fn deep_agents_code_connect_and_disconnect_restore_existing_file_exactly() {
+    let fixture = Fixture::new("deep-agents-code-preserve");
+    let profile = fixture.data.dir.join("deepagents-profile");
+    let _env = EnvRestore::set("DEEPAGENTS_HOME", &profile);
+    let path = profile.join(".mcp.json");
+    std::fs::create_dir_all(&profile).unwrap();
+    let original = concat!(
+        "{\n",
+        "  \"mcpServers\": {\n",
+        "    \"local\": {\"command\": \"uvx\", \"args\": [\"example-mcp\"], \"env\": {\"MODE\": \"dev\"}},\n",
+        "    \"remote\": {\"type\": \"sse\", \"url\": \"https://example.com/events\", \"headers\": {\"X-Mode\": \"dev\"}}\n",
+        "  }\n",
+        "}\n"
+    );
+    std::fs::write(&path, original).unwrap();
+
+    install_gateway("dcode", None).unwrap();
+    let connected = std::fs::read_to_string(&path).unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(&connected).unwrap();
+    assert!(parsed["mcpServers"]["local"].is_object());
+    assert!(parsed["mcpServers"]["remote"].is_object());
+    assert!(parsed["mcpServers"][GATEWAY_ENTRY_NAME].is_object());
+
+    let outcome = uninstall_gateway("dcode").unwrap();
+    finish_uninstall("dcode", &outcome).unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+}
+
+#[test]
+fn deep_agents_code_disconnect_removes_toolport_created_file() {
+    let fixture = Fixture::new("deep-agents-code-created-file");
+    let profile = fixture.data.dir.join("deepagents-profile");
+    let _env = EnvRestore::set("DEEPAGENTS_HOME", &profile);
+    let path = profile.join(".mcp.json");
+    std::fs::create_dir_all(&profile).unwrap();
+
+    install_gateway("dcode", None).unwrap();
+    assert!(path.is_file());
+    let connected: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert!(connected["mcpServers"][GATEWAY_ENTRY_NAME].is_object());
+
+    let outcome = uninstall_gateway("dcode").unwrap();
+    finish_uninstall("dcode", &outcome).unwrap();
+    assert!(
+        !path.exists(),
+        "Deep Agents Code rejects an empty mcpServers object"
+    );
 }
 
 #[test]
