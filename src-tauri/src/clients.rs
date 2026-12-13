@@ -6035,6 +6035,7 @@ pub(crate) fn validate_client_import(
     migration: bool,
 ) -> Result<(), String> {
     match client.id.split('@').next() {
+        Some("dcode") => validate_deep_agents_code_import(Path::new(&client.config_path), names)?,
         Some("codewhale") => {
             codewhale::validate_import(Path::new(&client.config_path), names, migration)?
         }
@@ -6047,6 +6048,36 @@ pub(crate) fn validate_client_import(
         }
         Some("nanobot") => nanobot::validate_import(Path::new(&client.config_path), names)?,
         _ => {}
+    }
+    Ok(())
+}
+
+fn validate_deep_agents_code_import(path: &Path, names: &[String]) -> Result<(), String> {
+    if names.is_empty() {
+        return Ok(());
+    }
+    let text = std::fs::read_to_string(path)
+        .map_err(|_| "Could not read the Deep Agents Code MCP config; client config unchanged.")?;
+    let root = parse_json_value(&text)?;
+    let servers = root
+        .get("mcpServers")
+        .and_then(serde_json::Value::as_object)
+        .ok_or("Deep Agents Code 'mcpServers' must be an object")?;
+    for name in names {
+        let definition = servers.get(name).ok_or_else(|| {
+            format!("Deep Agents Code server '{name}' changed since detection; refresh the client list and retry.")
+        })?;
+        let definition = definition.as_object().ok_or_else(|| {
+            format!("Malformed Deep Agents Code server '{name}': expected an object.")
+        })?;
+        if let Some(field) = ["allowedTools", "disabledTools"]
+            .into_iter()
+            .find(|field| definition.contains_key(*field))
+        {
+            return Err(format!(
+                "Cannot import Deep Agents Code server '{name}': Toolport can't preserve its '{field}' setting. Keep this server in Deep Agents Code or remove the filter before importing."
+            ));
+        }
     }
     Ok(())
 }
@@ -14725,6 +14756,70 @@ bad = "not-a-table"
                 assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
             }
         }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn deep_agents_code_import_refuses_tool_filters_without_touching_native_config() {
+        let path = temp_path("dcode-tool-filters.json");
+        let mut client = detected("dcode");
+        client.config_path = path.to_string_lossy().into_owned();
+        for (field, value) in [
+            ("allowedTools", serde_json::json!([])),
+            ("disabledTools", serde_json::json!(["read_file"])),
+        ] {
+            let text = serde_json::json!({
+                "mcpServers": {
+                    "limited": {"command": "fixture", field: value}
+                }
+            })
+            .to_string();
+            std::fs::write(&path, &text).unwrap();
+            for migration in [false, true] {
+                let error =
+                    validate_client_import(&client, &["limited".into()], migration).unwrap_err();
+                assert!(error.contains(field), "{error}");
+                assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+            }
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn deep_agents_code_import_preserves_explicit_cwd() {
+        let path = temp_path("dcode-cwd.json");
+        let text = r#"{"mcpServers":{"local":{"command":"node","args":["server.js"],"cwd":"/srv/project"}}}"#;
+        std::fs::write(&path, text).unwrap();
+        let mut client = detected("dcode");
+        client.config_path = path.to_string_lossy().into_owned();
+        client.servers = parse_client_content(Format::JsonMcpServers, text).unwrap();
+        let definition = import_definition(&client, "local").unwrap().unwrap();
+        let imported = crate::import_credentials::Import::prepare(
+            crate::registry_controller::server_from_detected(&client.servers[0], "dcode"),
+            Some(&definition),
+        )
+        .unwrap();
+        assert_eq!(imported.entry.cwd.as_deref(), Some("/srv/project"));
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn deep_agents_code_import_refuses_invalid_cwd() {
+        let path = temp_path("dcode-invalid-cwd.json");
+        let text = r#"{"mcpServers":{"local":{"command":"node","cwd":["/srv/project"]}}}"#;
+        std::fs::write(&path, text).unwrap();
+        let mut client = detected("dcode");
+        client.config_path = path.to_string_lossy().into_owned();
+        client.servers = parse_client_content(Format::JsonMcpServers, text).unwrap();
+        let definition = import_definition(&client, "local").unwrap().unwrap();
+        let error = match crate::import_credentials::Import::prepare(
+            crate::registry_controller::server_from_detected(&client.servers[0], "dcode"),
+            Some(&definition),
+        ) {
+            Ok(_) => panic!("invalid cwd must be rejected"),
+            Err(error) => error,
+        };
+        assert!(error.contains("'cwd'"), "{error}");
         std::fs::remove_file(path).unwrap();
     }
 

@@ -2242,6 +2242,66 @@ fn deep_agents_code_disconnect_removes_toolport_created_file() {
 }
 
 #[test]
+fn deep_agents_code_disconnect_removes_file_after_native_server_was_deleted() {
+    let fixture = Fixture::new("deep-agents-code-native-deleted");
+    let profile = fixture.data.dir.join("deepagents-profile");
+    let _env = EnvRestore::set("DEEPAGENTS_HOME", &profile);
+    let path = profile.join(".mcp.json");
+    std::fs::create_dir_all(&profile).unwrap();
+    std::fs::write(
+        &path,
+        r#"{"mcpServers":{"native":{"command":"native-mcp"}}}"#,
+    )
+    .unwrap();
+
+    install_gateway("dcode", None).unwrap();
+    let mut edited: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    edited["mcpServers"]
+        .as_object_mut()
+        .unwrap()
+        .remove("native");
+    std::fs::write(&path, serde_json::to_string_pretty(&edited).unwrap()).unwrap();
+
+    let outcome = uninstall_gateway("dcode").unwrap();
+    finish_uninstall("dcode", &outcome).unwrap();
+    assert!(
+        !path.exists(),
+        "Disconnect must not leave dcode's rejected empty mcpServers file"
+    );
+}
+
+#[test]
+fn deep_agents_code_disconnect_keeps_unrelated_settings_without_empty_server_map() {
+    let fixture = Fixture::new("deep-agents-code-native-deleted-settings");
+    let profile = fixture.data.dir.join("deepagents-profile");
+    let _env = EnvRestore::set("DEEPAGENTS_HOME", &profile);
+    let path = profile.join(".mcp.json");
+    std::fs::create_dir_all(&profile).unwrap();
+    std::fs::write(
+        &path,
+        r#"{"theme":"dark","mcpServers":{"native":{"command":"native-mcp"}}}"#,
+    )
+    .unwrap();
+
+    install_gateway("dcode", None).unwrap();
+    let mut edited: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    edited["mcpServers"]
+        .as_object_mut()
+        .unwrap()
+        .remove("native");
+    std::fs::write(&path, serde_json::to_string_pretty(&edited).unwrap()).unwrap();
+
+    let outcome = uninstall_gateway("dcode").unwrap();
+    finish_uninstall("dcode", &outcome).unwrap();
+    let restored: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(restored["theme"], "dark");
+    assert!(restored.get("mcpServers").is_none());
+}
+
+#[test]
 fn cortex_code_ignores_relative_snowflake_home() {
     let fixture = Fixture::new("cortex-code-relative-home");
     let _env = EnvRestore::set("SNOWFLAKE_HOME", Path::new("relative-snowflake-home"));
