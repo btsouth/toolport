@@ -8,6 +8,7 @@ below for you, so you never have to edit these by hand.
 | ----------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------- |
 | Claude Desktop          | `<config>/Claude/claude_desktop_config.json`; the Windows Store build's own copy under `%LOCALAPPDATA%\Packages\Claude_*` when it has one                                    | JSON (`mcpServers`)                |
 | Claude Code             | `~/.claude.json`                                                                                                                                                             | JSON (`mcpServers`)                |
+| Deep Agents Code        | `$DEEPAGENTS_HOME/.mcp.json` (default `~/.deepagents/.mcp.json`; override must be absolute or begin with `~/`)                                                               | JSON (`mcpServers`)                |
 | Cursor                  | `~/.cursor/mcp.json`                                                                                                                                                         | JSON (`mcpServers`, `type: stdio`) |
 | Factory Droid           | `~/.factory/mcp.json`                                                                                                                                                        | JSON (`mcpServers`)                |
 | Crush                   | `$CRUSH_GLOBAL_CONFIG/crush.json`, or `$XDG_CONFIG_HOME/crush/crush.json` (`~/.config/...` by default, Windows too)                                                          | JSON (`mcp`)                       |
@@ -60,6 +61,15 @@ below for you, so you never have to edit these by hand.
 | Amp                     | `~/.config/amp/settings.json` (or an existing `settings.jsonc`)                                                                                                              | JSON (`amp.mcpServers`)            |
 
 `<config>` is your OS application-config dir (`%APPDATA%` on Windows, `~/Library/Application Support` on macOS, `~/.config` on Linux); `<data>` is the data dir (`~/.local/share` on Linux, the same as `<config>` elsewhere). Zed and Goose paths vary slightly by OS; Toolport resolves the right one automatically.
+
+### Deep Agents Code
+
+Deep Agents Code reads strict JSON and rejects an empty `mcpServers` object.
+If a pre-existing `.mcp.json` is unchanged after Connect, Toolport restores it
+byte for byte on Disconnect; later user edits are preserved while Toolport's
+entry is removed. Toolport removes the file when it created it.
+`DEEPAGENTS_HOME` is used only when it is absolute or begins with `~/`; other
+values fall back to `~/.deepagents/.mcp.json`.
 
 When a client moves its config, Toolport writes the connection where the client
 reads now, keeping its profile, on its next launch and on Connect. It takes its entry

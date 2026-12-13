@@ -1104,6 +1104,7 @@ fn resolve_client_config_path(
         "codex" => home.join(".codex").join("config.toml"),
         "github-copilot-cli" => home.join(".copilot").join("mcp-config.json"),
         "claude-code" => home.join(".claude.json"),
+        "dcode" => home.join(".deepagents").join(".mcp.json"),
         "gemini-cli" => home.join(".gemini").join("settings.json"),
         "qwen-code" => home.join(".qwen").join("settings.json"),
         "junie" => home.join(".junie").join("mcp").join("mcp.json"),
@@ -1721,6 +1722,9 @@ fn client_config_path_with_home(client_id: &str, home: Option<PathBuf>) -> Optio
             return Some(goose_config_under_root(&root));
         }
     }
+    if client_id == "dcode" {
+        return resolve_deep_agents_code_path(home.as_deref(), client_path_env("DEEPAGENTS_HOME"));
+    }
     let home = home?;
     if client_id == "claude-code" {
         if let Some(dir) = claude_config_dir_override() {
@@ -1813,6 +1817,7 @@ fn resolve_client_config_path_linux_in(
         "codex" => home.join(".codex").join("config.toml"),
         "github-copilot-cli" => home.join(".copilot").join("mcp-config.json"),
         "claude-code" => home.join(".claude.json"),
+        "dcode" => home.join(".deepagents").join(".mcp.json"),
         "gemini-cli" => home.join(".gemini").join("settings.json"),
         "qwen-code" => home.join(".qwen").join("settings.json"),
         "junie" => home.join(".junie").join("mcp").join("mcp.json"),
@@ -2883,6 +2888,38 @@ fn resolve_aiderdesk_path_without_home(
     Some(resolve_aiderdesk_path(home?, env))
 }
 
+/// Deep Agents Code accepts an absolute `DEEPAGENTS_HOME` or one beginning with
+/// `~/`; invalid relative and `~user` values fall back to `~/.deepagents`.
+fn resolve_deep_agents_code_path(
+    home: Option<&Path>,
+    raw: Option<std::ffi::OsString>,
+) -> Option<PathBuf> {
+    let raw = raw.filter(|value| !value.is_empty());
+    if let Some(path) = raw
+        .as_ref()
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+    {
+        return Some(path.join(".mcp.json"));
+    }
+    let home = home?;
+    let Some(raw) = raw else {
+        return Some(home.join(".deepagents").join(".mcp.json"));
+    };
+    let Some(text) = raw.to_str() else {
+        return Some(home.join(".deepagents").join(".mcp.json"));
+    };
+    let Some(rest) = text.strip_prefix("~/") else {
+        return Some(home.join(".deepagents").join(".mcp.json"));
+    };
+    Some(home.join(rest.trim_start_matches('/')).join(".mcp.json"))
+}
+
+fn deep_agents_code_path() -> Option<PathBuf> {
+    let home = home();
+    resolve_deep_agents_code_path(home.as_deref(), client_path_env("DEEPAGENTS_HOME"))
+}
+
 /// Per the maintainer's guidance, ignore empty or relative `SNOWFLAKE_HOME`
 /// values and fall back to `~/.snowflake/cortex/mcp.json`.
 fn cortex_code_path() -> Option<PathBuf> {
@@ -3525,6 +3562,19 @@ fn defs() -> Vec<ClientDef> {
             format: Format::JsonMcpServers,
             uses_connectors: false,
             path: || client_config_path("claude-code"),
+            plugin_scan: None,
+        },
+        ClientDef {
+            location: None,
+            id: "dcode",
+            discovery: discovery::capabilities("dcode"),
+            tool_names: None,
+            name: "Deep Agents Code",
+            format: Format::JsonMcpServers,
+            uses_connectors: false,
+            // User-level strict JSON MCP config. DEEPAGENTS_HOME accepts only an
+            // absolute path or a leading-tilde path; invalid values use the default.
+            path: deep_agents_code_path,
             plugin_scan: None,
         },
         ClientDef {
@@ -5985,6 +6035,7 @@ pub(crate) fn validate_client_import(
     migration: bool,
 ) -> Result<(), String> {
     match client.id.split('@').next() {
+        Some("dcode") => validate_deep_agents_code_import(Path::new(&client.config_path), names)?,
         Some("codewhale") => {
             codewhale::validate_import(Path::new(&client.config_path), names, migration)?
         }
@@ -5997,6 +6048,36 @@ pub(crate) fn validate_client_import(
         }
         Some("nanobot") => nanobot::validate_import(Path::new(&client.config_path), names)?,
         _ => {}
+    }
+    Ok(())
+}
+
+fn validate_deep_agents_code_import(path: &Path, names: &[String]) -> Result<(), String> {
+    if names.is_empty() {
+        return Ok(());
+    }
+    let text = std::fs::read_to_string(path)
+        .map_err(|_| "Could not read the Deep Agents Code MCP config; client config unchanged.")?;
+    let root = parse_json_value(&text)?;
+    let servers = root
+        .get("mcpServers")
+        .and_then(serde_json::Value::as_object)
+        .ok_or("Deep Agents Code 'mcpServers' must be an object")?;
+    for name in names {
+        let definition = servers.get(name).ok_or_else(|| {
+            format!("Deep Agents Code server '{name}' changed since detection; refresh the client list and retry.")
+        })?;
+        let definition = definition.as_object().ok_or_else(|| {
+            format!("Malformed Deep Agents Code server '{name}': expected an object.")
+        })?;
+        if let Some(field) = ["allowedTools", "disabledTools"]
+            .into_iter()
+            .find(|field| definition.contains_key(*field))
+        {
+            return Err(format!(
+                "Cannot import Deep Agents Code server '{name}': Toolport can't preserve its '{field}' setting. Keep this server in Deep Agents Code or remove the filter before importing."
+            ));
+        }
     }
     Ok(())
 }
@@ -11954,6 +12035,7 @@ fn isolated_client_env(root: &Path) -> Vec<EnvRestore> {
         "AIDER_DESK_HOME_DIR",
         "AIDER_DESK_DIR",
         "SNOWFLAKE_HOME",
+        "DEEPAGENTS_HOME",
     ]
     .into_iter()
     .map(|key| EnvRestore::set(key, Path::new("")))
@@ -14674,6 +14756,70 @@ bad = "not-a-table"
                 assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
             }
         }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn deep_agents_code_import_refuses_tool_filters_without_touching_native_config() {
+        let path = temp_path("dcode-tool-filters.json");
+        let mut client = detected("dcode");
+        client.config_path = path.to_string_lossy().into_owned();
+        for (field, value) in [
+            ("allowedTools", serde_json::json!([])),
+            ("disabledTools", serde_json::json!(["read_file"])),
+        ] {
+            let text = serde_json::json!({
+                "mcpServers": {
+                    "limited": {"command": "fixture", field: value}
+                }
+            })
+            .to_string();
+            std::fs::write(&path, &text).unwrap();
+            for migration in [false, true] {
+                let error =
+                    validate_client_import(&client, &["limited".into()], migration).unwrap_err();
+                assert!(error.contains(field), "{error}");
+                assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+            }
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn deep_agents_code_import_preserves_explicit_cwd() {
+        let path = temp_path("dcode-cwd.json");
+        let text = r#"{"mcpServers":{"local":{"command":"node","args":["server.js"],"cwd":"/srv/project"}}}"#;
+        std::fs::write(&path, text).unwrap();
+        let mut client = detected("dcode");
+        client.config_path = path.to_string_lossy().into_owned();
+        client.servers = parse_client_content(Format::JsonMcpServers, text).unwrap();
+        let definition = import_definition(&client, "local").unwrap().unwrap();
+        let imported = crate::import_credentials::Import::prepare(
+            crate::registry_controller::server_from_detected(&client.servers[0], "dcode"),
+            Some(&definition),
+        )
+        .unwrap();
+        assert_eq!(imported.entry.cwd.as_deref(), Some("/srv/project"));
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn deep_agents_code_import_refuses_invalid_cwd() {
+        let path = temp_path("dcode-invalid-cwd.json");
+        let text = r#"{"mcpServers":{"local":{"command":"node","cwd":["/srv/project"]}}}"#;
+        std::fs::write(&path, text).unwrap();
+        let mut client = detected("dcode");
+        client.config_path = path.to_string_lossy().into_owned();
+        client.servers = parse_client_content(Format::JsonMcpServers, text).unwrap();
+        let definition = import_definition(&client, "local").unwrap().unwrap();
+        let error = match crate::import_credentials::Import::prepare(
+            crate::registry_controller::server_from_detected(&client.servers[0], "dcode"),
+            Some(&definition),
+        ) {
+            Ok(_) => panic!("invalid cwd must be rejected"),
+            Err(error) => error,
+        };
+        assert!(error.contains("'cwd'"), "{error}");
         std::fs::remove_file(path).unwrap();
     }
 
@@ -17726,6 +17872,7 @@ command = "npx"
             "codebuddy-code",
             "aiderdesk",
             "tabnine",
+            "dcode",
         ] {
             let d = defs()
                 .into_iter()
@@ -17990,6 +18137,50 @@ command = "npx"
         let outcome = uninstall_gateway("cortex-code").unwrap();
         finish_uninstall("cortex-code", &outcome).unwrap();
         assert_eq!(paths_tests::read(&path), connected);
+    }
+
+    #[test]
+    fn deep_agents_code_reads_its_documented_local_and_remote_examples() {
+        let content = r#"{
+          "mcpServers": {
+            "filesystem": {
+              "command": "npx",
+              "args": ["-y", "@modelcontextprotocol/server-filesystem", "/tmp"],
+              "env": {"MODE": "dev"}
+            },
+            "remote-http": {
+              "url": "https://api.example.com/mcp",
+              "headers": {"Authorization": "Bearer token"}
+            },
+            "remote-sse": {
+              "transport": "sse",
+              "url": "https://api.example.com/events",
+              "headers": {"X-Mode": "dev"}
+            }
+          }
+        }"#;
+        let def = find_def("dcode").unwrap();
+        let servers = parse_client_content(def.format, content).unwrap();
+        let by_name = |name: &str| servers.iter().find(|server| server.name == name).unwrap();
+
+        let local = by_name("filesystem");
+        assert_eq!(local.transport, "stdio");
+        assert_eq!(local.command.as_deref(), Some("npx"));
+        assert_eq!(
+            local.args,
+            ["-y", "@modelcontextprotocol/server-filesystem", "/tmp"]
+        );
+        assert_eq!(local.env_keys, ["MODE"]);
+
+        let http = by_name("remote-http");
+        assert_eq!(http.transport, "http");
+        assert_eq!(http.url.as_deref(), Some("https://api.example.com/mcp"));
+        assert_eq!(http.env_keys, ["Authorization"]);
+
+        let sse = by_name("remote-sse");
+        assert_eq!(sse.transport, "sse");
+        assert_eq!(sse.url.as_deref(), Some("https://api.example.com/events"));
+        assert_eq!(sse.env_keys, ["X-Mode"]);
     }
 
     #[test]

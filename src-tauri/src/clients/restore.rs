@@ -1360,6 +1360,21 @@ fn apply_inner(
                     output = render_settings_key(Some(&output), &latest, changed_key)?;
                 }
             }
+            if client_id == "dcode"
+                && latest
+                    .get(key)
+                    .and_then(Value::as_object)
+                    .is_some_and(serde_json::Map::is_empty)
+            {
+                latest
+                    .as_object_mut()
+                    .ok_or("Client config must be an object")?
+                    .remove(key);
+                if latest.as_object().is_some_and(serde_json::Map::is_empty) {
+                    mutation::remove(path)?;
+                    return Ok(true);
+                }
+            }
             output = render_settings_key(Some(&output), &latest, key)?;
             atomic_write(path, &output)?;
         }
