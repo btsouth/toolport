@@ -8,6 +8,10 @@ Entries before the rename below shipped under the project's former name, Conduit
 
 ### Added
 
+- Support for Deep Agents Code (`dcode`), managing its strict JSON user MCP
+  configuration at `~/.deepagents/.mcp.json` or `$DEEPAGENTS_HOME/.mcp.json`.
+  Invalid relative `DEEPAGENTS_HOME` values fall back to the default, and
+  Disconnect never leaves an empty `mcpServers` file behind. (#1480)
 - Support for NullClaw's stdio and HTTP MCP servers in `~/.nullclaw/config.json`
   or the directory selected by `NULLCLAW_HOME` (#1488).
 

@@ -1309,6 +1309,18 @@
       }
     },
     {
+      "id": "dcode",
+      "evidence": "documentation only",
+      "initialize": null,
+      "initialMethods": [],
+      "listChanged": {
+        "supported": null,
+        "detail": "unverified"
+      },
+      "source": "https://docs.langchain.com/oss/deepagents/code/mcp-tools",
+      "observedSessionKind": null
+    },
+    {
       "id": "gemini-cli",
       "evidence": "captured health command",
       "initialize": {

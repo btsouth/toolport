@@ -571,6 +571,14 @@ impl Import {
         }
         let bearer_env = definition.and_then(bearer_env);
         if let Some(definition) = definition {
+            if entry.source.as_deref() == Some("imported:dcode") {
+                if let Some(cwd) = definition.get("cwd") {
+                    let cwd = cwd.as_str().filter(|cwd| !cwd.is_empty()).ok_or(
+                        "Deep Agents Code server 'cwd' must be a non-empty string. Client config unchanged.",
+                    )?;
+                    entry.cwd = Some(cwd.to_string());
+                }
+            }
             for field in ["env", "environment", "envs", "headers", "http_headers"] {
                 if let Some(settings) = definition.get(field).and_then(|v| v.as_object()) {
                     for key in settings.keys() {
