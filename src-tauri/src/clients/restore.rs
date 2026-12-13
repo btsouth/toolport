@@ -566,7 +566,9 @@ fn key(format: Format) -> &'static str {
         Format::JsonNanobotMcp => "tools",
         Format::JsonAmpMcpServers => "amp.mcpServers",
         Format::JsonContextServers => "context_servers",
-        Format::TomlMcpServers | Format::YamlMcpServers => "mcp_servers",
+        Format::JsonNullClawMcpServers | Format::TomlMcpServers | Format::YamlMcpServers => {
+            "mcp_servers"
+        }
         Format::YamlExtensions => "extensions",
         _ => "mcpServers",
     }
@@ -635,6 +637,9 @@ fn gateway_names(format: Format, root: &Value) -> Vec<String> {
         servers = servers.and_then(|value| value.get(inner));
     }
     let owned = |entry: &Value| {
+        if matches!(format, Format::JsonNullClawMcpServers) {
+            return nullclaw::active_command(entry).is_some_and(command_is_gateway_binary);
+        }
         let command = entry.get("command").or_else(|| entry.get("cmd"));
         command
             .and_then(|command| {
@@ -1812,6 +1817,7 @@ mod tests {
             (Format::JsonDroidMcpServers, r#"{"mcpServers":{"native":{"command":"native","type":"stdio"}}}"#),
             (Format::JsonQwenMcpServers, r#"{"mcpServers":{"native":{"httpUrl":"https://example.test","headers":{"Authorization":"fixture"}}}}"#),
             (Format::JsonKimiMcpServers, r#"{"mcpServers":{"native":{"command":"native"}}}"#),
+            (Format::JsonNullClawMcpServers, r#"{"mcp_servers":{"native":{"command":"native"}},"agents":{}}"#),
             (Format::JsonAmpMcpServers, r#"{"amp.mcpServers":{"native":{"command":"native"}},"theme":"dark"}"#),
             (Format::JsonZCodeMcp, r#"{"mcp":{"servers":{"native":{"command":"native"}}},"theme":"dark"}"#),
             (Format::JsonOpenClawMcp, "{\n  // gateway\n  gateway: { port: 18789 },\n  mcp: { servers: { native: { command: 'native', args: [] } } },\n}\n"),

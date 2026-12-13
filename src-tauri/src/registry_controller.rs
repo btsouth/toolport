@@ -3837,6 +3837,9 @@ fn prepare_client_servers_for_migration(
             entry.url = import.entry.url.clone();
             entry.env = import.entry.env.clone();
             entry.launch = import.entry.launch.clone();
+            if let Some(ms) = import.entry.request_timeout_ms {
+                entry.request_timeout_ms = Some(ms);
+            }
             if let Some(key) = import.entry.unknown_fields.get("importedUrlKey") {
                 entry
                     .unknown_fields
