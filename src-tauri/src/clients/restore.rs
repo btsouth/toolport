@@ -637,6 +637,9 @@ fn gateway_names(format: Format, root: &Value) -> Vec<String> {
         servers = servers.and_then(|value| value.get(inner));
     }
     let owned = |entry: &Value| {
+        if matches!(format, Format::JsonNullClawMcpServers) {
+            return nullclaw::active_command(entry).is_some_and(command_is_gateway_binary);
+        }
         let command = entry.get("command").or_else(|| entry.get("cmd"));
         command
             .and_then(|command| {

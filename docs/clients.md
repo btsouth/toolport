@@ -425,6 +425,8 @@ also selects HTTP. Use HTTPS for non-local endpoints. NullClaw does not support 
 Imports preserve the request timeout for both transports, including NullClaw's
 10-second default. If `timeout_ms` is outside Toolport's range of 1 to 86,400,000
 milliseconds, keep the server in NullClaw. You can still connect the gateway.
+The gateway entry has a separate 10-minute timeout so NullClaw can wait for
+approval and a tool response without cutting off the gateway after 10 seconds.
 
 ### Tabnine Agent setup
 

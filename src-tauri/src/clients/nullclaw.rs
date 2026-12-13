@@ -4,6 +4,9 @@ use super::*;
 use serde_json::Value;
 
 const KEY: &str = "mcp_servers";
+// Match the stdio adapter's outer request deadline, including time for approval.
+// NullClaw terminates the gateway if its own read deadline expires first.
+const GATEWAY_TIMEOUT_MS: u64 = 600_000;
 
 pub(super) fn path() -> Option<PathBuf> {
     absolute_env_dir(client_path_env("NULLCLAW_HOME"))
@@ -35,13 +38,25 @@ pub(super) fn root(content: &str) -> Result<Value, String> {
 
 // An explicit transport takes precedence. Without one, NullClaw uses HTTP
 // when a URL is present and stdio otherwise (src/config_parse.zig).
-fn active_fields(name: &str, def: &Value) -> Result<&'static [&'static str], String> {
-    let transport = match def.get("transport") {
+fn transport(def: &Value) -> &str {
+    match def.get("transport") {
         Some(t) => t.as_str().unwrap_or_default().trim(),
         None if def.get("url").is_some() => "http",
         None => "stdio",
-    };
-    match transport {
+    }
+}
+
+// An HTTP entry may still carry a command from an older stdio setup.
+pub(super) fn active_command(def: &Value) -> Option<&str> {
+    if transport(def) == "stdio" {
+        def["command"].as_str()
+    } else {
+        None
+    }
+}
+
+fn active_fields(name: &str, def: &Value) -> Result<&'static [&'static str], String> {
+    match transport(def) {
         "stdio" if def["command"].as_str().is_some_and(|s| !s.is_empty()) => {
             Ok(&["command", "args", "env", "timeout_ms"])
         }
@@ -105,7 +120,9 @@ fn validate(entry: &ServerEntry) -> Result<(), String> {
 
 fn encode(entry: &ServerEntry) -> Value {
     let mut value = entry_to_json(entry);
-    if let Some(ms) = entry.request_timeout_ms {
+    if is_gateway_server(entry) {
+        value["timeout_ms"] = Value::from(GATEWAY_TIMEOUT_MS);
+    } else if let Some(ms) = entry.request_timeout_ms {
         value["timeout_ms"] = Value::from(ms);
     }
     if let Some(kind) = value.as_object_mut().and_then(|map| map.remove("type")) {
@@ -133,13 +150,16 @@ pub(super) fn edit_gateway(path: &Path, entry: Option<&ServerEntry>) -> Result<(
         validate(entry)?;
     }
     let (mut root, source) = existing(path)?;
-    edit_json_gateway_body(
-        path,
-        source.as_deref(),
-        KEY,
-        &mut root,
-        entry,
-        Some(encode),
-        false,
-    )
+    let servers = root
+        .as_object_mut()
+        .ok_or("NullClaw config must be an object")?
+        .entry(KEY)
+        .or_insert_with(|| serde_json::json!({}))
+        .as_object_mut()
+        .ok_or("NullClaw mcp_servers must be an object")?;
+    servers.retain(|name, def| !gateway_edit_matches(name, active_command(def)));
+    if let Some(entry) = entry {
+        servers.insert(GATEWAY_ENTRY_NAME.into(), encode(entry));
+    }
+    atomic_write_json_config(path, source.as_deref(), &root, KEY)
 }

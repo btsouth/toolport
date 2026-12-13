@@ -1079,7 +1079,12 @@ fn extract(format: Format, text: &str) -> Result<Vec<Moved>, String> {
                 .into_iter()
                 .flatten()
             {
-                if !gateway_identity_matches(name, name, json_command(definition)) {
+                let command = if matches!(format, Format::JsonNullClawMcpServers) {
+                    nullclaw::active_command(definition)
+                } else {
+                    json_command(definition)
+                };
+                if !gateway_identity_matches(name, name, command) {
                     out.push(Moved {
                         name: name.clone(),
                         raw: Raw::Json {

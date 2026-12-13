@@ -18065,6 +18065,65 @@ command = "npx"
     }
 
     #[test]
+    fn nullclaw_import_ignores_inactive_gateway_commands() {
+        let fixture = paths_tests::Fixture::new("nullclaw-http-import");
+        let path = fixture.home.join(".nullclaw/config.json");
+        let root = serde_json::json!({"mcp_servers":{
+            "remote":{"transport":"http","url":"https://example.org/mcp",
+                "command":"/old/toolport-gateway","headers":{"Authorization":"Bearer fixture"}},
+            "local":{"transport":"stdio","command":"/old/toolport-gateway","url":"https://unused.example.org"}
+        }});
+        paths_tests::write(&path, &root);
+        let client = detect_client("nullclaw").unwrap();
+        let imported = import_definition(&client, "remote").unwrap().unwrap();
+        assert_eq!(imported["headers"]["Authorization"], "Bearer fixture");
+        assert!(imported.get("command").is_none());
+        assert!(import_definition(&client, "local").unwrap().is_none());
+    }
+
+    #[test]
+    fn nullclaw_gateway_edits_preserve_http_servers_with_old_commands() {
+        let fixture = paths_tests::Fixture::new("nullclaw-http-edit");
+        let path = fixture.home.join(".nullclaw/config.json");
+        let root = serde_json::json!({"mcp_servers":{
+            "inferred":{"url":"https://example.org/mcp","command":"/old/toolport-gateway"},
+            "explicit":{"transport":"http","url":"https://example.org/mcp","command":"conduit-gateway","timeout_ms":90000}
+        }});
+        paths_tests::write(&path, &root);
+        install_gateway("nullclaw", None).unwrap();
+        let connected = paths_tests::read(&path);
+        for name in ["inferred", "explicit"] {
+            assert_eq!(connected["mcp_servers"][name], root["mcp_servers"][name]);
+        }
+        let outcome = uninstall_gateway("nullclaw").unwrap();
+        finish_uninstall("nullclaw", &outcome).unwrap();
+        assert_eq!(paths_tests::read(&path), root);
+    }
+
+    #[test]
+    fn nullclaw_migration_reuses_saved_server_with_native_timeout() {
+        let fixture = paths_tests::Fixture::new("nullclaw-reuse");
+        let path = fixture.home.join(".nullclaw/config.json");
+        paths_tests::write(
+            &path,
+            &serde_json::json!({"mcp_servers":{
+                "local":{"command":"node","timeout_ms":90000}
+            }}),
+        );
+        let client = detect_client("nullclaw").unwrap();
+        let mut registry = crate::registry::Registry::default();
+        let saved =
+            crate::registry_controller::server_from_detected(&client.servers[0], "nullclaw");
+        let id = registry.add_server(saved);
+        let (count, _) =
+            crate::registry_controller::import_client_servers_for_migration(&mut registry, &client)
+                .unwrap();
+        assert_eq!(count, 0);
+        assert_eq!(registry.servers[0].id, id);
+        assert_eq!(registry.servers[0].request_timeout_ms, Some(90_000));
+    }
+
+    #[test]
     fn nullclaw_import_preserves_request_timeouts_and_refuses_unsupported_values() {
         let fixture = paths_tests::Fixture::new("nullclaw-timeout");
         let path = fixture.home.join(".nullclaw/config.json");
@@ -18145,6 +18204,7 @@ command = "npx"
         let mut connected = paths_tests::read(&path);
         let gateway = &connected["mcp_servers"][GATEWAY_ENTRY_NAME];
         assert_eq!(gateway["env"][crate::brand::CLIENT_ID], "nullclaw");
+        assert_eq!(gateway["timeout_ms"], 600_000);
         assert_eq!(gateway["command"], installed.managed.unwrap().command);
         connected["agents"]["defaults"]["model"] = serde_json::json!("after");
         original["agents"] = connected["agents"].clone();
