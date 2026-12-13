@@ -601,6 +601,22 @@ impl Import {
                     });
                 }
             }
+            if entry.source.as_deref() == Some("imported:nullclaw") {
+                // NullClaw's McpServerConfig defaults to 10s, Toolport to 30s.
+                let ms = match definition.get("timeout_ms") {
+                    None => 10_000,
+                    Some(value) => value.as_u64().ok_or(
+                        "NullClaw timeout_ms must be an integer. Client config unchanged.",
+                    )?,
+                };
+                registry::validate_request_timeout_ms(ms).map_err(|error| {
+                    format!(
+                        "Cannot import NullClaw server '{}': invalid timeout_ms ({error}). Client config unchanged.",
+                        entry.name
+                    )
+                })?;
+                entry.request_timeout_ms = Some(ms);
+            }
             if definition
                 .get("env_http_headers")
                 .and_then(|v| v.as_object())

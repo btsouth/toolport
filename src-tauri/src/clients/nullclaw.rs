@@ -43,9 +43,11 @@ fn active_fields(name: &str, def: &Value) -> Result<&'static [&'static str], Str
     };
     match transport {
         "stdio" if def["command"].as_str().is_some_and(|s| !s.is_empty()) => {
-            Ok(&["command", "args", "env"])
+            Ok(&["command", "args", "env", "timeout_ms"])
         }
-        "http" if def["url"].as_str().is_some_and(|s| !s.is_empty()) => Ok(&["url", "headers"]),
+        "http" if def["url"].as_str().is_some_and(|s| !s.is_empty()) => {
+            Ok(&["url", "headers", "timeout_ms"])
+        }
         _ => Err(format!("Invalid or unsupported NullClaw server '{name}'")),
     }
 }
@@ -83,6 +85,9 @@ fn existing(path: &Path) -> Result<(Value, Option<String>), String> {
 }
 
 fn validate(entry: &ServerEntry) -> Result<(), String> {
+    if let Some(ms) = entry.request_timeout_ms {
+        crate::registry::validate_request_timeout_ms(ms)?;
+    }
     match entry.transport.as_str() {
         "stdio"
             if entry.command.as_deref().is_some_and(|s| !s.is_empty()) && entry.url.is_none() =>
@@ -100,6 +105,9 @@ fn validate(entry: &ServerEntry) -> Result<(), String> {
 
 fn encode(entry: &ServerEntry) -> Value {
     let mut value = entry_to_json(entry);
+    if let Some(ms) = entry.request_timeout_ms {
+        value["timeout_ms"] = Value::from(ms);
+    }
     if let Some(kind) = value.as_object_mut().and_then(|map| map.remove("type")) {
         value["transport"] = kind;
     }

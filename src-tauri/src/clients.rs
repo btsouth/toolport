@@ -18065,14 +18065,53 @@ command = "npx"
     }
 
     #[test]
+    fn nullclaw_import_preserves_request_timeouts_and_refuses_unsupported_values() {
+        let fixture = paths_tests::Fixture::new("nullclaw-timeout");
+        let path = fixture.home.join(".nullclaw/config.json");
+        let root = serde_json::json!({"mcp_servers": {
+            "local": {"command":"node","timeout_ms":1234},
+            "remote": {"url":"https://example.org/mcp","timeout_ms":90000},
+            "default": {"command":"node"},
+            "zero": {"command":"node","timeout_ms":0},
+            "long": {"command":"node","timeout_ms":86400001},
+            "invalid": {"command":"node","timeout_ms":"unknown"}
+        }});
+        paths_tests::write(&path, &root);
+        let client = detect_client("nullclaw").unwrap();
+        let prepare = |name: &str| {
+            let server = client.servers.iter().find(|s| s.name == name).unwrap();
+            let definition = import_definition(&client, name).unwrap().unwrap();
+            crate::import_credentials::Import::prepare(
+                crate::registry_controller::server_from_detected(server, "nullclaw"),
+                Some(&definition),
+            )
+            .map(|import| import.entry.request_timeout_ms)
+        };
+        assert_eq!(prepare("local").unwrap(), Some(1234));
+        assert_eq!(prepare("remote").unwrap(), Some(90000));
+        assert_eq!(prepare("default").unwrap(), Some(10000));
+        for name in ["zero", "long", "invalid"] {
+            assert!(prepare(name).unwrap_err().contains("timeout_ms"));
+        }
+        assert_eq!(paths_tests::read(&path), root);
+        install_gateway("nullclaw", None).unwrap();
+        let outcome = uninstall_gateway("nullclaw").unwrap();
+        finish_uninstall("nullclaw", &outcome).unwrap();
+        assert_eq!(paths_tests::read(&path), root);
+    }
+
+    #[test]
     fn nullclaw_writes_round_trip_and_rejects_sse() {
         let fixture = paths_tests::Fixture::new("nullclaw-write");
         let path = fixture.home.join(".nullclaw/config.json");
         let _relative = EnvRestore::set("NULLCLAW_HOME", Path::new("relative"));
         paths_tests::write(&path, &serde_json::json!({"agents":{"defaults":{}}}));
-        write_servers("nullclaw", &[stdio("local"), remote("remote", "http")]).unwrap();
+        let mut local = stdio("local");
+        local.request_timeout_ms = Some(1234);
+        write_servers("nullclaw", &[local, remote("remote", "http")]).unwrap();
         let root = paths_tests::read(&path);
         assert_eq!(root["agents"]["defaults"], serde_json::json!({}));
+        assert_eq!(root["mcp_servers"]["local"]["timeout_ms"], 1234);
         assert_eq!(root["mcp_servers"]["local"]["env"]["TOKEN"], "plain-value");
         let http = &root["mcp_servers"]["remote"];
         assert_eq!(http["transport"], "http");

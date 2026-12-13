@@ -422,6 +422,9 @@ NullClaw keeps its MCP servers under `mcp_servers` alongside other settings.
 Local servers use `command`, `args`, and `env`. Remote servers use
 `"transport": "http"`, `url`, and `headers`. A URL without an explicit transport
 also selects HTTP. Use HTTPS for non-local endpoints. NullClaw does not support SSE.
+Imports preserve the request timeout for both transports, including NullClaw's
+10-second default. If `timeout_ms` is outside Toolport's range of 1 to 86,400,000
+milliseconds, keep the server in NullClaw. You can still connect the gateway.
 
 ### Tabnine Agent setup
 
