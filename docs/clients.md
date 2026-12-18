@@ -373,8 +373,11 @@ turning MCP on would start that server too, so Toolport leaves the file
 untouched and asks you to turn on MCP in PicoClaw yourself first. Disconnect
 removes the gateway and turns MCP off only when no other server is left, as
 `picoclaw mcp remove` does; if the file is unchanged since Connect, Disconnect
-puts the original file back. `PICOCLAW_TOOLS_MCP_ENABLED` in PicoClaw's
-environment overrides the file's setting.
+puts the original file back. If you turn MCP off while the gateway is there,
+Toolport leaves it off when it reconnects or repairs the gateway at launch. A
+`config.json` that Toolport creates gets PicoClaw's current `version` (3), so
+PicoClaw doesn't migrate it. `PICOCLAW_TOOLS_MCP_ENABLED` in PicoClaw's
+environment overrides the file's setting; Toolport goes by the file.
 
 PicoClaw refuses a config with fields it doesn't know, so Toolport writes only
 `enabled`, `type`, `command`, `args` and `env` (or `url` and `headers`), always

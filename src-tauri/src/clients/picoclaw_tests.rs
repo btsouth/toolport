@@ -622,3 +622,157 @@ fn picoclaw_production_disconnect_after_user_edits_turns_mcp_off_with_no_server_
     assert_eq!(after["agents"]["defaults"]["model_name"], "changed");
     assert_eq!(after["tools"]["mcp"], serde_json::json!({"enabled": false}));
 }
+
+/// Toolport's gateway as a launch repair rewrites it: same entry, new binary.
+fn repaired_gateway(command: &str) -> ServerEntry {
+    let mut gateway = gateway();
+    gateway.command = Some(command.into());
+    gateway
+}
+
+#[test]
+fn picoclaw_repair_keeps_mcp_off_after_the_user_turned_it_off() {
+    let dir = Dir::new("mcp-off");
+    // Connect, then the user turns MCP off in PicoClaw.
+    let path = dir.file(&config(Value::Null));
+    connect(&path).unwrap();
+    let mut root = read(&path);
+    root["tools"]["mcp"]["enabled"] = Value::Bool(false);
+    std::fs::write(&path, serde_json::to_string_pretty(&root).unwrap()).unwrap();
+    // The launch repair points the entry at the new binary and leaves MCP off.
+    edit_format(
+        FORMAT,
+        &path,
+        Some(&repaired_gateway("/new/toolport-gateway")),
+        true,
+    )
+    .unwrap();
+    let root = read(&path);
+    assert_eq!(root["tools"]["mcp"]["enabled"], false);
+    let gw = &root["tools"]["mcp"]["servers"][GATEWAY_ENTRY_NAME];
+    assert_eq!(gw["command"], "/new/toolport-gateway");
+    assert_eq!(gw["enabled"], true);
+
+    // Another enabled server: the repair still goes through, since nothing new
+    // starts, rather than failing on every launch. MCP stays off.
+    let mut root = read(&path);
+    root["tools"]["mcp"]["servers"]["git"] =
+        serde_json::json!({"enabled": true, "type": "stdio", "command": "git-mcp"});
+    std::fs::write(&path, serde_json::to_string_pretty(&root).unwrap()).unwrap();
+    edit_format(
+        FORMAT,
+        &path,
+        Some(&repaired_gateway("/newer/toolport-gateway")),
+        true,
+    )
+    .unwrap();
+    let after = read(&path);
+    assert_eq!(after["tools"]["mcp"]["enabled"], false);
+    assert_eq!(
+        after["tools"]["mcp"]["servers"]["git"],
+        root["tools"]["mcp"]["servers"]["git"]
+    );
+    assert_eq!(
+        after["tools"]["mcp"]["servers"][GATEWAY_ENTRY_NAME]["command"],
+        "/newer/toolport-gateway"
+    );
+    assert_eq!(unrelated(&after), unrelated(&root));
+
+    // write_servers follows the same rule.
+    write_servers(&path, &[repaired_gateway("/newest/toolport-gateway")]).unwrap();
+    assert_eq!(read(&path)["tools"]["mcp"]["enabled"], false);
+
+    // Without Toolport's entry, MCP off with another server on is still refused.
+    let original = config(serde_json::json!({
+        "enabled": false,
+        "servers": {"git": {"enabled": true, "command": "git-mcp"}}
+    }));
+    let path = dir.file(&original);
+    assert!(connect(&path)
+        .unwrap_err()
+        .contains("Turn on MCP in PicoClaw"));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+}
+
+#[test]
+fn picoclaw_production_launch_repair_keeps_mcp_off_and_does_not_fail() {
+    let fixture = paths_tests::Fixture::new("picoclaw-repair-off");
+    let path = fixture.home.join(".picoclaw/config.json");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, config(Value::Null)).unwrap();
+    install_gateway("picoclaw", None).unwrap();
+    // The user turns MCP off and adds a server of their own.
+    let mut root = read(&path);
+    root["tools"]["mcp"]["enabled"] = Value::Bool(false);
+    root["tools"]["mcp"]["servers"]["git"] =
+        serde_json::json!({"enabled": true, "type": "stdio", "command": "git-mcp"});
+    paths_tests::write(&path, &root);
+    // A newer gateway binary: the launch repair rewrites the entry.
+    let current = fixture.data.dir.join("bin").join("toolport-gateway-10.0.0");
+    std::fs::write(&current, "fixture").unwrap();
+    let current = current.to_str().unwrap();
+    let mut rows = vec![read_client(&find_def("picoclaw").unwrap())];
+    apply_entry_states(&mut rows, &HashMap::new());
+    let outcome = repoint_stale_gateways_in(current, rows, &HashMap::new());
+    assert!(outcome.failed.is_empty(), "{:?}", outcome.failed);
+    assert!(
+        outcome.repointed.iter().any(|(id, _)| id == "picoclaw"),
+        "{:?}",
+        outcome
+            .repointed
+            .iter()
+            .map(|(id, _)| id)
+            .collect::<Vec<_>>()
+    );
+    let after = read(&path);
+    assert_eq!(after["tools"]["mcp"]["enabled"], false);
+    assert_eq!(
+        after["tools"]["mcp"]["servers"][GATEWAY_ENTRY_NAME]["command"],
+        current
+    );
+    assert_eq!(
+        after["tools"]["mcp"]["servers"]["git"],
+        root["tools"]["mcp"]["servers"]["git"]
+    );
+}
+
+#[test]
+fn picoclaw_new_config_gets_the_current_schema_version() {
+    let dir = Dir::new("version");
+    // No file, and an empty one: PicoClaw's current version is written, so it
+    // doesn't migrate the file as version 0.
+    let path = dir.0.join("config.json");
+    connect(&path).unwrap();
+    assert_eq!(read(&path)["version"], 3);
+    let path = dir.file("  \n");
+    connect(&path).unwrap();
+    assert_eq!(read(&path)["version"], 3);
+    // An existing file keeps whatever version it has, or none.
+    let path = dir.file("{\"agents\": {\"defaults\": {}}}");
+    connect(&path).unwrap();
+    assert!(read(&path).get("version").is_none());
+    let path = dir.file(&config(Value::Null).replace("\"version\": 3", "\"version\": 2"));
+    connect(&path).unwrap();
+    assert_eq!(read(&path)["version"], 2);
+}
+
+#[test]
+fn picoclaw_move_restore_names_the_level_that_is_not_an_object() {
+    let fixture = paths_tests::Fixture::new("picoclaw-restore-shape");
+    let path = fixture.home.join(".picoclaw/config.json");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &path,
+        config(serde_json::json!({"enabled": true, "servers": {"git": {"enabled": true, "command": "git-mcp"}}})),
+    )
+    .unwrap();
+    moved::record("picoclaw", FORMAT, &path).unwrap();
+    let broken = "{\"tools\": {\"mcp\": []}}\n";
+    std::fs::write(&path, broken).unwrap();
+    let error = match moved::restore("picoclaw", FORMAT, &path) {
+        Err(error) => error,
+        Ok(_) => panic!("a non-object tools.mcp must be refused"),
+    };
+    assert!(error.contains("'tools.mcp' must be an object"), "{error}");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), broken);
+}

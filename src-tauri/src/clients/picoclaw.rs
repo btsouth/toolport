@@ -10,7 +10,8 @@
 //! while another server is already enabled, turning it on would also start that
 //! server, so Toolport leaves the file untouched and asks the user to turn MCP on
 //! in PicoClaw. Disconnect turns MCP off only when no server is left, as
-//! `picoclaw mcp remove` does.
+//! `picoclaw mcp remove` does. If the user turns MCP off while Toolport's entry
+//! is there, a reconnect or the launch repair leaves it off.
 //!
 //! Each server is `command`/`args`/`env`/`env_file` (stdio) or `url`/`headers`
 //! with a `type` of `sse`, `http` or `streamable-http`. Without a type a URL means
@@ -24,6 +25,10 @@ const CLIENT: &str = "PicoClaw";
 
 /// What Disconnect and refused edits leave behind.
 const UNTOUCHED: &str = "leaving the PicoClaw config untouched";
+
+/// PicoClaw's config schema version (`CurrentVersion` in its pkg/config/config.go),
+/// written only into a file Toolport creates.
+const CONFIG_VERSION: u64 = 3;
 
 /// PicoClaw settings a Toolport server can't carry, so importing a server that
 /// sets one would change how it runs.
@@ -249,6 +254,25 @@ fn check_activation(root: &Value, servers: &Map<String, Value>) -> Result<(), St
     Ok(())
 }
 
+/// Whether a write that keeps servers turns `tools.mcp.enabled` on. Toolport's
+/// entry with MCP explicitly off means the user turned MCP off after Connect, so
+/// a reconnect or the launch repair leaves the switch as it is; nothing new
+/// starts then, so another enabled server is no reason to refuse. Otherwise
+/// MCP is turned on, unless that would also start another server.
+fn turns_mcp_on(root: &Value, servers: &Map<String, Value>) -> Result<bool, String> {
+    let turned_off =
+        mcp_object(root)?.and_then(|mcp| mcp.get("enabled")) == Some(&Value::Bool(false));
+    if turned_off
+        && servers
+            .iter()
+            .any(|(name, definition)| is_gateway(name, definition))
+    {
+        return Ok(false);
+    }
+    check_activation(root, servers)?;
+    Ok(true)
+}
+
 fn importable(name: &str, definition: &Value, migration: bool) -> Result<(), String> {
     normalized_server(name, definition)?;
     if let Some(field) = NOT_IMPORTED.iter().find(|field| {
@@ -276,7 +300,7 @@ pub(super) fn validate_import(
     let (root, _) = read_root(path)?;
     let servers = server_map(&root)?;
     if migration && !names.is_empty() {
-        check_activation(&root, &servers)?;
+        turns_mcp_on(&root, &servers)?;
     }
     for name in names {
         let definition = servers.get(name).ok_or_else(|| {
@@ -349,6 +373,13 @@ fn write_map(
     let object = root
         .as_object_mut()
         .ok_or_else(|| format!("The PicoClaw config root must be an object; {UNTOUCHED}."))?;
+    // A new file gets PicoClaw's current schema version. Without one PicoClaw
+    // reads it as version 0, migrates it, and rewrites it beside a backup.
+    if original.is_none_or(|text| text.trim().is_empty()) {
+        object
+            .entry("version")
+            .or_insert(Value::from(CONFIG_VERSION));
+    }
     let tools = object
         .entry("tools")
         .or_insert_with(|| serde_json::json!({}))
@@ -375,13 +406,13 @@ pub(super) fn edit_gateway(path: &Path, entry: Option<&ServerEntry>) -> Result<(
     let (root, original) = read_root(path)?;
     let mut servers = server_map(&root)?;
     let mut value = entry.map(entry_value).transpose()?;
+    let mut turn_on = false;
     if let Some(value) = &mut value {
-        check_activation(&root, &servers)?;
+        turn_on = turns_mcp_on(&root, &servers)?;
         retain_gateway_state(&servers, value);
     }
     let count = servers.len();
     servers.retain(|name, definition| !is_gateway(name, definition));
-    let turn_on = value.is_some();
     if let Some(value) = value {
         servers.insert(GATEWAY_ENTRY_NAME.into(), value);
     } else if servers.len() == count {
@@ -393,9 +424,7 @@ pub(super) fn edit_gateway(path: &Path, entry: Option<&ServerEntry>) -> Result<(
 pub(super) fn write_servers(path: &Path, entries: &[ServerEntry]) -> Result<(), String> {
     let (root, original) = read_root(path)?;
     let previous = server_map(&root)?;
-    if !entries.is_empty() {
-        check_activation(&root, &previous)?;
-    }
+    let turn_on = !entries.is_empty() && turns_mcp_on(&root, &previous)?;
     // Turned-off servers aren't listed, so they can't be in `entries`; keep them.
     let mut servers: Map<String, Value> = previous
         .iter()
@@ -413,13 +442,7 @@ pub(super) fn write_servers(path: &Path, entries: &[ServerEntry]) -> Result<(), 
         }
         servers.insert(entry.name.clone(), value);
     }
-    write_map(
-        path,
-        root,
-        original.as_deref(),
-        servers,
-        !entries.is_empty(),
-    )
+    write_map(path, root, original.as_deref(), servers, turn_on)
 }
 
 #[cfg(test)]

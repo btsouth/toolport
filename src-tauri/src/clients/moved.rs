@@ -1215,14 +1215,16 @@ fn insert_missing(
             let mut servers = object
                 .entry(key)
                 .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+            let mut at = key.to_string();
             for nested in nested {
                 servers = servers
                     .as_object_mut()
                     .ok_or(format!(
-                        "'{key}' must be an object; leaving the client config untouched."
+                        "'{at}' must be an object; leaving the client config untouched."
                     ))?
                     .entry(*nested)
                     .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+                at = format!("{at}.{nested}");
             }
             let servers = servers
                 .as_object_mut()
