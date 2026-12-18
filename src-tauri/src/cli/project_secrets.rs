@@ -1524,7 +1524,9 @@ mod tests {
             // 1. Tampering with sourceConfigPath in the plaintext wrapper is rejected by key binding.
             let saved_wrapper = std::fs::read_to_string(&backup_path).unwrap();
             let mut tampered: serde_json::Value = serde_json::from_str(&saved_wrapper).unwrap();
-            tampered["sourceConfigPath"] = serde_json::Value::String("/tmp/evil/.mcp.json".into());
+            let evil_path = std::env::temp_dir().join("evil").join(".mcp.json");
+            tampered["sourceConfigPath"] =
+                serde_json::Value::String(evil_path.to_string_lossy().into_owned());
             std::fs::write(&backup_path, serde_json::to_string(&tampered).unwrap()).unwrap();
             let err = restore_project_backup(&backup_name, &data_dir, false).unwrap_err();
             assert!(err.contains("key binding"), "{err}");
