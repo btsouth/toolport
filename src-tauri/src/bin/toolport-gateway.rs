@@ -20879,6 +20879,15 @@ fn handle_http_with_headers(
             HttpOut::json_err(405, "method not allowed on /host/topology")
         };
     }
+    if state.daemon_mode.load(Ordering::SeqCst) && path == conduit_lib::daemon::STATUS_PATH {
+        return if !headers.private_daemon_bearer {
+            HttpOut::json_err(401, "unauthorized")
+        } else if method == "GET" {
+            HttpOut::new(200, "application/json", daemon_status_json(state))
+        } else {
+            HttpOut::json_err(405, "method not allowed on /host/status")
+        };
+    }
     if state.daemon_mode.load(Ordering::SeqCst)
         && path == conduit_lib::daemon::HTTP_SERVICE_LEASE_PATH
     {
@@ -22199,6 +22208,190 @@ fn daemon_identity_json() -> String {
 
 /// Current daemon counts for a private acceptance probe. Locks are released
 /// between fields so diagnostics never hold a session lock over a router lock.
+fn daemon_status_label(
+    status: &conduit_lib::router::ServerRuntimeStatus,
+) -> (&'static str, &'static str) {
+    use conduit_lib::call_failure::AuthTarget;
+    use conduit_lib::router::{ConnectCause, SupervisorState};
+    match status.state {
+        SupervisorState::Ready => ("ready", "Ready"),
+        SupervisorState::Starting => ("starting", "Connecting"),
+        SupervisorState::Stopped if status.failures == 0 => ("idle", "Idle (starts on demand)"),
+        SupervisorState::NeedsAuth => {
+            let label = match status.auth_target {
+                Some(AuthTarget::Scope) => "Permission required",
+                Some(AuthTarget::ServiceCredential) => "Service key required",
+                _ => "Needs sign-in",
+            };
+            ("needs_auth", label)
+        }
+        SupervisorState::Backoff => {
+            let label = match &status.cause {
+                ConnectCause::VaultUnavailable => "Keyring locked",
+                ConnectCause::ServiceAuthRejected { .. } => "Service key required",
+                ConnectCause::TimedOut => "Timed out",
+                ConnectCause::DnsFailed
+                | ConnectCause::ConnectionRefused
+                | ConnectCause::TlsFailed => "Unreachable",
+                ConnectCause::SpawnFailed => "Command or file not found",
+                ConnectCause::ProcessExited { .. } => "Server stopped",
+                ConnectCause::ConnectionClosed => "Connection closed",
+                _ => "Retrying",
+            };
+            ("retrying", label)
+        }
+        SupervisorState::Degraded => ("degraded", "Degraded"),
+        SupervisorState::Stopping => ("stopping", "Stopping"),
+        SupervisorState::Stopped => ("stopped", "Server stopped"),
+    }
+}
+
+/// Read-only status snapshot for `GET /host/status` in daemon mode. Uses only in-memory
+/// daemon state (never loads the registry from disk, never reads credentials, never wakes
+/// idle servers, and never exposes raw stderr, command arguments, or URL paths/queries).
+fn daemon_status_json(state: &GatewayState) -> String {
+    let sessions = state
+        .mcp_sessions
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .keys()
+        .filter(|key| !key.starts_with("adapter-lifetime:"))
+        .count();
+    let router = Arc::clone(
+        &state
+            .router
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+    );
+    let ordinary_launches = router.server_count();
+    let runtime_by_id: HashMap<String, conduit_lib::router::ServerRuntimeStatus> = router
+        .server_statuses()
+        .into_iter()
+        .map(|row| (row.id.clone(), row))
+        .collect();
+    let (rooted_launches, rooted_by_server) = {
+        let pool = state
+            .root_launch_pool
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut by_server: HashMap<String, usize> = HashMap::new();
+        for key in pool.launches.keys() {
+            *by_server.entry(key.server.clone()).or_insert(0) += 1;
+        }
+        (pool.launches.len(), by_server)
+    };
+    let reg = state
+        .registry
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    let cached_counts: HashMap<String, usize> = {
+        let owners = unique_prefix_owners(&reg);
+        let mut counts: HashMap<String, usize> = HashMap::new();
+        let catalog = Arc::clone(
+            &state
+                .cached_tools
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        for tool in catalog.tools.iter() {
+            let prefix = tool_prefix(tool);
+            if let Some(id) = owners.get(prefix.as_str()) {
+                *counts.entry(id.clone()).or_insert(0) += 1;
+            }
+        }
+        counts
+    };
+    let enabled = router_servers(&reg, None, false, true);
+    let mut servers = Vec::with_capacity(enabled.len());
+    for server in enabled {
+        let target = conduit_lib::daemon::safe_server_target(
+            server.command.as_deref(),
+            server.url.as_deref(),
+        );
+        if server_uses_project_root(server) {
+            let launches = rooted_by_server.get(&server.id).copied().unwrap_or(0);
+            let cached = cached_counts.get(&server.id).copied().unwrap_or(0);
+            servers.push(conduit_lib::daemon::DaemonServerStatus {
+                id: server.id.clone(),
+                name: server.name.clone(),
+                transport: server.transport.clone(),
+                target,
+                state: "per_project".to_string(),
+                label: "Per project".to_string(),
+                tool_count: cached,
+                tool_count_live: false,
+                failures: 0,
+                retry_in_secs: None,
+                root_launches: Some(launches),
+                cause: None,
+                error_summary: None,
+            });
+            continue;
+        }
+        if let Some(rt) = runtime_by_id.get(&server.id) {
+            let (state_name, label) = daemon_status_label(rt);
+            let cached = cached_counts.get(&server.id).copied().unwrap_or(0);
+            let (tool_count, tool_count_live) = if rt.tools_live {
+                (rt.tool_count, true)
+            } else if rt.tool_count > 0 {
+                (rt.tool_count, false)
+            } else {
+                (cached, false)
+            };
+            let cause = rt
+                .error_summary
+                .as_ref()
+                .map(|_| rt.cause.kind_name().to_string());
+            servers.push(conduit_lib::daemon::DaemonServerStatus {
+                id: server.id.clone(),
+                name: server.name.clone(),
+                transport: server.transport.clone(),
+                target,
+                state: state_name.to_string(),
+                label: label.to_string(),
+                tool_count,
+                tool_count_live,
+                failures: rt.failures,
+                retry_in_secs: rt.retry_in.map(|d| d.as_secs() + 1),
+                root_launches: None,
+                cause,
+                error_summary: rt.error_summary.clone(),
+            });
+        } else {
+            let cached = cached_counts.get(&server.id).copied().unwrap_or(0);
+            servers.push(conduit_lib::daemon::DaemonServerStatus {
+                id: server.id.clone(),
+                name: server.name.clone(),
+                transport: server.transport.clone(),
+                target,
+                state: "idle".to_string(),
+                label: "Idle (starts on demand)".to_string(),
+                tool_count: cached,
+                tool_count_live: false,
+                failures: 0,
+                retry_in_secs: None,
+                root_launches: None,
+                cause: None,
+                error_summary: None,
+            });
+        }
+    }
+    let snapshot = conduit_lib::daemon::DaemonStatusSnapshot {
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        pid: std::process::id(),
+        compat: daemon_compat_fingerprint(),
+        protocol: conduit_lib::daemon::PROTOCOL_GENERATION,
+        sessions,
+        ordinary_launches,
+        rooted_launches,
+        discovery_mode: state.discovery_mode().as_str().to_string(),
+        log_path: registry::gateway_log_path().map(|p| p.display().to_string()),
+        servers,
+    };
+    serde_json::to_string(&snapshot).unwrap_or_else(|_| "{}".to_string())
+}
+
 fn daemon_topology_json(state: &GatewayState) -> String {
     let sessions = state
         .mcp_sessions
@@ -23565,8 +23758,15 @@ fn serve_http_loop_with_inflight(
         .daemon_mode
         .load(Ordering::SeqCst)
         .then(|| spawn_daemon_identity_responder(token.clone()));
+    // Status probes use their own bounded slot count so `watch toolport status` never
+    // pollutes `http_inflight` (which `purgeIdle` reads) or advances `last_activity_ms`.
+    let status_inflight = Arc::new(AtomicUsize::new(0));
     for request in server.incoming_requests() {
-        state.touch_activity();
+        let daemon_mode = state.daemon_mode.load(Ordering::SeqCst);
+        let status_probe = daemon_mode && is_daemon_status_probe(&request);
+        if !status_probe {
+            state.touch_activity();
+        }
         let request = match &identity {
             Some(identity) if is_daemon_identity_probe(&request) => {
                 if let Err(
@@ -23580,6 +23780,18 @@ fn serve_http_loop_with_inflight(
             }
             _ => request,
         };
+        if status_probe {
+            let Some(guard) = try_acquire_inflight(&status_inflight, 8) else {
+                respond_http_overloaded(request);
+                continue;
+            };
+            let (state, token, search) = (state.clone(), token.clone(), Arc::clone(&search));
+            std::thread::spawn(move || {
+                let _permit = guard;
+                handle_connection(request, &state, &token, &search, allow_insecure_open);
+            });
+            continue;
+        }
         let Some(guard) = try_acquire_inflight(&inflight, http_max_connections()) else {
             respond_http_overloaded(request);
             continue;
@@ -23598,6 +23810,11 @@ fn serve_http_loop_with_inflight(
 fn is_daemon_identity_probe(request: &tiny_http::Request) -> bool {
     request.method() == &tiny_http::Method::Get
         && request.url().split('?').next() == Some(conduit_lib::daemon::IDENTITY_PATH)
+}
+
+fn is_daemon_status_probe(request: &tiny_http::Request) -> bool {
+    request.method() == &tiny_http::Method::Get
+        && request.url().split('?').next() == Some(conduit_lib::daemon::STATUS_PATH)
 }
 
 /// Answer the daemon's identity probe on its own thread, before the request
@@ -25871,6 +26088,157 @@ done"#;
             false
         );
         assert!(!state.shutdown_if_idle.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn daemon_status_endpoint_is_bearer_gated_secret_free_and_does_not_touch_activity() {
+        let _env = conduit_lib::registry::DataDirTestEnv::new("daemon_status_endpoint");
+        let state = http_state(false);
+        state.daemon_mode.store(true, Ordering::SeqCst);
+
+        // Configure an ordinary stdio server (with secret-bearing args), a remote server
+        // (with secret query/userinfo), and a ${ROOT} per-project server.
+        let mut stdio_srv = stub_server("local-tool", "Local Tool");
+        stdio_srv.command = Some("/usr/local/bin/my-mcp".into());
+        stdio_srv.args = vec!["--api-key".into(), "super_secret_arg_value".into()];
+        let mut remote_srv = stub_server("remote-api", "Remote API");
+        remote_srv.command = None;
+        remote_srv.transport = "http".into();
+        remote_srv.url =
+            Some("https://user:pass_secret@api.example.com:8443/mcp?token=qs_secret".into());
+        let mut rooted_srv = stub_server("fs-root", "Project FS");
+        rooted_srv.command = Some("fs-mcp".into());
+        rooted_srv.cwd = Some("${ROOT}".into());
+        {
+            let mut reg = state.registry.lock().unwrap();
+            reg.servers.push(stdio_srv);
+            reg.servers.push(remote_srv);
+            reg.servers.push(rooted_srv);
+            reg.set_server_enabled("default", "local-tool", true)
+                .unwrap();
+            reg.set_server_enabled("default", "remote-api", true)
+                .unwrap();
+            reg.set_server_enabled("default", "fs-root", true).unwrap();
+        }
+        {
+            let mut router = Router::new();
+            router.add_pending(
+                "remote-api".into(),
+                ConnectFailure {
+                    message: "HTTP 500 body echoed secret_stderr_value".into(),
+                    needs_auth: false,
+                    auth_target: None,
+                    cause: conduit_lib::router::ConnectCause::HttpStatus { status: 500 },
+                },
+                Arc::new(|| {
+                    Err(ConnectFailure {
+                        message: "HTTP 500".into(),
+                        needs_auth: false,
+                        auth_target: None,
+                        cause: conduit_lib::router::ConnectCause::HttpStatus { status: 500 },
+                    })
+                }),
+                conduit_lib::router::ReconnectBackoff::default(),
+            );
+            *state.router.lock().unwrap() = Arc::new(router);
+        }
+
+        // Unauthenticated or wrong method fails closed.
+        let unauth = handle_http_with_headers(
+            &state,
+            &SearchGuard::default(),
+            "GET",
+            conduit_lib::daemon::STATUS_PATH,
+            "",
+            McpHttpRequestHeaders::default(),
+            None,
+            None,
+        );
+        assert_eq!(unauth.status, 401);
+        let authed_headers = McpHttpRequestHeaders {
+            private_daemon_bearer: true,
+            ..McpHttpRequestHeaders::default()
+        };
+        let wrong_method = handle_http_with_headers(
+            &state,
+            &SearchGuard::default(),
+            "POST",
+            conduit_lib::daemon::STATUS_PATH,
+            "",
+            authed_headers,
+            None,
+            None,
+        );
+        assert_eq!(wrong_method.status, 405);
+
+        // Live HTTP call through serve_http_loop_with_inflight must not touch activity
+        // or pollute http_inflight.
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let addr = server.server_addr().to_ip().unwrap().to_string();
+        state.last_activity_ms.store(12345, Ordering::SeqCst);
+        let inflight = Arc::clone(&state.http_inflight);
+        let loop_state = state.clone();
+        let token = Some("daemon-status-token".to_string());
+        std::thread::spawn(move || {
+            serve_http_loop_with_inflight(
+                server,
+                loop_state,
+                token,
+                Arc::new(SearchGuard::default()),
+                false,
+                inflight,
+            );
+        });
+
+        let body = conduit_lib::http_client::agent()
+            .get(&format!(
+                "http://{addr}{}",
+                conduit_lib::daemon::STATUS_PATH
+            ))
+            .set_header("Authorization", "Bearer daemon-status-token")
+            .call()
+            .unwrap()
+            .body_mut()
+            .read_to_string()
+            .unwrap();
+        assert_eq!(
+            state.last_activity_ms.load(Ordering::SeqCst),
+            12345,
+            "/host/status must not advance last_activity_ms"
+        );
+        assert_eq!(state.http_inflight.load(Ordering::Acquire), 0);
+
+        // Never leaks command args, URL credentials/query, or raw error prose.
+        assert!(!body.contains("super_secret_arg_value"), "{body}");
+        assert!(!body.contains("pass_secret"), "{body}");
+        assert!(!body.contains("qs_secret"), "{body}");
+        assert!(!body.contains("secret_stderr_value"), "{body}");
+
+        let snapshot: conduit_lib::daemon::DaemonStatusSnapshot =
+            serde_json::from_str(&body).unwrap();
+        assert_eq!(snapshot.pid, std::process::id());
+        let local = snapshot
+            .servers
+            .iter()
+            .find(|s| s.id == "local-tool")
+            .unwrap();
+        assert_eq!(local.target, "my-mcp");
+        assert_eq!(local.state, "idle");
+        let remote = snapshot
+            .servers
+            .iter()
+            .find(|s| s.id == "remote-api")
+            .unwrap();
+        assert_eq!(remote.target, "https://api.example.com:8443");
+        assert_eq!(remote.state, "retrying");
+        assert_eq!(remote.cause.as_deref(), Some("http_status"));
+        assert_eq!(
+            remote.error_summary.as_deref(),
+            Some("the server answered HTTP 500")
+        );
+        let rooted = snapshot.servers.iter().find(|s| s.id == "fs-root").unwrap();
+        assert_eq!(rooted.state, "per_project");
+        assert_eq!(rooted.root_launches, Some(0));
     }
 
     #[test]

@@ -13,6 +13,7 @@ pub mod manifest;
 pub mod portability;
 pub mod report;
 pub mod scan;
+pub mod status;
 pub mod usage;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -226,6 +227,17 @@ pub const COMMANDS: &[Command] = &[
         positionals: (0, 0),
         examples: &["toolport", "toolport scan --check", "toolport scan --json"],
         about: "Finds every agent and profile, plaintext secrets in their configs, MCP servers that drift between agents, skills and rules problems, and what each agent loads before your first prompt. Secret values are never printed.",
+    },
+    Command {
+        name: "status",
+        summary: "Show running Toolport gateway daemons and server health",
+        usage: "toolport status [--check]",
+        flags: &[
+            switch("check", "Exit 2 when the gateway is stopped, busy or a server needs attention"),
+        ],
+        positionals: (0, 0),
+        examples: &["toolport status", "toolport status --json", "toolport status --check"],
+        about: "Reads running shared gateway daemons and configured servers without locking the registry, reading the keychain or waking idle servers. Lists other running gateway processes and falls back to an offline view when no shared daemon is active.",
     },
     Command {
         name: "usage",
@@ -724,6 +736,7 @@ pub fn run(host: &Host, argv: Vec<String>) -> i32 {
     let update_check = crate::update_notice::CliCheck::start(notices);
     let result = match command.name {
         "scan" => scan::command(&ctx, &args),
+        "status" => status::command(&ctx, &args),
         "usage" => usage::command(&ctx, &args),
         "fix" => fix::command(&ctx, &args),
         "init" => manifest::init_command(&ctx, &args),
