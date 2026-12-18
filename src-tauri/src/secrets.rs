@@ -3101,6 +3101,43 @@ pub fn get_vault_secret_result(server_id: &str, key: &str) -> Result<Option<Stri
     registered(server_id, key, value)
 }
 
+/// Read only Toolport's vault (never environment overrides), preserving whether
+/// a failure was damaged stored data versus a locked or unavailable store.
+pub(crate) fn read_vault_secret(server_id: &str, key: &str) -> Result<Option<String>, ReadFailure> {
+    #[cfg(test)]
+    {
+        if tests::read_is_injected_failure(key) {
+            return Err(ReadFailure::Unavailable(
+                "injected secret read failure".to_string(),
+            ));
+        }
+        if tests::read_is_injected_damage(key) {
+            return Err(ReadFailure::Damaged("injected damaged secret".to_string()));
+        }
+    }
+    if server_id == INTERNAL_SERVER_ID {
+        return Err(ReadFailure::Unavailable(
+            "reserved Toolport secret namespace".to_string(),
+        ));
+    }
+    if read_must_not_prompt() {
+        return get_vault_secret_without_prompt(server_id, key).map_err(ReadFailure::Unavailable);
+    }
+    let owner = crate::local_auth::owner(server_id).map_err(ReadFailure::Unavailable)?;
+    let owner = owner.as_str();
+    let value = if locked_store::locked() {
+        Err(ReadFailure::Unavailable(locked_store::prompted(owner, key)))
+    } else if file::active() {
+        file::get_secret_result(owner, key).map_err(ReadFailure::Unavailable)
+    } else {
+        platform::read_secret(owner, key)
+    };
+    if let Ok(Some(ref secret)) = value {
+        crate::secret_redact::register(owner, key, secret);
+    }
+    value
+}
+
 /// Why a stored value could not be read. [`scrub_previous`] needs the kind:
 /// a damaged value can never be read back, so there is nothing to scrub or
 /// keep, while a locked or unavailable store may give it up later.
@@ -4349,8 +4386,9 @@ pub(crate) mod tests {
         }
     }
 
+    /// `"*"` fails every key.
     pub(crate) fn write_is_injected_failure(key: &str) -> bool {
-        FAILED_WRITE.with(|failed| failed.get() == Some(key))
+        FAILED_WRITE.with(|failed| matches!(failed.get(), Some(k) if k == key || k == "*"))
     }
 
     pub(crate) fn with_failed_write<T>(key: &'static str, test: impl FnOnce() -> T) -> T {

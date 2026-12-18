@@ -419,7 +419,7 @@ pub(crate) fn authenticate_with(
         |result| {
             let _destination = crate::local_auth::pin_http_destination(server_id, url)?;
             let _mutation = crate::registry_controller::acquire_auth_lock(server_id)?;
-            crate::remote::store_oauth_state(
+            crate::remote::store_oauth_credentials(
                 server_id,
                 Some(result.issuer),
                 &result.token_endpoint,
@@ -429,14 +429,14 @@ pub(crate) fn authenticate_with(
                 result.scope,
                 result.issued_at,
                 result.expires_at,
-            )
-            .map_err(|error| could_not_finish_sign_in(&error))?;
-            crate::secrets::set_secret(
-                server_id,
-                crate::secrets::HTTP_AUTH_KEY,
                 &result.access_token,
             )
-            .map_err(|error| crate::registry_controller::could_not_store_token(&error))?;
+            .map_err(|error| match error {
+                crate::remote::CredentialStoreError::State(e) => could_not_finish_sign_in(&e),
+                crate::remote::CredentialStoreError::Token(e) => {
+                    crate::registry_controller::could_not_store_token(&e)
+                }
+            })?;
             Ok(())
         },
         bump_generation,

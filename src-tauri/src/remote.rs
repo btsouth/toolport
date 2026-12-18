@@ -121,6 +121,30 @@ pub fn store_oauth_state(
     issued_at: u64,
     expires_at: Option<u64>,
 ) -> Result<(), String> {
+    let json = serialize_oauth_state(
+        issuer,
+        token_endpoint,
+        client_id,
+        refresh_token,
+        resource,
+        scope,
+        issued_at,
+        expires_at,
+    )?;
+    secrets::set_secret(server_id, STATE_KEY, &json)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn serialize_oauth_state(
+    issuer: Option<String>,
+    token_endpoint: &str,
+    client_id: &str,
+    refresh_token: Option<String>,
+    resource: Option<String>,
+    scope: Option<String>,
+    issued_at: u64,
+    expires_at: Option<u64>,
+) -> Result<String, String> {
     let state = OAuthState {
         issuer,
         token_endpoint: token_endpoint.to_string(),
@@ -131,8 +155,145 @@ pub fn store_oauth_state(
         issued_at: Some(issued_at),
         expires_at,
     };
-    let json = serde_json::to_string(&state).map_err(|e| e.to_string())?;
-    secrets::set_secret(server_id, STATE_KEY, &json)
+    serde_json::to_string(&state).map_err(|e| e.to_string())
+}
+
+/// Which step of a two-key credential update failed, so callers keep their
+/// user-facing error prefix while sharing one rollback path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum CredentialStoreError {
+    State(String),
+    Token(String),
+}
+
+impl CredentialStoreError {
+    pub(crate) fn into_message(self) -> String {
+        match self {
+            Self::State(e) | Self::Token(e) => e,
+        }
+    }
+}
+
+/// Read raw vaulted bytes for rollback. Damaged data must not block a new
+/// sign-in or pasted token from repairing it, whereas a locked or unavailable
+/// store aborts before any mutation.
+fn snapshot_state_for_rollback(server_id: &str, key: &str) -> Result<Option<String>, String> {
+    match secrets::read_vault_secret(server_id, key) {
+        Ok(value) => Ok(value),
+        Err(secrets::ReadFailure::Damaged(_)) => Ok(None),
+        Err(secrets::ReadFailure::Unavailable(error)) => Err(error),
+    }
+}
+
+/// Restore one vaulted state key to `previous` only if the store still holds
+/// `written`. Never clobbers a concurrent write, and never hides a failed restore.
+fn restore_state_key(
+    server_id: &str,
+    key: &str,
+    previous: Option<&str>,
+    written: Option<&str>,
+) -> Result<(), String> {
+    match secrets::read_vault_secret(server_id, key) {
+        Ok(current) if current.as_deref() == written => match previous {
+            Some(value) => secrets::set_secret(server_id, key, value),
+            None => secrets::delete_secret(server_id, key),
+        },
+        Ok(current) if current.as_deref() == previous => Ok(()),
+        Ok(_) => Err("sign-in state changed concurrently before rollback".to_string()),
+        Err(error) => Err(error.into_message()),
+    }
+}
+
+fn with_rollback_note(error: String, rollback: Result<(), String>) -> String {
+    match rollback {
+        Ok(()) => error,
+        Err(restore_error) => {
+            format!("{error} (could not restore previous sign-in state: {restore_error})")
+        }
+    }
+}
+
+/// Persist OAuth refresh state followed by the access token. If storing the
+/// access token fails, restore the previous raw `STATE_KEY` bytes when unchanged.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn store_oauth_credentials(
+    server_id: &str,
+    issuer: Option<String>,
+    token_endpoint: &str,
+    client_id: &str,
+    refresh_token: Option<String>,
+    resource: Option<String>,
+    scope: Option<String>,
+    issued_at: u64,
+    expires_at: Option<u64>,
+    access_token: &str,
+) -> Result<(), CredentialStoreError> {
+    let json = serialize_oauth_state(
+        issuer,
+        token_endpoint,
+        client_id,
+        refresh_token,
+        resource,
+        scope,
+        issued_at,
+        expires_at,
+    )
+    .map_err(CredentialStoreError::State)?;
+    let (result, _) = secrets::asking_once(|| {
+        let previous = snapshot_state_for_rollback(server_id, STATE_KEY)
+            .map_err(CredentialStoreError::State)?;
+        secrets::set_secret(server_id, STATE_KEY, &json).map_err(CredentialStoreError::State)?;
+        if let Err(error) = secrets::set_secret(server_id, secrets::HTTP_AUTH_KEY, access_token) {
+            let rollback =
+                restore_state_key(server_id, STATE_KEY, previous.as_deref(), Some(&json));
+            return Err(CredentialStoreError::Token(with_rollback_note(
+                error, rollback,
+            )));
+        }
+        Ok(())
+    });
+    result
+}
+
+/// Clear vaulted OAuth refresh state before storing a manually pasted bearer
+/// token so stale refresh metadata can never overwrite the pasted token. If a
+/// later step fails, restore any cleared raw state keys that are still absent.
+pub(crate) fn replace_oauth_state_with_token(
+    server_id: &str,
+    token: &str,
+) -> Result<(), CredentialStoreError> {
+    let (result, _) = secrets::asking_once(|| {
+        let prev_cc = snapshot_state_for_rollback(server_id, CC_STATE_KEY)
+            .map_err(CredentialStoreError::State)?;
+        let prev_oauth = snapshot_state_for_rollback(server_id, STATE_KEY)
+            .map_err(CredentialStoreError::State)?;
+        secrets::delete_secret(server_id, CC_STATE_KEY).map_err(CredentialStoreError::State)?;
+        if let Err(error) = secrets::delete_secret(server_id, STATE_KEY) {
+            let rollback = restore_state_key(server_id, CC_STATE_KEY, prev_cc.as_deref(), None);
+            return Err(CredentialStoreError::State(with_rollback_note(
+                error, rollback,
+            )));
+        }
+        if let Err(error) = secrets::set_secret(server_id, secrets::HTTP_AUTH_KEY, token) {
+            let mut failures = Vec::new();
+            if let Err(e) = restore_state_key(server_id, STATE_KEY, prev_oauth.as_deref(), None) {
+                failures.push(e);
+            }
+            if let Err(e) = restore_state_key(server_id, CC_STATE_KEY, prev_cc.as_deref(), None) {
+                failures.push(e);
+            }
+            let rollback = if failures.is_empty() {
+                Ok(())
+            } else {
+                Err(failures.join("; "))
+            };
+            return Err(CredentialStoreError::Token(with_rollback_note(
+                error, rollback,
+            )));
+        }
+        Ok(())
+    });
+    result
 }
 
 /// Decode a vaulted JSON blob, distinguishing confirmed-missing (`Ok(None)`)
@@ -988,7 +1149,8 @@ fn reauthorize_for_scope(
         };
     let requested = oauth::scope_union(previous.scope.as_deref(), Some(required_scope));
     let result = oauth::authenticate_with_scope(resource, requested.as_deref())?;
-    store_oauth_state(
+    let _mutation = crate::registry_controller::acquire_auth_lock(server_id)?;
+    store_oauth_credentials(
         server_id,
         Some(result.issuer),
         &result.token_endpoint,
@@ -998,8 +1160,9 @@ fn reauthorize_for_scope(
         result.scope,
         result.issued_at,
         result.expires_at,
-    )?;
-    secrets::set_secret(server_id, secrets::HTTP_AUTH_KEY, &result.access_token)?;
+        &result.access_token,
+    )
+    .map_err(CredentialStoreError::into_message)?;
     Ok(RefreshedToken {
         access_token: result.access_token,
         expires_at: result.expires_at,
@@ -4927,4 +5090,228 @@ pub fn protect_server_requests(
     }
     let redact = Redaction::for_server(server);
     Arc::new(move |frame| handler(&redact.value(frame.clone())))
+}
+
+#[cfg(test)]
+mod auth_rollback_tests {
+    use super::*;
+
+    #[test]
+    fn failed_token_store_restores_raw_oauth_and_cc_state_byte_for_byte() {
+        secrets::tests::with_isolated_vault(|| {
+            let sid = "srv-paste";
+            let legacy_oauth = r#"{"client_id":"old-client","token_endpoint":"https://old.example/token","refresh_token":"rt-old","legacyExtra":true}"#;
+            let legacy_cc = r#"{"client_id":"cc-old","token_endpoint":"https://old.example/token","method":"basic","resource":"https://old.example/mcp","issuer":"https://old.example"}"#;
+            secrets::set_secret(sid, STATE_KEY, legacy_oauth).unwrap();
+            secrets::set_secret(sid, CC_STATE_KEY, legacy_cc).unwrap();
+            secrets::set_secret(sid, secrets::HTTP_AUTH_KEY, "old-access-token").unwrap();
+
+            let err = secrets::tests::with_failed_write(secrets::HTTP_AUTH_KEY, || {
+                crate::registry_controller::set_auth_token_with(sid, "pasted-token", || Ok(()))
+            })
+            .unwrap_err();
+            assert!(err.contains("Could not store the token"), "{err}");
+            assert!(
+                !err.contains("could not restore previous sign-in state"),
+                "clean rollback should not report a restore failure: {err}"
+            );
+            assert_eq!(
+                secrets::get_vault_secret_result(sid, STATE_KEY)
+                    .unwrap()
+                    .as_deref(),
+                Some(legacy_oauth),
+                "raw OAuth state bytes must be restored intact"
+            );
+            assert_eq!(
+                secrets::get_vault_secret_result(sid, CC_STATE_KEY)
+                    .unwrap()
+                    .as_deref(),
+                Some(legacy_cc),
+                "raw client-credentials state bytes must be restored intact"
+            );
+            assert_eq!(
+                secrets::get_vault_secret_result(sid, secrets::HTTP_AUTH_KEY)
+                    .unwrap()
+                    .as_deref(),
+                Some("old-access-token")
+            );
+        });
+    }
+
+    #[test]
+    fn failed_token_store_reports_when_rollback_also_fails() {
+        secrets::tests::with_isolated_vault(|| {
+            let sid = "srv-rollback-fail";
+            let legacy_oauth =
+                r#"{"client_id":"old","token_endpoint":"https://old.example/token"}"#;
+            secrets::set_secret(sid, STATE_KEY, legacy_oauth).unwrap();
+            secrets::set_secret(sid, secrets::HTTP_AUTH_KEY, "old-access").unwrap();
+
+            // "*" fails both the HTTP_AUTH_KEY write and the STATE_KEY restore write.
+            let err = secrets::tests::with_failed_write("*", || {
+                crate::registry_controller::set_auth_token_with(sid, "pasted", || Ok(()))
+            })
+            .unwrap_err();
+            assert!(err.contains("Could not store the token"), "{err}");
+            assert!(
+                err.contains("could not restore previous sign-in state"),
+                "restore failure must be surfaced in the error: {err}"
+            );
+        });
+    }
+
+    #[test]
+    fn damaged_prior_state_does_not_block_paste_or_signin_and_refused_read_aborts_before_mutation()
+    {
+        secrets::tests::with_isolated_vault(|| {
+            let sid = "srv-damaged";
+            let existing_cc = r#"{"client_id":"cc-keep","token_endpoint":"https://keep.example/token","method":"basic","resource":"https://keep.example/mcp","issuer":"https://keep.example"}"#;
+            secrets::set_secret(sid, CC_STATE_KEY, existing_cc).unwrap();
+            secrets::set_secret(sid, STATE_KEY, "raw-state").unwrap();
+
+            // Refused/unavailable snapshot read must abort before deleting anything.
+            let refused = secrets::tests::with_failed_read(STATE_KEY, || {
+                crate::registry_controller::set_auth_token_with(sid, "pasted", || Ok(()))
+            })
+            .unwrap_err();
+            assert!(
+                refused.contains("Could not clear the previous sign-in state"),
+                "{refused}"
+            );
+            assert_eq!(
+                secrets::get_vault_secret_result(sid, CC_STATE_KEY)
+                    .unwrap()
+                    .as_deref(),
+                Some(existing_cc),
+                "CC_STATE_KEY must remain untouched when STATE_KEY snapshot fails"
+            );
+            assert_eq!(
+                secrets::get_vault_secret_result(sid, STATE_KEY)
+                    .unwrap()
+                    .as_deref(),
+                Some("raw-state")
+            );
+
+            // Damaged prior STATE_KEY must NOT block repair via paste.
+            secrets::tests::with_damaged_read(STATE_KEY, || {
+                crate::registry_controller::set_auth_token_with(sid, "repaired-token", || Ok(()))
+            })
+            .expect("damaged prior state should not block pasting a replacement token");
+            assert_eq!(
+                secrets::get_vault_secret_result(sid, secrets::HTTP_AUTH_KEY)
+                    .unwrap()
+                    .as_deref(),
+                Some("repaired-token")
+            );
+            assert_eq!(
+                secrets::get_vault_secret_result(sid, STATE_KEY).unwrap(),
+                None
+            );
+
+            // Damaged prior STATE_KEY must NOT block OAuth sign-in either.
+            secrets::tests::with_damaged_read(STATE_KEY, || {
+                store_oauth_credentials(
+                    sid,
+                    Some("https://new.example".into()),
+                    "https://new.example/token",
+                    "new-client",
+                    Some("rt-new".into()),
+                    Some("https://new.example/mcp".into()),
+                    None,
+                    100,
+                    Some(200),
+                    "new-access",
+                )
+            })
+            .expect("damaged prior state should not block OAuth sign-in");
+            assert_eq!(
+                secrets::get_vault_secret_result(sid, secrets::HTTP_AUTH_KEY)
+                    .unwrap()
+                    .as_deref(),
+                Some("new-access")
+            );
+        });
+    }
+
+    #[test]
+    fn oauth_store_restores_raw_legacy_state_on_token_write_failure_and_deletes_when_fresh() {
+        secrets::tests::with_isolated_vault(|| {
+            // Case 1: existing legacy-shaped state restored byte-for-byte.
+            let sid = "srv-oauth-existing";
+            let legacy = r#"{"client_id":"legacy","token_endpoint":"https://old.example/token","refresh_token":"rt-legacy","z_extra":1}"#;
+            secrets::set_secret(sid, STATE_KEY, legacy).unwrap();
+            secrets::set_secret(sid, secrets::HTTP_AUTH_KEY, "old-token").unwrap();
+
+            let err = secrets::tests::with_failed_write(secrets::HTTP_AUTH_KEY, || {
+                store_oauth_credentials(
+                    sid,
+                    Some("https://new.example".into()),
+                    "https://new.example/token",
+                    "new-client",
+                    Some("rt-new".into()),
+                    Some("https://new.example/mcp".into()),
+                    Some("read".into()),
+                    100,
+                    Some(200),
+                    "new-token",
+                )
+            })
+            .unwrap_err();
+            assert!(matches!(err, CredentialStoreError::Token(_)), "{err:?}");
+            assert_eq!(
+                secrets::get_vault_secret_result(sid, STATE_KEY)
+                    .unwrap()
+                    .as_deref(),
+                Some(legacy),
+                "legacy raw OAuth state must be restored byte-for-byte"
+            );
+            assert_eq!(
+                secrets::get_vault_secret_result(sid, secrets::HTTP_AUTH_KEY)
+                    .unwrap()
+                    .as_deref(),
+                Some("old-token")
+            );
+
+            // Case 2: fresh sign-in with no prior state deletes newly written STATE_KEY on failure.
+            let fresh = "srv-oauth-fresh";
+            let err = secrets::tests::with_failed_write(secrets::HTTP_AUTH_KEY, || {
+                store_oauth_credentials(
+                    fresh,
+                    Some("https://new.example".into()),
+                    "https://new.example/token",
+                    "new-client",
+                    Some("rt-new".into()),
+                    None,
+                    None,
+                    100,
+                    Some(200),
+                    "new-token",
+                )
+            })
+            .unwrap_err();
+            assert!(matches!(err, CredentialStoreError::Token(_)), "{err:?}");
+            assert_eq!(
+                secrets::get_vault_secret_result(fresh, STATE_KEY).unwrap(),
+                None
+            );
+
+            // Case 3: concurrent change before rollback is never overwritten and reports an error.
+            let concurrent = "srv-oauth-concurrent";
+            secrets::set_secret(concurrent, STATE_KEY, "newer-concurrent-state").unwrap();
+            let err = restore_state_key(
+                concurrent,
+                STATE_KEY,
+                Some("old-state"),
+                Some("our-written-state"),
+            )
+            .unwrap_err();
+            assert!(err.contains("changed concurrently"), "{err}");
+            assert_eq!(
+                secrets::get_vault_secret_result(concurrent, STATE_KEY)
+                    .unwrap()
+                    .as_deref(),
+                Some("newer-concurrent-state")
+            );
+        });
+    }
 }
