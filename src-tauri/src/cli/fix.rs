@@ -13,6 +13,7 @@ use std::path::Path;
 use serde::Serialize;
 
 use super::format::{self, Severity, Style};
+use super::project_secrets::{self, AppliedProjectFile, ProjectSecretPlan};
 use super::scan::Snapshot;
 use super::{Args, CliError, Ctx, EXIT_OK};
 
@@ -22,6 +23,7 @@ pub enum Only {
     Skills,
     Rules,
     Secrets,
+    ProjectSecrets,
 }
 
 fn parse_only(value: Option<&str>) -> Result<Only, CliError> {
@@ -30,8 +32,9 @@ fn parse_only(value: Option<&str>) -> Result<Only, CliError> {
         "skills" => Ok(Only::Skills),
         "rules" => Ok(Only::Rules),
         "secrets" => Ok(Only::Secrets),
+        "project-secrets" => Ok(Only::ProjectSecrets),
         other => Err(CliError::new(format!("unknown fix kind '{other}'"))
-            .hint("use skills, rules, secrets or all")),
+            .hint("use skills, rules, secrets, project-secrets or all")),
     }
 }
 
@@ -95,6 +98,10 @@ pub struct FixReport {
     pub planned: Vec<PlannedFix>,
     #[serde(rename = "secrets")]
     pub vault_plans: Vec<VaultPlan>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub project_secrets: Vec<ProjectSecretPlan>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub project_applied: Vec<AppliedProjectFile>,
     pub gateway_available: bool,
     pub applied: Vec<String>,
     pub failed: Vec<String>,
@@ -114,7 +121,7 @@ fn plan_skills(snapshot: &Snapshot, only: Only) -> Vec<PlannedFix> {
                 Only::All => true,
                 Only::Rules => rules,
                 Only::Skills => !rules,
-                Only::Secrets => false,
+                Only::Secrets | Only::ProjectSecrets => false,
             }
         })
         .map(|i| {
@@ -279,9 +286,25 @@ fn plan_vault_plans(snapshot: &Snapshot) -> Vec<VaultPlan> {
 }
 
 pub fn plan(snapshot: &Snapshot, only: Only, dry_run: bool) -> FixReport {
+    plan_with_project(snapshot, None, only, dry_run)
+}
+
+pub fn plan_with_project(
+    snapshot: &Snapshot,
+    project: Option<&Path>,
+    only: Only,
+    dry_run: bool,
+) -> FixReport {
     let planned = plan_skills(snapshot, only);
     let vault_plans = if matches!(only, Only::All | Only::Secrets) {
         plan_vault_plans(snapshot)
+    } else {
+        Vec::new()
+    };
+    let project_secrets = if matches!(only, Only::ProjectSecrets) {
+        project
+            .map(|dir| project_secrets::plan_project_rewrites(snapshot, dir))
+            .unwrap_or_default()
     } else {
         Vec::new()
     };
@@ -289,6 +312,7 @@ pub fn plan(snapshot: &Snapshot, only: Only, dry_run: bool) -> FixReport {
         dry_run,
         planned,
         vault_plans,
+        project_secrets,
         gateway_available: crate::clients::resolve_gateway_path_readonly().is_some(),
         ..Default::default()
     }
@@ -305,7 +329,7 @@ fn render_plan(r: &FixReport, style: &Style, connect: bool) -> String {
             "· plan"
         })
     ));
-    if r.planned.is_empty() && r.vault_plans.is_empty() {
+    if r.planned.is_empty() && r.vault_plans.is_empty() && r.project_secrets.is_empty() {
         out.push_str(&format!(
             "\n  {} Nothing to fix.\n",
             style.mark(Severity::Ok)
@@ -410,10 +434,123 @@ fn render_plan(r: &FixReport, style: &Style, connect: bool) -> String {
             ));
         }
     }
+    if !r.project_secrets.is_empty() {
+        out.push_str(&style.heading("Project MCP secrets (opt-in)"));
+        for p in &r.project_secrets {
+            out.push_str(&format!(
+                "  {} {}  {}\n",
+                style.cyan(if style.unicode { "◆" } else { "*" }),
+                style.bold(&p.relative_path),
+                style.dim(&p.display_path)
+            ));
+            if let Some(reason) = &p.held {
+                out.push_str(&format!(
+                    "      {} {}\n",
+                    style.dim("held"),
+                    style.dim(reason)
+                ));
+                continue;
+            }
+            if let Some(reason) = &p.refused {
+                out.push_str(&format!(
+                    "      {} {}\n",
+                    style.yellow("refused"),
+                    style.dim(reason)
+                ));
+                continue;
+            }
+            for e in &p.edits {
+                out.push_str(&format!(
+                    "      replace {}.{} ({}) -> {}\n",
+                    e.server, e.key, e.section, e.replacement
+                ));
+            }
+            for s in &p.skipped {
+                out.push_str(&format!(
+                    "      {} {}\n",
+                    style.yellow("skip"),
+                    style.dim(s)
+                ));
+            }
+        }
+        if r.project_secrets.iter().any(|p| !p.edits.is_empty()) {
+            out.push_str(&format!(
+                "  {}\n",
+                style.dim("A sealed full-file backup is saved under Toolport's private backups before any edit.")
+            ));
+            out.push_str(&format!(
+                "  {}\n",
+                style.dim("After applying, export the listed variables before starting your agent (GUI apps launched from a dock or Start menu do not inherit shell exports). Rewriting does not remove secrets from git history; rotate any committed keys.")
+            ));
+        }
+    }
     out
 }
 
 pub fn command(ctx: &Ctx, args: &Args) -> Result<i32, CliError> {
+    if let Some(backup_arg) = args.value("restore-project") {
+        let data_dir = super::data_dir()?;
+        let dry_run = args.has("dry-run");
+        let plan =
+            project_secrets::plan_project_restore(backup_arg, &data_dir).map_err(CliError::new)?;
+        if dry_run {
+            if ctx.json {
+                ctx.emit_json(&serde_json::json!({
+                    "dryRun": true,
+                    "backup": plan.backup_name,
+                    "targetPath": plan.target_path,
+                }))?;
+            } else {
+                super::out(&format!(
+                    "  {} Would restore {} from sealed backup {}.\n\n  {}\n",
+                    ctx.style.mark(Severity::Info),
+                    plan.target_path,
+                    plan.backup_name,
+                    ctx.style.hint(&format!(
+                        "run {} to apply",
+                        ctx.style.cmd(&format!(
+                            "toolport fix --restore-project {} --yes",
+                            plan.backup_name
+                        ))
+                    ))
+                ));
+            }
+            return Ok(EXIT_OK);
+        }
+        if !args.has("yes") {
+            if !ctx.interactive {
+                return Err(CliError::new("not restoring without confirmation")
+                    .hint("run with --yes to restore, or --dry-run to preview"));
+            }
+            super::out(&format!(
+                "  {} Restore {} from sealed backup {}.\n",
+                ctx.style.mark(Severity::Info),
+                plan.target_path,
+                plan.backup_name
+            ));
+            if !ctx.confirm("\nRestore this file?") {
+                super::out("Nothing changed.");
+                return Ok(EXIT_OK);
+            }
+        }
+        let interactive = ctx.interactive && !args.has("yes");
+        let restored = project_secrets::restore_project_backup(backup_arg, &data_dir, interactive)
+            .map_err(CliError::new)?;
+        if ctx.json {
+            ctx.emit_json(&serde_json::json!({
+                "restored": restored.display().to_string(),
+                "backup": plan.backup_name,
+            }))?;
+        } else {
+            super::out(&format!(
+                "  {} Restored {} from sealed backup.\n",
+                ctx.style.mark(Severity::Ok),
+                format::home_relative(&restored)
+            ));
+        }
+        return Ok(EXIT_OK);
+    }
+
     let only = parse_only(args.value("only"))?;
     let dry_run = args.has("dry-run");
     let connect = args.has("connect");
@@ -422,9 +559,13 @@ pub fn command(ctx: &Ctx, args: &Args) -> Result<i32, CliError> {
     if let Some(e) = &snapshot.inventory_error {
         return Err(CliError::new(format!("couldn't read skills: {e}")));
     }
-    let mut report = plan(&snapshot, only, dry_run);
-    let actionable =
-        !report.planned.is_empty() || report.vault_plans.iter().any(VaultPlan::has_migratable);
+    let mut report = plan_with_project(&snapshot, ctx.project.as_deref(), only, dry_run);
+    let actionable = !report.planned.is_empty()
+        || report.vault_plans.iter().any(VaultPlan::has_migratable)
+        || report
+            .project_secrets
+            .iter()
+            .any(|p| p.refused.is_none() && !p.edits.is_empty());
     if dry_run || !actionable {
         if ctx.json {
             ctx.emit_json(&report)?;
@@ -442,6 +583,7 @@ pub fn command(ctx: &Ctx, args: &Args) -> Result<i32, CliError> {
                                 Only::Skills => " --only skills",
                                 Only::Rules => " --only rules",
                                 Only::Secrets => " --only secrets",
+                                Only::ProjectSecrets => " --only project-secrets",
                             },
                             if connect { " --connect" } else { "" }
                         ))
@@ -465,7 +607,13 @@ pub fn command(ctx: &Ctx, args: &Args) -> Result<i32, CliError> {
             return Ok(EXIT_OK);
         }
     }
-    apply(&mut report, project.as_deref(), connect);
+    let interactive_keyring = ctx.interactive && !args.has("yes");
+    apply(
+        &mut report,
+        project.as_deref(),
+        connect,
+        interactive_keyring,
+    );
     if ctx.json {
         ctx.emit_json(&report)?;
     } else {
@@ -493,7 +641,7 @@ pub fn command(ctx: &Ctx, args: &Args) -> Result<i32, CliError> {
     })
 }
 
-fn apply(report: &mut FixReport, project: Option<&str>, connect: bool) {
+fn apply(report: &mut FixReport, project: Option<&str>, connect: bool, interactive_keyring: bool) {
     apply_skills(
         report,
         |id| {
@@ -507,6 +655,55 @@ fn apply(report: &mut FixReport, project: Option<&str>, connect: bool) {
         |id, fingerprint| crate::skills::fix_issue(id, fingerprint, project).map(|_| ()),
     );
     apply_vault_plans(report, connect);
+    if !report.project_secrets.is_empty() {
+        match super::data_dir() {
+            Ok(data_dir) => {
+                let (done, project_notes, errs) = project_secrets::apply_project_rewrites(
+                    &report.project_secrets,
+                    &data_dir,
+                    interactive_keyring,
+                );
+                let mut all_vars = BTreeSet::new();
+                for item in &done {
+                    report.applied.push(format!(
+                        "{}: rewrote {} credential(s) to env references (backup: {})",
+                        item.path, item.edits, item.backup_name
+                    ));
+                    report.notes.push(format!(
+                        "Restore {}: toolport fix --restore-project {}",
+                        item.path, item.backup_name
+                    ));
+                    all_vars.extend(item.env_vars.iter().cloned());
+                }
+                report.notes.extend(project_notes);
+                if !all_vars.is_empty() {
+                    let exports: Vec<String> = all_vars
+                        .iter()
+                        .map(|v| {
+                            if cfg!(windows) {
+                                format!("$env:{v}=\"<value>\"")
+                            } else {
+                                format!("export {v}=<value>")
+                            }
+                        })
+                        .collect();
+                    report.notes.push(format!(
+                        "Set before next agent start: {}",
+                        exports.join("; ")
+                    ));
+                    report.notes.push(
+                        "GUI apps started from a dock or Start menu do not inherit shell exports; Claude Code may drop or fail servers when an env var is unset.".into()
+                    );
+                    report.notes.push(
+                        "Rewriting the file does not remove secrets from git history; rotate any credential that was ever committed.".into()
+                    );
+                }
+                report.project_applied = done;
+                report.failed.extend(errs);
+            }
+            Err(e) => report.failed.push(e.message),
+        }
+    }
 }
 
 /// Skills and rules repairs, each with the fingerprint the user saw in the preview. An
@@ -845,5 +1042,74 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn restore_project_respects_dry_run_and_requires_confirmation_when_non_interactive() {
+        crate::secrets::tests::with_isolated_vault(|| {
+            let data_dir = crate::registry::conduit_dir().unwrap();
+            let dir = std::env::temp_dir().join(format!(
+                "toolport-fix-restore-cli-{}-{}",
+                std::process::id(),
+                super::super::now_ms()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let mcp = dir.join(".mcp.json");
+            let original = r#"{"mcpServers":{"a":{"command":"npx","env":{"API_KEY":"lin_api_restorecli1234567890"}}}}"#;
+            std::fs::write(&mcp, original).unwrap();
+
+            let plans = project_secrets::plan_project_rewrites(
+                &Snapshot {
+                    clients: Vec::new(),
+                    inventory: None,
+                    inventory_error: None,
+                    toolport: Vec::new(),
+                },
+                &dir,
+            );
+            let (applied, _, failed) =
+                project_secrets::apply_project_rewrites(&plans, &data_dir, false);
+            assert!(failed.is_empty());
+            let backup_name = applied[0].backup_name.clone();
+            let rewritten = std::fs::read_to_string(&mcp).unwrap();
+            assert_ne!(rewritten, original);
+
+            let ctx = Ctx {
+                style: Style::plain(),
+                json: false,
+                interactive: false,
+                project: Some(dir.clone()),
+            };
+
+            // 1. `--restore-project <name> --dry-run` succeeds without changing the file.
+            let mut dry_args = Args::default();
+            dry_args
+                .values
+                .insert("restore-project".into(), backup_name.clone());
+            dry_args.switches.insert("dry-run".into());
+            assert_eq!(command(&ctx, &dry_args).unwrap(), EXIT_OK);
+            assert_eq!(std::fs::read_to_string(&mcp).unwrap(), rewritten);
+
+            // 2. Non-interactive without `--yes` fails without changing the file.
+            let mut no_yes_args = Args::default();
+            no_yes_args
+                .values
+                .insert("restore-project".into(), backup_name.clone());
+            let err = command(&ctx, &no_yes_args).unwrap_err();
+            assert!(err.message.contains("confirmation"), "{}", err.message);
+            assert_eq!(std::fs::read_to_string(&mcp).unwrap(), rewritten);
+
+            // 3. With `--yes`, restores exact original bytes.
+            let mut yes_args = Args::default();
+            yes_args
+                .values
+                .insert("restore-project".into(), backup_name);
+            yes_args.switches.insert("yes".into());
+            assert_eq!(command(&ctx, &yes_args).unwrap(), EXIT_OK);
+            assert_eq!(std::fs::read_to_string(&mcp).unwrap(), original);
+
+            let _ = std::fs::remove_dir_all(&dir);
+        });
     }
 }

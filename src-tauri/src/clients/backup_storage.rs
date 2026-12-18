@@ -638,6 +638,201 @@ fn encode_with(
     .map_err(|e| e.to_string())
 }
 
+/// Seal an entire file as one opaque backup record (zero plaintext in the wrapper file)
+/// and write its standard [`Envelope`] under `<data>/backups/project-secrets/...`, so
+/// [`live_names`] protects the record from orphan sweeps and [`purge`] removes it with
+/// Toolport data.
+pub(crate) fn write_sealed_opaque_backup(
+    backup_path: &Path,
+    source_path: &Path,
+    payload: &str,
+    published_hash: Option<String>,
+) -> Result<(), String> {
+    let data_dir = backup_path
+        .parent()
+        .and_then(Path::parent)
+        .and_then(Path::parent)
+        .ok_or("Invalid project backup path")?;
+    if let Some(parent) = backup_path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let account = install_account(data_dir);
+    let local_key = if backup_local::active() {
+        backup_local::writing_key()?
+    } else {
+        None
+    };
+    let hash = match &local_key {
+        Some(id) => backup_local::mac(id, payload)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| {
+                "The backup vault key is unavailable. Project file unchanged.".to_string()
+            })?,
+        None => crate::registry::sha256_hex(payload),
+    };
+    let source_str = source_path.to_string_lossy().into_owned();
+    let key = opaque_project_backup_key(backup_path, &source_str, &hash);
+    let stored = (|| -> Result<(), String> {
+        match &local_key {
+            Some(id) => backup_vault::write_local(id, &account, &key, payload)?,
+            None => backup_vault::write(&account, &key, payload)?,
+        }
+        let back = match &local_key {
+            Some(_) => backup_vault::status_local(&account, &key).map_err(|e| e.to_string())?,
+            None => backup_vault::read(&account, &key)?,
+        };
+        if back.as_deref() != Some(payload) {
+            return Err("Could not verify vaulted project backup. Project file unchanged.".into());
+        }
+        Ok(())
+    })();
+    if let Err(error) = stored {
+        let _ = match &local_key {
+            Some(_) => backup_vault::delete_local(&account, &key),
+            None => backup_vault::delete(&account, &key, false),
+        };
+        return Err(error);
+    }
+    let wrapper = serde_json::to_string(&Envelope {
+        toolport_backup_version: if local_key.is_some() { 2 } else { 1 },
+        account: account.clone(),
+        hash,
+        key: key.clone(),
+        generations: Vec::new(),
+        fallback: String::new(),
+        references: Vec::new(),
+        reference_markers: Vec::new(),
+        source_config_path: Some(source_str),
+        value_hashes: Vec::new(),
+        recovery_dismissed: None,
+        published_hash,
+        exact_eligible: None,
+        key_id: local_key.clone(),
+        legacy_generations: Vec::new(),
+        local_generations: Vec::new(),
+    })
+    .map_err(|e| e.to_string())?;
+    if let Err(error) = crate::registry::atomic_write(backup_path, &wrapper) {
+        let _ = match &local_key {
+            Some(_) => backup_vault::delete_local(&account, &key),
+            None => backup_vault::delete(&account, &key, false),
+        };
+        return Err(error);
+    }
+    Ok(())
+}
+
+fn opaque_project_backup_key(backup_path: &Path, source_str: &str, hash: &str) -> String {
+    format!(
+        "project-{}-{}-{hash}",
+        crate::registry::sha256_hex(&path_identity(backup_path)),
+        crate::registry::sha256_hex(source_str)
+    )
+}
+
+fn is_known_project_mcp_path(path: &Path) -> bool {
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return false;
+    }
+    let file_name = path.file_name().and_then(|n| n.to_str());
+    let parent_name = path
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str());
+    matches!(
+        (parent_name, file_name),
+        (_, Some(".mcp.json")) | (Some(".vscode" | ".cursor"), Some("mcp.json"))
+    )
+}
+
+fn parse_and_verify_opaque_wrapper(backup_path: &Path) -> Result<(Envelope, PathBuf), String> {
+    let raw = std::fs::read_to_string(backup_path)
+        .map_err(|e| format!("Could not read project backup: {e}"))?;
+    let saved = envelope(&raw)
+        .ok_or_else(|| "This file is not a valid Toolport project backup wrapper.".to_string())?;
+    if !saved.key.starts_with("project-") {
+        return Err("This backup file is not a project-secrets backup.".to_string());
+    }
+    let source_str = saved
+        .source_config_path
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            "This backup wrapper does not record its source project file.".to_string()
+        })?;
+    let source = PathBuf::from(source_str);
+    if !is_known_project_mcp_path(&source) {
+        return Err(
+            "This backup wrapper points to an unsupported or invalid target path.".to_string(),
+        );
+    }
+    let expected_key = opaque_project_backup_key(backup_path, source_str, &saved.hash);
+    if saved.key != expected_key {
+        return Err(
+            "This backup wrapper's target path does not match its authenticated key binding."
+                .to_string(),
+        );
+    }
+    Ok((saved, source))
+}
+
+/// Verified metadata and payload for a sealed opaque project backup.
+pub(crate) struct SealedOpaqueBackup {
+    pub source_path: PathBuf,
+    pub payload: String,
+    pub published_hash: Option<String>,
+}
+
+/// Inspect a project backup wrapper and verify its key binding without touching the vault.
+pub(crate) fn inspect_sealed_opaque_backup(
+    backup_path: &Path,
+) -> Result<(PathBuf, Option<String>), String> {
+    let (saved, source) = parse_and_verify_opaque_wrapper(backup_path)?;
+    Ok((source, saved.published_hash))
+}
+
+/// Authenticate and read back an opaque sealed project backup written by
+/// [`write_sealed_opaque_backup`].
+pub(crate) fn read_sealed_opaque_backup(backup_path: &Path) -> Result<SealedOpaqueBackup, String> {
+    let (saved, source) = parse_and_verify_opaque_wrapper(backup_path)?;
+    let payload = saved
+        .read(&saved.key)
+        .map_err(|e| {
+            format!(
+                "Could not read vaulted project backup (unlock your OS keychain and retry): {e}"
+            )
+        })?
+        .ok_or_else(|| {
+            "The vaulted payload for this backup is missing or locked (unlock your OS keychain and retry)."
+                .to_string()
+        })?;
+    if !saved.payload_ok(&payload) {
+        return Err("The vaulted backup payload failed its integrity check.".into());
+    }
+    Ok(SealedOpaqueBackup {
+        source_path: source,
+        payload,
+        published_hash: saved.published_hash,
+    })
+}
+
+/// Best-effort cleanup of a sealed project backup whose accompanying file write was aborted
+/// (for example because a concurrent edit occurred while sealing).
+pub(crate) fn delete_sealed_opaque_backup(backup_path: &Path) {
+    if let Ok((saved, _)) = parse_and_verify_opaque_wrapper(backup_path) {
+        let _ = if saved.local() {
+            backup_vault::delete_local(&saved.account, &saved.key)
+        } else {
+            backup_vault::delete(&saved.account, &saved.key, false)
+        };
+    }
+    let _ = std::fs::remove_file(backup_path);
+}
+
 // Notice operations inspect only public fallback metadata. They must never
 // contact a vault (even an unlocked one) or change a client config.
 pub(super) fn raw_metadata(text: &str) -> Result<(serde_json::Value, Vec<Reference>), String> {
@@ -1706,7 +1901,7 @@ fn every_file_under(root: &Path) -> Result<Vec<PathBuf>, String> {
 /// they do not disable sweeps; real I/O errors, links, damaged or newer
 /// wrappers, and non-text or oversized files that look like a receipt still
 /// fail closed. Reads are bounded by [`RECEIPT_READ_LIMIT`].
-fn live_names() -> Result<Option<LiveNames>, String> {
+pub(crate) fn live_names() -> Result<Option<LiveNames>, String> {
     let root = crate::registry::conduit_dir()
         .ok_or("no data directory")?
         .join("backups");

@@ -59,7 +59,8 @@ pub struct SecretFinding {
     /// project file, which connecting an agent doesn't change.
     pub in_toolport: bool,
     /// `agent` (an agent's own config) or `project` (an MCP file in the project folder,
-    /// such as `.mcp.json`, which `fix` never edits).
+    /// such as `.mcp.json`, which `fix --only all` leaves untouched and only opt-in
+    /// `fix --only project-secrets` rewrites).
     pub source: &'static str,
     /// True when `toolport fix --only secrets` can vault this server (an agent config server
     /// accepted by Toolport's import). False for project files and for agent servers that
