@@ -1738,6 +1738,28 @@ fn format_missing_env_names(keys: &[String]) -> Option<String> {
 }
 
 impl ConnectCause {
+    /// Fixed machine-readable tag for structured status output (never raw error text).
+    pub fn kind_name(&self) -> &'static str {
+        match self {
+            Self::Unknown => "unknown",
+            Self::MissingSecrets { .. } => "missing_secrets",
+            Self::VaultUnavailable => "vault_unavailable",
+            Self::SecretRefFailed { .. } => "secret_ref_failed",
+            Self::LaunchInputMissing => "launch_input_missing",
+            Self::AuthRequired { .. } => "auth_required",
+            Self::ServiceAuthRejected { .. } => "service_auth_rejected",
+            Self::SpawnFailed => "spawn_failed",
+            Self::ProcessExited { .. } => "process_exited",
+            Self::BlockedAddress => "blocked_address",
+            Self::DnsFailed => "dns_failed",
+            Self::ConnectionRefused => "connection_refused",
+            Self::TlsFailed => "tls_failed",
+            Self::TimedOut => "timed_out",
+            Self::ConnectionClosed => "connection_closed",
+            Self::HttpStatus { .. } => "http_status",
+        }
+    }
+
     /// Short, fixed, secret-free summary suitable for agents and `toolport status`.
     pub fn summary(&self) -> Option<String> {
         match self {
@@ -2088,6 +2110,24 @@ impl PendingServer {
             }
         }
     }
+}
+
+/// Read-only runtime state of one server known to [`Router`], including ready and idle
+/// servers that [`Router::pending_statuses`] omits. Never carries raw stderr or response bodies.
+#[derive(Debug, Clone)]
+pub struct ServerRuntimeStatus {
+    pub id: String,
+    pub state: SupervisorState,
+    /// Number of routed tools for this server (live when `tools_live`, cached otherwise).
+    pub tool_count: usize,
+    pub tools_live: bool,
+    pub failures: u32,
+    pub needs_auth: bool,
+    pub auth_target: Option<AuthTarget>,
+    pub cause: ConnectCause,
+    /// Fixed, secret-free error summary when the server is failing or needs auth.
+    pub error_summary: Option<String>,
+    pub retry_in: Option<Duration>,
 }
 
 /// What a pending server is doing, for status text and error messages.
@@ -3487,6 +3527,87 @@ impl Router {
                         != SupervisorState::Ready
                 })
             })
+    }
+
+    /// Runtime status of every server tracked by this router (ready, idle, starting,
+    /// retrying, needs-auth, or stopped), read without locking downstream transports or
+    /// waking idle servers.
+    pub fn server_statuses(&self) -> Vec<ServerRuntimeStatus> {
+        let now = Instant::now();
+        let mut route_counts: HashMap<&str, usize> = HashMap::new();
+        for (server_id, _) in self.routes.values() {
+            *route_counts.entry(server_id.as_str()).or_insert(0) += 1;
+        }
+        let mut out = Vec::with_capacity(self.servers.len() + self.pending.len());
+        for slot in &self.servers {
+            let tool_count = route_counts.get(slot.id.as_str()).copied().unwrap_or(0);
+            if let Some((status, state)) = slot.status_and_state() {
+                let has_error = state != SupervisorState::Ready
+                    && (state != SupervisorState::Stopped || status.failures > 0)
+                    && (!status.last_error.is_empty() || status.cause != ConnectCause::Unknown);
+                out.push(ServerRuntimeStatus {
+                    id: slot.id.clone(),
+                    state,
+                    tool_count,
+                    tools_live: state == SupervisorState::Ready,
+                    failures: status.failures,
+                    needs_auth: status.needs_auth,
+                    auth_target: status.auth_target,
+                    cause: if has_error {
+                        status.cause.clone()
+                    } else {
+                        ConnectCause::Unknown
+                    },
+                    error_summary: has_error.then(|| status.error_summary()),
+                    retry_in: (state == SupervisorState::Backoff)
+                        .then_some(status.retry_in)
+                        .flatten(),
+                });
+            } else {
+                out.push(ServerRuntimeStatus {
+                    id: slot.id.clone(),
+                    state: SupervisorState::Ready,
+                    tool_count,
+                    tools_live: true,
+                    failures: 0,
+                    needs_auth: false,
+                    auth_target: None,
+                    cause: ConnectCause::Unknown,
+                    error_summary: None,
+                    retry_in: None,
+                });
+            }
+        }
+        for pending in &self.pending {
+            let status = pending.status(now);
+            let state = if status.needs_auth {
+                SupervisorState::NeedsAuth
+            } else if status.connecting {
+                SupervisorState::Starting
+            } else {
+                SupervisorState::Backoff
+            };
+            let has_error = !status.last_error.is_empty() || status.cause != ConnectCause::Unknown;
+            out.push(ServerRuntimeStatus {
+                id: status.id.clone(),
+                state,
+                tool_count: 0,
+                tools_live: false,
+                failures: status.failures,
+                needs_auth: status.needs_auth,
+                auth_target: status.auth_target,
+                cause: if has_error {
+                    status.cause.clone()
+                } else {
+                    ConnectCause::Unknown
+                },
+                error_summary: has_error.then(|| status.error_summary()),
+                retry_in: (state == SupervisorState::Backoff)
+                    .then_some(status.retry_in)
+                    .flatten(),
+            });
+        }
+        out
     }
 
     /// Every server that is not connected and has not simply gone idle, with
@@ -12453,6 +12574,79 @@ mod tests {
             ),
             ConnectCause::VaultUnavailable
         );
+    }
+
+    #[test]
+    fn server_statuses_reports_ready_idle_and_failing_without_waking_idle_servers() {
+        let _data = crate::registry::DataDirTestEnv::new("router-server-statuses");
+        let mut router = Router::new();
+        router.add(mock_server("ready-srv"));
+        let wake_calls = Arc::new(AtomicU64::new(0));
+        let wake_count = Arc::clone(&wake_calls);
+        let lazy_connect: Connect = Arc::new(move || {
+            wake_count.fetch_add(1, Ordering::SeqCst);
+            Ok(mock_server("idle-srv"))
+        });
+        router.add_supervised(
+            "idle-srv".into(),
+            vec![json!({ "name": "ping", "description": "ping", "inputSchema": { "type": "object" } })],
+            lazy_connect,
+            ReconnectBackoff::default(),
+            json!({ "command": "demo" }),
+        );
+        router.add_pending(
+            "failing-srv".into(),
+            ConnectFailure {
+                message: "raw secret sk_test_secretvalue must never appear".into(),
+                needs_auth: false,
+                auth_target: None,
+                cause: ConnectCause::ConnectionRefused,
+            },
+            Arc::new(|| Err(failure("connection refused", false))),
+            ReconnectBackoff::default(),
+        );
+
+        let statuses = router.server_statuses();
+        assert_eq!(
+            wake_calls.load(Ordering::SeqCst),
+            0,
+            "must not wake idle server"
+        );
+
+        let ready = statuses.iter().find(|s| s.id == "ready-srv").unwrap();
+        assert_eq!(ready.state, SupervisorState::Ready);
+        assert!(ready.tool_count > 0 && ready.tools_live);
+        assert!(ready.error_summary.is_none());
+        assert!(ready.retry_in.is_none());
+
+        let idle = statuses.iter().find(|s| s.id == "idle-srv").unwrap();
+        assert_eq!(idle.state, SupervisorState::Stopped);
+        assert_eq!(idle.failures, 0);
+        assert_eq!(idle.tool_count, 1);
+        assert!(!idle.tools_live);
+        assert!(idle.error_summary.is_none());
+        assert!(idle.retry_in.is_none());
+
+        // Wake the supervised server to Ready and verify retry_in stays None (only Backoff
+        // reports a retry countdown).
+        let slot = router.slot_for("idle-srv").unwrap();
+        assert!(slot.start(true));
+        ready_supervisor(&mut router);
+        let after_wake = router.server_statuses();
+        let supervised_ready = after_wake.iter().find(|s| s.id == "idle-srv").unwrap();
+        assert_eq!(supervised_ready.state, SupervisorState::Ready);
+        assert!(supervised_ready.tools_live);
+        assert!(
+            supervised_ready.retry_in.is_none(),
+            "Ready supervised servers must never report retry_in"
+        );
+
+        let failing = statuses.iter().find(|s| s.id == "failing-srv").unwrap();
+        assert_eq!(failing.state, SupervisorState::Backoff);
+        assert_eq!(failing.cause, ConnectCause::ConnectionRefused);
+        let summary = failing.error_summary.as_deref().unwrap();
+        assert!(summary.contains("connection was refused"), "{summary}");
+        assert!(!summary.contains("sk_test_secretvalue"), "{summary}");
     }
 
     #[test]

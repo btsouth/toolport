@@ -29,6 +29,8 @@ pub const PROTOCOL_GENERATION: u32 = 1;
 pub const IDENTITY_PATH: &str = "/host/identity";
 /// Private, bearer-gated counts for the opt-in topology acceptance run.
 pub const TOPOLOGY_PATH: &str = "/host/topology";
+/// Private, bearer-gated read-only status snapshot for `toolport status`.
+pub const STATUS_PATH: &str = "/host/status";
 /// Private lease for the desktop's lightweight public HTTP bridge.
 pub const HTTP_SERVICE_LEASE_PATH: &str = "/host/http-service-lease";
 /// Ask an unused daemon to leave before replacing its executable during update.
@@ -236,6 +238,31 @@ fn restrict_to_owner(_path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Every `daemon-*.json` descriptor file under `data_dir`, sorted for stable output.
+/// Read-only: never deletes files or takes locks.
+pub fn list_descriptor_paths(data_dir: &Path) -> Vec<PathBuf> {
+    let mut paths: Vec<PathBuf> = std::fs::read_dir(data_dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let name = name.to_str()?;
+            (name.starts_with("daemon-") && name.ends_with(".json")).then(|| entry.path())
+        })
+        .collect();
+    paths.sort();
+    paths
+}
+
+/// Whether `endpoint` parses as a numeric loopback socket address (IPv4 `127.*` or IPv6 `::1`).
+/// Checked before sending any descriptor bearer token.
+pub fn is_loopback_endpoint(endpoint: &str) -> bool {
+    endpoint
+        .parse::<std::net::SocketAddr>()
+        .is_ok_and(|addr| addr.ip().is_loopback())
+}
+
 /// Remove descriptors, from any build, whose daemon process is gone, so dead
 /// daemons do not accumulate pointers in the data directory. A descriptor whose
 /// pid is in use stays: the rendezvous probe, not a pid, decides whether it is
@@ -243,19 +270,8 @@ fn restrict_to_owner(_path: &Path) -> Result<(), String> {
 /// their holder exits and carry no owner, and deleting one another process has
 /// open would break the mutual exclusion it provides. Returns how many went.
 pub fn clear_dead_descriptors(data_dir: &Path) -> usize {
-    let Ok(entries) = std::fs::read_dir(data_dir) else {
-        return 0;
-    };
     let mut cleared = 0;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let is_descriptor = path.extension().is_some_and(|ext| ext == "json")
-            && path
-                .file_name()
-                .is_some_and(|name| name.to_string_lossy().starts_with("daemon-"));
-        if !is_descriptor {
-            continue;
-        }
+    for path in list_descriptor_paths(data_dir) {
         let Some(seen) = read_descriptor(&path) else {
             continue;
         };
@@ -325,7 +341,14 @@ pub enum Health {
 
 /// One bounded liveness check against a daemon this process already trusts.
 pub fn probe_health(descriptor: &DaemonDescriptor) -> Health {
-    match identity_probe_with_deadlines(descriptor, PROBE_TIMEOUT, true, Some(descriptor), false) {
+    match identity_probe_with_deadlines(
+        descriptor,
+        PROBE_TIMEOUT,
+        true,
+        Some(descriptor),
+        false,
+        false,
+    ) {
         Ok(_) => Health::Answering,
         Err(ProbeFailure::Silent) => Health::Silent,
         Err(ProbeFailure::Answered(_) | ProbeFailure::Unreachable) => Health::Gone,
@@ -354,14 +377,293 @@ pub fn status_notes() -> Vec<String> {
         .clone()
 }
 
+/// Secret-free display target for a configured server: program basename for stdio,
+/// `scheme://host[:port]` for remote URLs (never command arguments, URL userinfo, paths,
+/// or query strings).
+pub fn safe_server_target(command: Option<&str>, url: Option<&str>) -> String {
+    if let Some(raw_url) = url.filter(|u| !u.trim().is_empty()) {
+        return match url::Url::parse(raw_url) {
+            Ok(parsed) => {
+                let host = parsed.host_str().unwrap_or("");
+                match parsed.port() {
+                    Some(port) => format!("{}://{host}:{port}", parsed.scheme()),
+                    None => format!("{}://{host}", parsed.scheme()),
+                }
+            }
+            Err(_) => "(invalid url)".to_string(),
+        };
+    }
+    if let Some(cmd) = command.map(str::trim).filter(|c| !c.is_empty()) {
+        // Handle a quoted executable path packed with args (`"C:\Program Files\Node\node.exe" --key x`).
+        let unquoted = if let Some(rest) = cmd.strip_prefix('"') {
+            rest.split('"').next().unwrap_or(rest)
+        } else if let Some(rest) = cmd.strip_prefix('\'') {
+            rest.split('\'').next().unwrap_or(rest)
+        } else {
+            cmd
+        };
+        let (normalized, _) = crate::downstream::normalize_invocation(unquoted, &[]);
+        // Strip packed flags or path arguments after an absolute executable path while
+        // preserving spaces in directory names like `C:\Program Files\Node\node.exe`.
+        let cutoff = [" -", " /", " \\"]
+            .into_iter()
+            .filter_map(|needle| normalized.find(needle))
+            .min();
+        let program = match cutoff {
+            Some(idx) => &normalized[..idx],
+            None => &normalized,
+        };
+        let basename = program
+            .rsplit(['/', '\\'])
+            .next()
+            .filter(|name| !name.is_empty())
+            .unwrap_or(program);
+        let safe = basename.split_whitespace().next().unwrap_or(basename);
+        if !safe.is_empty() {
+            return safe.to_string();
+        }
+    }
+    "(none)".to_string()
+}
+
+/// One server row returned by `GET /host/status`. Carries only fixed labels, counts,
+/// safe target identifiers (program basename or scheme+host), and secret-free error
+/// summaries — never raw stderr, command arguments, URL queries, or credentials.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DaemonServerStatus {
+    pub id: String,
+    pub name: String,
+    pub transport: String,
+    pub target: String,
+    /// `ready`, `idle`, `starting`, `retrying`, `needs_auth`, `stopped`, or `per_project`.
+    pub state: String,
+    /// Human-readable label aligned with desktop probe labels (`Ready`, `Idle (starts on demand)`,
+    /// `Connecting`, `Retrying`, `Needs sign-in`, `Service key required`, `Keyring locked`,
+    /// `Permission required`, `Timed out`, `Unreachable`, `Command or file not found`,
+    /// `Connection closed`, `Server stopped`, or `Per project`).
+    pub label: String,
+    pub tool_count: usize,
+    pub tool_count_live: bool,
+    pub failures: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_in_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_launches: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cause: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_summary: Option<String>,
+}
+
+/// Live snapshot returned by `GET /host/status` in daemon mode.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DaemonStatusSnapshot {
+    pub version: String,
+    pub pid: u32,
+    pub compat: String,
+    pub protocol: u32,
+    pub sessions: usize,
+    pub ordinary_launches: usize,
+    pub rooted_launches: usize,
+    pub discovery_mode: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_path: Option<String>,
+    pub servers: Vec<DaemonServerStatus>,
+}
+
+/// Outcome of a read-only probe of one verified live daemon descriptor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LiveDaemonProbe {
+    /// Answered `/host/identity` and `/host/status` cleanly.
+    Live {
+        descriptor_path: PathBuf,
+        endpoint: String,
+        status: DaemonStatusSnapshot,
+    },
+    /// Answered `/host/identity`, but `/host/status` returned 503 or timed out.
+    Busy {
+        descriptor_path: PathBuf,
+        pid: u32,
+        version: String,
+        endpoint: String,
+    },
+    /// Answered `/host/identity`, but `/host/status` returned 404 (older daemon).
+    /// Counts come from `/host/topology` when available.
+    Legacy {
+        descriptor_path: PathBuf,
+        pid: u32,
+        version: String,
+        endpoint: String,
+        sessions: Option<usize>,
+        ordinary_launches: Option<usize>,
+        rooted_launches: Option<usize>,
+    },
+}
+
+/// Scan every `daemon-*.json` in `data_dir` and return all verified live daemons without
+/// taking locks, deleting descriptors, or reading credentials.
+pub fn probe_live_daemons(data_dir: &Path) -> Vec<LiveDaemonProbe> {
+    let mut out = Vec::new();
+    for path in list_descriptor_paths(data_dir) {
+        let Some(descriptor) = read_descriptor(&path) else {
+            continue;
+        };
+        if let Some(live) = probe_daemon_descriptor(path, &descriptor) {
+            out.push(live);
+        }
+    }
+    out
+}
+
+/// Verify one descriptor read-only: check process liveness, require a loopback endpoint
+/// before sending its bearer, and probe `/host/status` first so current daemons answer
+/// without touching idle activity or `http_inflight`. Falls back to `/host/identity?quiet=1`
+/// and `/host/topology` on 404 or schema mismatch, and reports `Busy` on 429/503/timeout
+/// (including when identity itself is silent).
+pub fn probe_daemon_descriptor(
+    descriptor_path: PathBuf,
+    descriptor: &DaemonDescriptor,
+) -> Option<LiveDaemonProbe> {
+    if !process_exists(descriptor.pid) || !is_loopback_endpoint(&descriptor.endpoint) {
+        return None;
+    }
+    let url = format!("http://{}{}", descriptor.endpoint, STATUS_PATH);
+    let response = crate::http_client::agent()
+        .get(&url)
+        .set_header("Authorization", &format!("Bearer {}", descriptor.token))
+        .config()
+        .timeout_global(Some(PROBE_TIMEOUT))
+        .build()
+        .call()
+        .retain_status_body();
+    match response {
+        Ok(mut resp) => {
+            if let Ok(status) = resp
+                .body_mut()
+                .with_config()
+                .limit(2 * 1024 * 1024)
+                .read_json::<DaemonStatusSnapshot>()
+            {
+                if status.pid != descriptor.pid
+                    || status.compat != descriptor.compat
+                    || status.protocol != descriptor.protocol
+                {
+                    return None;
+                }
+                return Some(LiveDaemonProbe::Live {
+                    descriptor_path,
+                    endpoint: descriptor.endpoint.clone(),
+                    status,
+                });
+            }
+            // A future schema change on `/host/status` should degrade to a legacy row
+            // rather than making a live daemon vanish.
+            probe_identity_fallback(descriptor_path, descriptor, true, false)
+        }
+        Err(crate::http_client::Error::Status(404, _)) => {
+            probe_identity_fallback(descriptor_path, descriptor, true, false)
+        }
+        Err(crate::http_client::Error::Status(429 | 503, _))
+        | Err(crate::http_client::Error::Transport(ureq::Error::Timeout(_))) => {
+            probe_identity_fallback(descriptor_path, descriptor, false, true)
+        }
+        Err(crate::http_client::Error::Transport(ureq::Error::Io(ref io)))
+            if matches!(
+                io.kind(),
+                std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+            ) =>
+        {
+            probe_identity_fallback(descriptor_path, descriptor, false, true)
+        }
+        Err(crate::http_client::Error::Status(401 | 403, _))
+        | Err(crate::http_client::Error::Transport(_)) => None,
+        Err(crate::http_client::Error::Status(_, _)) => {
+            probe_identity_fallback(descriptor_path, descriptor, false, false)
+        }
+    }
+}
+
+fn probe_identity_fallback(
+    descriptor_path: PathBuf,
+    descriptor: &DaemonDescriptor,
+    fetch_topology: bool,
+    status_was_busy: bool,
+) -> Option<LiveDaemonProbe> {
+    match identity_probe_quiet(descriptor, PROBE_TIMEOUT) {
+        Ok(identity) => {
+            if identity.pid != descriptor.pid
+                || identity.compat != descriptor.compat
+                || identity.protocol != descriptor.protocol
+            {
+                return None;
+            }
+            if status_was_busy {
+                return Some(LiveDaemonProbe::Busy {
+                    descriptor_path,
+                    pid: identity.pid,
+                    version: identity.gateway_version,
+                    endpoint: descriptor.endpoint.clone(),
+                });
+            }
+            let (sessions, ordinary_launches, rooted_launches) = if fetch_topology {
+                probe_legacy_topology(descriptor).unwrap_or((None, None, None))
+            } else {
+                (None, None, None)
+            };
+            Some(LiveDaemonProbe::Legacy {
+                descriptor_path,
+                pid: identity.pid,
+                version: identity.gateway_version,
+                endpoint: descriptor.endpoint.clone(),
+                sessions,
+                ordinary_launches,
+                rooted_launches,
+            })
+        }
+        Err(ProbeFailure::Silent) => Some(LiveDaemonProbe::Busy {
+            descriptor_path,
+            pid: descriptor.pid,
+            version: "unknown".to_string(),
+            endpoint: descriptor.endpoint.clone(),
+        }),
+        Err(ProbeFailure::Answered(_) | ProbeFailure::Unreachable) => None,
+    }
+}
+
+fn probe_legacy_topology(
+    descriptor: &DaemonDescriptor,
+) -> Option<(Option<usize>, Option<usize>, Option<usize>)> {
+    let topology: serde_json::Value = crate::http_client::agent()
+        .get(&format!("http://{}{}", descriptor.endpoint, TOPOLOGY_PATH))
+        .config()
+        .timeout_global(Some(PROBE_TIMEOUT))
+        .build()
+        .set_header("Authorization", &format!("Bearer {}", descriptor.token))
+        .call()
+        .ok()?
+        .body_mut()
+        .with_config()
+        .limit(256 * 1024)
+        .read_json()
+        .ok()?;
+    if topology["pid"].as_u64() != Some(descriptor.pid as u64)
+        || topology["compat"].as_str() != Some(descriptor.compat.as_str())
+    {
+        return None;
+    }
+    Some((
+        topology["sessions"].as_u64().map(|n| n as usize),
+        topology["ordinaryLaunches"].as_u64().map(|n| n as usize),
+        topology["rootedLaunches"].as_u64().map(|n| n as usize),
+    ))
+}
+
 /// Request a graceful exit. The daemon keeps serving while any session, public
 /// service lease, or request is active and withdraws its descriptor before exit.
 pub fn request_shutdown_if_idle(descriptor: &DaemonDescriptor) -> Result<(), String> {
-    let address = descriptor
-        .endpoint
-        .parse::<std::net::SocketAddr>()
-        .map_err(|_| "daemon endpoint must be a loopback address".to_string())?;
-    if !address.ip().is_loopback() {
+    if !is_loopback_endpoint(&descriptor.endpoint) {
         return Err("daemon endpoint must be a loopback address".to_string());
     }
     crate::http_client::agent()
@@ -695,16 +997,7 @@ impl BinaryWatch {
 
 /// Stale or malformed descriptors are data, not live-process evidence.
 fn purge_descriptors(data_dir: &Path) -> Vec<PathBuf> {
-    std::fs::read_dir(data_dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|entry| {
-            let name = entry.file_name();
-            let name = name.to_str()?;
-            (name.starts_with("daemon-") && name.ends_with(".json")).then(|| entry.path())
-        })
-        .collect()
+    list_descriptor_paths(data_dir)
 }
 
 fn purge_descriptor_process(
@@ -913,14 +1206,21 @@ pub(crate) fn identity_probe_with_timeout(
     descriptor: &DaemonDescriptor,
     timeout: Duration,
 ) -> Result<DaemonIdentity, ProbeFailure> {
-    identity_probe_with_deadlines(descriptor, timeout, false, None, false)
+    identity_probe_with_deadlines(descriptor, timeout, false, None, false, false)
+}
+
+fn identity_probe_quiet(
+    descriptor: &DaemonDescriptor,
+    timeout: Duration,
+) -> Result<DaemonIdentity, ProbeFailure> {
+    identity_probe_with_deadlines(descriptor, timeout, false, None, false, true)
 }
 
 pub(crate) fn identity_probe_for_recovery(
     descriptor: &DaemonDescriptor,
     timeout: Duration,
 ) -> Result<DaemonIdentity, ProbeFailure> {
-    identity_probe_with_deadlines(descriptor, timeout, true, None, false)
+    identity_probe_with_deadlines(descriptor, timeout, true, None, false, false)
 }
 
 fn classify_identity_error(
@@ -959,8 +1259,13 @@ fn identity_probe_with_deadlines(
     recovery: bool,
     known: Option<&DaemonDescriptor>,
     startup: bool,
+    quiet: bool,
 ) -> Result<DaemonIdentity, ProbeFailure> {
-    let url = format!("http://{}{}", descriptor.endpoint, IDENTITY_PATH);
+    let url = if quiet {
+        format!("http://{}{}?quiet=1", descriptor.endpoint, IDENTITY_PATH)
+    } else {
+        format!("http://{}{}", descriptor.endpoint, IDENTITY_PATH)
+    };
     let agent = if startup {
         crate::http_client::startup_agent()
     } else {
@@ -1282,6 +1587,7 @@ impl Rendezvous {
                 budget.is_some(),
                 known,
                 startup,
+                false,
             ))
         };
         let Some(mut descriptor) = read_descriptor(path) else {
@@ -2505,5 +2811,277 @@ mod tests {
             !purge_descriptor_process(42, &[process], |_| panic!("proven other role")).unwrap()
         );
         assert!(!purge_descriptor_process(42, &[], |_| panic!("no gateway process")).unwrap());
+    }
+
+    #[test]
+    fn probe_daemon_descriptor_handles_live_busy_legacy_and_rejects_non_loopback() {
+        let pid = std::process::id();
+        let compat = "compat-abc".to_string();
+        let token = "secret-bearer".to_string();
+
+        // Non-loopback endpoint is rejected before any network attempt.
+        let remote_desc = DaemonDescriptor {
+            endpoint: "192.0.2.10:8765".into(),
+            token: token.clone(),
+            pid,
+            compat: compat.clone(),
+            protocol: PROTOCOL_GENERATION,
+            created_at_ms: 0,
+        };
+        assert!(
+            probe_daemon_descriptor(PathBuf::from("daemon-remote.json"), &remote_desc).is_none()
+        );
+
+        // Helper spinning up a tiny mock daemon answering status and optional identity/topology.
+        let spawn_mock = |expected: usize,
+                          status_code: u16,
+                          status_body: String,
+                          identity_code: u16,
+                          topology_body: Option<String>| {
+            let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+            let addr = server.server_addr().to_ip().unwrap().to_string();
+            let compat = compat.clone();
+            let token = token.clone();
+            let handle = std::thread::spawn(move || {
+                let mut seen = Vec::new();
+                for _ in 0..expected {
+                    let Some(req) = server.recv_timeout(Duration::from_secs(5)).unwrap() else {
+                        break;
+                    };
+                    let authed = req.headers().iter().any(|h| {
+                        h.field.equiv("Authorization")
+                            && h.value.as_str() == format!("Bearer {token}")
+                    });
+                    if !authed {
+                        let _ = req
+                            .respond(tiny_http::Response::from_string("{}").with_status_code(401));
+                        continue;
+                    }
+                    seen.push(req.url().to_string());
+                    let path = req.url().split('?').next().unwrap_or("");
+                    if path == IDENTITY_PATH {
+                        if identity_code == 200 {
+                            let body = serde_json::to_string(&DaemonIdentity {
+                                compat: compat.clone(),
+                                protocol: PROTOCOL_GENERATION,
+                                gateway_version: "2.4.8".into(),
+                                pid,
+                                telemetry: None,
+                            })
+                            .unwrap();
+                            let _ = req.respond(
+                                tiny_http::Response::from_string(body).with_status_code(200),
+                            );
+                        } else {
+                            let _ = req.respond(
+                                tiny_http::Response::from_string("{}")
+                                    .with_status_code(identity_code),
+                            );
+                        }
+                    } else if path == STATUS_PATH {
+                        let _ = req.respond(
+                            tiny_http::Response::from_string(status_body.clone())
+                                .with_status_code(status_code),
+                        );
+                    } else if path == TOPOLOGY_PATH {
+                        if let Some(body) = &topology_body {
+                            let _ = req.respond(
+                                tiny_http::Response::from_string(body.clone())
+                                    .with_status_code(200),
+                            );
+                        } else {
+                            let _ = req.respond(
+                                tiny_http::Response::from_string("{}").with_status_code(404),
+                            );
+                        }
+                    }
+                }
+                seen
+            });
+            (addr, handle)
+        };
+
+        // 1. Live 200 status probes ONLY /host/status (never /host/identity).
+        let snapshot = DaemonStatusSnapshot {
+            version: "2.4.8".into(),
+            pid,
+            compat: compat.clone(),
+            protocol: PROTOCOL_GENERATION,
+            sessions: 2,
+            ordinary_launches: 1,
+            rooted_launches: 0,
+            discovery_mode: "lazy".into(),
+            log_path: Some("/tmp/gateway.log".into()),
+            servers: Vec::new(),
+        };
+        let (addr, handle) =
+            spawn_mock(1, 200, serde_json::to_string(&snapshot).unwrap(), 200, None);
+        let desc = DaemonDescriptor {
+            endpoint: addr.clone(),
+            token: token.clone(),
+            pid,
+            compat: compat.clone(),
+            protocol: PROTOCOL_GENERATION,
+            created_at_ms: 0,
+        };
+        let live = probe_daemon_descriptor(PathBuf::from("daemon-live.json"), &desc).unwrap();
+        assert_eq!(
+            live,
+            LiveDaemonProbe::Live {
+                descriptor_path: PathBuf::from("daemon-live.json"),
+                endpoint: addr,
+                status: snapshot,
+            }
+        );
+        let seen = handle.join().unwrap();
+        assert_eq!(seen, vec![STATUS_PATH.to_string()]);
+
+        // 2. Busy 503 status + 200 quiet identity -> Busy with version.
+        let (addr, handle) = spawn_mock(2, 503, r#"{"error":"busy"}"#.into(), 200, None);
+        let desc = DaemonDescriptor {
+            endpoint: addr.clone(),
+            token: token.clone(),
+            pid,
+            compat: compat.clone(),
+            protocol: PROTOCOL_GENERATION,
+            created_at_ms: 0,
+        };
+        let busy = probe_daemon_descriptor(PathBuf::from("daemon-busy.json"), &desc).unwrap();
+        assert_eq!(
+            busy,
+            LiveDaemonProbe::Busy {
+                descriptor_path: PathBuf::from("daemon-busy.json"),
+                pid,
+                version: "2.4.8".into(),
+                endpoint: addr,
+            }
+        );
+        let seen = handle.join().unwrap();
+        assert_eq!(
+            seen,
+            vec![STATUS_PATH.to_string(), format!("{IDENTITY_PATH}?quiet=1")]
+        );
+
+        // 3. Silent daemon (503 on both /host/status and /host/identity) -> Busy, never None.
+        let (addr, handle) = spawn_mock(2, 503, r#"{"error":"busy"}"#.into(), 503, None);
+        let desc = DaemonDescriptor {
+            endpoint: addr.clone(),
+            token: token.clone(),
+            pid,
+            compat: compat.clone(),
+            protocol: PROTOCOL_GENERATION,
+            created_at_ms: 0,
+        };
+        let silent = probe_daemon_descriptor(PathBuf::from("daemon-silent.json"), &desc).unwrap();
+        assert_eq!(
+            silent,
+            LiveDaemonProbe::Busy {
+                descriptor_path: PathBuf::from("daemon-silent.json"),
+                pid,
+                version: "unknown".into(),
+                endpoint: addr,
+            }
+        );
+        handle.join().unwrap();
+
+        // 4. Legacy 404 -> falls back to quiet identity + /host/topology.
+        let topo = serde_json::json!({
+            "pid": pid,
+            "compat": compat,
+            "sessions": 3,
+            "ordinaryLaunches": 2,
+            "rootedLaunches": 1,
+        })
+        .to_string();
+        let (addr, handle) = spawn_mock(
+            3,
+            404,
+            r#"{"error":"not found"}"#.into(),
+            200,
+            Some(topo.clone()),
+        );
+        let desc = DaemonDescriptor {
+            endpoint: addr.clone(),
+            token: token.clone(),
+            pid,
+            compat: compat.clone(),
+            protocol: PROTOCOL_GENERATION,
+            created_at_ms: 0,
+        };
+        let legacy = probe_daemon_descriptor(PathBuf::from("daemon-old.json"), &desc).unwrap();
+        assert_eq!(
+            legacy,
+            LiveDaemonProbe::Legacy {
+                descriptor_path: PathBuf::from("daemon-old.json"),
+                pid,
+                version: "2.4.8".into(),
+                endpoint: addr,
+                sessions: Some(3),
+                ordinary_launches: Some(2),
+                rooted_launches: Some(1),
+            }
+        );
+        handle.join().unwrap();
+
+        // 5. Unparseable 200 /host/status degrades to Legacy instead of vanishing.
+        let (addr, handle) = spawn_mock(3, 200, r#"{"futureSchema":true}"#.into(), 200, Some(topo));
+        let desc = DaemonDescriptor {
+            endpoint: addr.clone(),
+            token,
+            pid,
+            compat,
+            protocol: PROTOCOL_GENERATION,
+            created_at_ms: 0,
+        };
+        let future_legacy =
+            probe_daemon_descriptor(PathBuf::from("daemon-future.json"), &desc).unwrap();
+        assert_eq!(
+            future_legacy,
+            LiveDaemonProbe::Legacy {
+                descriptor_path: PathBuf::from("daemon-future.json"),
+                pid,
+                version: "2.4.8".into(),
+                endpoint: addr,
+                sessions: Some(3),
+                ordinary_launches: Some(2),
+                rooted_launches: Some(1),
+            }
+        );
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn safe_server_target_strips_packed_command_arguments_and_url_secrets() {
+        assert_eq!(
+            safe_server_target(Some("uvx my-mcp --token abc"), None),
+            "uvx"
+        );
+        assert_eq!(
+            safe_server_target(Some("npx -y @scope/pkg --api-key sk-1"), None),
+            "npx"
+        );
+        assert_eq!(
+            safe_server_target(Some("/usr/bin/my-mcp --api-key sk-1"), None),
+            "my-mcp"
+        );
+        assert_eq!(
+            safe_server_target(Some("/opt/tools/node /tmp/secret/script.js"), None),
+            "node"
+        );
+        assert_eq!(
+            safe_server_target(Some(r"C:\Program Files\Node\node.exe"), None),
+            "node.exe"
+        );
+        assert_eq!(
+            safe_server_target(Some(r#""C:\Program Files\Node\node.exe" --secret x"#), None),
+            "node.exe"
+        );
+        assert_eq!(
+            safe_server_target(
+                None,
+                Some("https://user:pass@api.example.com:8443/v1?token=secret")
+            ),
+            "https://api.example.com:8443"
+        );
     }
 }

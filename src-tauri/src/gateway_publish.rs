@@ -1491,18 +1491,10 @@ fn verified_reap_daemons(
     data_dir: &Path,
     processes: &[GatewayProcess],
 ) -> Vec<crate::daemon::DaemonDescriptor> {
-    let Ok(entries) = std::fs::read_dir(data_dir) else {
-        return Vec::new();
-    };
-    entries
-        .flatten()
-        .filter_map(|entry| {
-            let name = entry.file_name();
-            let name = name.to_str()?;
-            if !name.starts_with("daemon-") || !name.ends_with(".json") {
-                return None;
-            }
-            let descriptor = crate::daemon::read_descriptor(&entry.path())?;
+    crate::daemon::list_descriptor_paths(data_dir)
+        .into_iter()
+        .filter_map(|path| {
+            let descriptor = crate::daemon::read_descriptor(&path)?;
             if !processes.iter().any(|process| {
                 process.pid == descriptor.pid && process.is_host_daemon == Some(true)
             }) || installer_same_user_session(descriptor.pid) != Some(true)
@@ -2046,6 +2038,14 @@ pub(crate) fn list_gateway_processes() -> Vec<GatewayProcess> {
     processes
 }
 
+/// Lightweight process list for `toolport status`: skips Windows PowerShell role
+/// lookups and extra `/host/identity` probes that would add latency or touch idle
+/// daemon activity.
+#[cfg(windows)]
+pub(crate) fn list_gateway_processes_for_status() -> Vec<GatewayProcess> {
+    windows_list_gateway_processes()
+}
+
 #[cfg(windows)]
 fn windows_assign_daemon_roles(processes: &mut [GatewayProcess]) {
     // A daemon that answers its own descriptor's identity probe is the host daemon.
@@ -2100,8 +2100,18 @@ pub(crate) fn list_gateway_processes() -> Vec<GatewayProcess> {
     linux_list_gateway_processes()
 }
 
+#[cfg(all(unix, not(target_os = "macos")))]
+pub(crate) fn list_gateway_processes_for_status() -> Vec<GatewayProcess> {
+    linux_list_gateway_processes()
+}
+
 #[cfg(target_os = "macos")]
 pub(crate) fn list_gateway_processes() -> Vec<GatewayProcess> {
+    macos_list_gateway_processes()
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn list_gateway_processes_for_status() -> Vec<GatewayProcess> {
     macos_list_gateway_processes()
 }
 
