@@ -1138,6 +1138,16 @@ pub(crate) fn plain_hook_backup(name: &str) -> bool {
         })
 }
 
+/// A sealed backup wrapper written by `toolport fix --only project-secrets`:
+/// `<milliseconds>-<16 hex chars>.json`.
+fn project_secret_backup(name: &str) -> bool {
+    name.strip_suffix(".json")
+        .and_then(|rest| rest.split_once('-'))
+        .is_some_and(|(stamp, hash)| {
+            decimal(stamp) && stamp.parse::<u128>().is_ok() && hex_name(hash, 16)
+        })
+}
+
 /// A file in one gateway's `result-spill/<pid>` folder: its lock, the staged
 /// name the lock is created under, or a sealed result.
 fn spill_file(name: &str) -> bool {
@@ -1261,6 +1271,9 @@ fn owned_data_entry_with_backups(
         // Plain settings copies from `toolport hook` before it used the sealed store.
         ["backups", "hooks"] => return Some(DataEntry::Directory),
         ["backups", "hooks", name] => plain_hook_backup(name),
+        // Sealed pre-rewrite copies from `toolport fix --only project-secrets`.
+        ["backups", "project-secrets"] => return Some(DataEntry::Directory),
+        ["backups", "project-secrets", name] => generated_file_name(name, project_secret_backup),
         // One folder per gateway process. A gateway that crashed leaves its
         // sealed results behind until the next one starts.
         ["result-spill", pid] if decimal(pid) => return Some(DataEntry::Directory),
@@ -3454,5 +3467,20 @@ mod tests {
             "{}",
             backup.display()
         );
+    }
+
+    #[test]
+    fn purge_owns_project_secret_backups_and_rejects_unrelated_files() {
+        assert!(matches!(
+            owned_data_entry(Path::new("backups/project-secrets")),
+            Some(DataEntry::Directory)
+        ));
+        assert!(matches!(
+            owned_data_entry(Path::new(
+                "backups/project-secrets/1760000000000-0123456789abcdef.json"
+            )),
+            Some(DataEntry::File)
+        ));
+        assert!(owned_data_entry(Path::new("backups/project-secrets/user-notes.json")).is_none());
     }
 }

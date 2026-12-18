@@ -443,6 +443,14 @@ fn render_plan(r: &FixReport, style: &Style, connect: bool) -> String {
                 style.bold(&p.relative_path),
                 style.dim(&p.display_path)
             ));
+            if let Some(reason) = &p.held {
+                out.push_str(&format!(
+                    "      {} {}\n",
+                    style.dim("held"),
+                    style.dim(reason)
+                ));
+                continue;
+            }
             if let Some(reason) = &p.refused {
                 out.push_str(&format!(
                     "      {} {}\n",
@@ -482,13 +490,56 @@ fn render_plan(r: &FixReport, style: &Style, connect: bool) -> String {
 pub fn command(ctx: &Ctx, args: &Args) -> Result<i32, CliError> {
     if let Some(backup_arg) = args.value("restore-project") {
         let data_dir = super::data_dir()?;
+        let dry_run = args.has("dry-run");
+        let plan =
+            project_secrets::plan_project_restore(backup_arg, &data_dir).map_err(CliError::new)?;
+        if dry_run {
+            if ctx.json {
+                ctx.emit_json(&serde_json::json!({
+                    "dryRun": true,
+                    "backup": plan.backup_name,
+                    "targetPath": plan.target_path,
+                }))?;
+            } else {
+                super::out(&format!(
+                    "  {} Would restore {} from sealed backup {}.\n\n  {}\n",
+                    ctx.style.mark(Severity::Info),
+                    plan.target_path,
+                    plan.backup_name,
+                    ctx.style.hint(&format!(
+                        "run {} to apply",
+                        ctx.style.cmd(&format!(
+                            "toolport fix --restore-project {} --yes",
+                            plan.backup_name
+                        ))
+                    ))
+                ));
+            }
+            return Ok(EXIT_OK);
+        }
+        if !args.has("yes") {
+            if !ctx.interactive {
+                return Err(CliError::new("not restoring without confirmation")
+                    .hint("run with --yes to restore, or --dry-run to preview"));
+            }
+            super::out(&format!(
+                "  {} Restore {} from sealed backup {}.\n",
+                ctx.style.mark(Severity::Info),
+                plan.target_path,
+                plan.backup_name
+            ));
+            if !ctx.confirm("\nRestore this file?") {
+                super::out("Nothing changed.");
+                return Ok(EXIT_OK);
+            }
+        }
         let interactive = ctx.interactive && !args.has("yes");
         let restored = project_secrets::restore_project_backup(backup_arg, &data_dir, interactive)
             .map_err(CliError::new)?;
         if ctx.json {
             ctx.emit_json(&serde_json::json!({
                 "restored": restored.display().to_string(),
-                "backup": backup_arg,
+                "backup": plan.backup_name,
             }))?;
         } else {
             super::out(&format!(
@@ -607,7 +658,7 @@ fn apply(report: &mut FixReport, project: Option<&str>, connect: bool, interacti
     if !report.project_secrets.is_empty() {
         match super::data_dir() {
             Ok(data_dir) => {
-                let (done, errs) = project_secrets::apply_project_secret_plans(
+                let (done, project_notes, errs) = project_secrets::apply_project_secret_plans(
                     &report.project_secrets,
                     &data_dir,
                     interactive_keyring,
@@ -616,18 +667,25 @@ fn apply(report: &mut FixReport, project: Option<&str>, connect: bool, interacti
                 for item in &done {
                     report.applied.push(format!(
                         "{}: rewrote {} credential(s) to env references (backup: {})",
-                        item.path, item.edits, item.backup_path
+                        item.path, item.edits, item.backup_name
                     ));
                     report.notes.push(format!(
                         "Restore {}: toolport fix --restore-project {}",
-                        item.path, item.backup_path
+                        item.path, item.backup_name
                     ));
                     all_vars.extend(item.env_vars.iter().cloned());
                 }
+                report.notes.extend(project_notes);
                 if !all_vars.is_empty() {
                     let exports: Vec<String> = all_vars
                         .iter()
-                        .map(|v| format!("export {v}=<value>"))
+                        .map(|v| {
+                            if cfg!(windows) {
+                                format!("$env:{v}=\"<value>\"")
+                            } else {
+                                format!("export {v}=<value>")
+                            }
+                        })
                         .collect();
                     report.notes.push(format!(
                         "Set before next agent start: {}",
@@ -984,5 +1042,74 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn restore_project_respects_dry_run_and_requires_confirmation_when_non_interactive() {
+        crate::secrets::tests::with_isolated_vault(|| {
+            let data_dir = crate::registry::conduit_dir().unwrap();
+            let dir = std::env::temp_dir().join(format!(
+                "toolport-fix-restore-cli-{}-{}",
+                std::process::id(),
+                super::super::now_ms()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let mcp = dir.join(".mcp.json");
+            let original = r#"{"mcpServers":{"a":{"command":"npx","env":{"API_KEY":"lin_api_restorecli1234567890"}}}}"#;
+            std::fs::write(&mcp, original).unwrap();
+
+            let plans = project_secrets::plan_project_secrets(
+                &Snapshot {
+                    clients: Vec::new(),
+                    inventory: None,
+                    inventory_error: None,
+                    toolport: Vec::new(),
+                },
+                &dir,
+            );
+            let (applied, _, failed) =
+                project_secrets::apply_project_secret_plans(&plans, &data_dir, false);
+            assert!(failed.is_empty());
+            let backup_name = applied[0].backup_name.clone();
+            let rewritten = std::fs::read_to_string(&mcp).unwrap();
+            assert_ne!(rewritten, original);
+
+            let ctx = Ctx {
+                style: Style::plain(),
+                json: false,
+                interactive: false,
+                project: Some(dir.clone()),
+            };
+
+            // 1. `--restore-project <name> --dry-run` succeeds without changing the file.
+            let mut dry_args = Args::default();
+            dry_args
+                .values
+                .insert("restore-project".into(), backup_name.clone());
+            dry_args.switches.insert("dry-run".into());
+            assert_eq!(command(&ctx, &dry_args).unwrap(), EXIT_OK);
+            assert_eq!(std::fs::read_to_string(&mcp).unwrap(), rewritten);
+
+            // 2. Non-interactive without `--yes` fails without changing the file.
+            let mut no_yes_args = Args::default();
+            no_yes_args
+                .values
+                .insert("restore-project".into(), backup_name.clone());
+            let err = command(&ctx, &no_yes_args).unwrap_err();
+            assert!(err.message.contains("confirmation"), "{}", err.message);
+            assert_eq!(std::fs::read_to_string(&mcp).unwrap(), rewritten);
+
+            // 3. With `--yes`, restores exact original bytes.
+            let mut yes_args = Args::default();
+            yes_args
+                .values
+                .insert("restore-project".into(), backup_name);
+            yes_args.switches.insert("yes".into());
+            assert_eq!(command(&ctx, &yes_args).unwrap(), EXIT_OK);
+            assert_eq!(std::fs::read_to_string(&mcp).unwrap(), original);
+
+            let _ = std::fs::remove_dir_all(&dir);
+        });
     }
 }
