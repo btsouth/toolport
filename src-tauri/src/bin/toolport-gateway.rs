@@ -3955,9 +3955,12 @@ fn pending_sections(
             out.push_str(&format!(
                 "- {}: {}\n",
                 name_of(&status.id),
-                status.describe()
+                status.describe_compact()
             ));
         }
+    }
+    if !out.is_empty() {
+        out.push_str("Details are in the Toolport log.\n");
     }
     out
 }
@@ -4105,8 +4108,7 @@ fn enabled_summary_with(
                 .collect();
             if !silent.is_empty() {
                 out.push_str(
-                    "\nEnabled but exposing 0 tools (may still be connecting, or may need \
-                     authentication - e.g. an OAuth sign-in in Toolport):\n",
+                    "\nEnabled with 0 tools listed (still connecting, idle, or exposes no tools):\n",
                 );
                 for name in silent {
                     out.push_str(&format!("- {name}\n"));
@@ -10706,12 +10708,17 @@ fn connect_one_result(
     // Each new stdio connection resolves once. The supervisor calls us again on restart.
     let resolved_server;
     let server = if server.command.is_some() {
-        resolved_server =
-            conduit_lib::secret_refs::resolve_server(server).map_err(|error| ConnectFailure {
-                message: error.to_string(),
+        resolved_server = conduit_lib::secret_refs::resolve_server(server).map_err(|error| {
+            let message = error.to_string();
+            let safe = conduit_lib::secret_refs::safe_status(&message)
+                .unwrap_or_else(|| "a secret reference could not be resolved".to_string());
+            ConnectFailure {
+                message,
                 needs_auth: false,
                 auth_target: None,
-            })?;
+                cause: conduit_lib::router::ConnectCause::SecretRefFailed { message: safe },
+            }
+        })?;
         &resolved_server
     } else {
         server
@@ -10721,6 +10728,8 @@ fn connect_one_result(
     // resolved; this also covers the HTTP branch).
     conduit_lib::secret_refs::register_inline_secrets(server);
     let initialize_timeout = server.initialize_timeout();
+    let mut missing_secrets: Vec<String> = Vec::new();
+    let mut spawn_failed = false;
     let result = if let Err(error) = &initialize_timeout {
         Err(error.clone())
     } else if let Some(command) = &server.command {
@@ -10735,14 +10744,17 @@ fn connect_one_result(
             } else if e.secret {
                 match secrets::get_secret_result(&server.id, &e.key) {
                     Ok(Some(v)) => env.push((e.key.clone(), v)),
-                    Ok(None) => eprintln!(
-                        "toolport: '{}' needs secret '{}' but none is vaulted \
-                         (set env {}, {}, secrets.enc, or the OS keychain)",
-                        server.id,
-                        e.key,
-                        format_args!("TOOLPORT_SECRET_{}", e.key),
-                        e.key
-                    ),
+                    Ok(None) => {
+                        missing_secrets.push(e.key.clone());
+                        eprintln!(
+                            "toolport: '{}' needs secret '{}' but none is vaulted \
+                             (set env {}, {}, secrets.enc, or the OS keychain)",
+                            server.id,
+                            e.key,
+                            format_args!("TOOLPORT_SECRET_{}", e.key),
+                            e.key
+                        );
+                    }
                     Err(err) => {
                         vault_error = Some(format!(
                             "could not read secret '{}' from the vault: {err}",
@@ -10762,6 +10774,7 @@ fn connect_one_result(
                 message: err,
                 needs_auth: false,
                 auth_target: None,
+                cause: conduit_lib::router::ConnectCause::VaultUnavailable,
             });
         }
         // Resolve the ${ROOT} token against the client's project root (issue #239)
@@ -10781,6 +10794,7 @@ fn connect_one_result(
                     message: error,
                     needs_auth: false,
                     auth_target: None,
+                    cause: conduit_lib::router::ConnectCause::LaunchInputUnavailable,
                 });
             }
         };
@@ -10809,7 +10823,10 @@ fn connect_one_result(
                 )
                 .map_err(|error| resolved.redact(error))
             }
-            Err(e) => Err(resolved.redact(e)),
+            Err(e) => {
+                spawn_failed = true;
+                Err(resolved.redact(e))
+            }
         }
     } else if server.url.is_some() {
         remote::connect_remote_with_handler(
@@ -10847,12 +10864,47 @@ fn connect_one_result(
             let msg = format!("'{}' failed: {e}", server.id);
             eprintln!("toolport: {msg}");
             glog(&msg);
+            if server.command.is_some() {
+                if !missing_secrets.is_empty() && !spawn_failed {
+                    return Err(ConnectFailure {
+                        needs_auth: true,
+                        auth_target: Some(conduit_lib::call_failure::AuthTarget::ServiceCredential),
+                        cause: conduit_lib::router::ConnectCause::MissingSecrets {
+                            keys: missing_secrets,
+                        },
+                        message: e,
+                    });
+                }
+                let cause = if spawn_failed {
+                    conduit_lib::router::ConnectCause::SpawnFailed
+                } else {
+                    conduit_lib::router::ConnectCause::from_stdio_error(&e)
+                };
+                return Err(ConnectFailure {
+                    needs_auth: false,
+                    auth_target: None,
+                    cause,
+                    message: e,
+                });
+            }
+            let auth_err = server.url.is_some() && remote::is_auth_error(&e);
+            let auth_target =
+                auth_err.then_some(if conduit_lib::secret_refs::has_references(server) {
+                    conduit_lib::call_failure::AuthTarget::ServiceCredential
+                } else {
+                    conduit_lib::call_failure::AuthTarget::Endpoint
+                });
+            let cause = if auth_err {
+                conduit_lib::router::ConnectCause::AuthRequired {
+                    status: conduit_lib::router::extract_http_status(&e),
+                }
+            } else {
+                conduit_lib::router::ConnectCause::from_remote_error(&e)
+            };
             Err(ConnectFailure {
-                needs_auth: server.url.is_some()
-                    && !conduit_lib::secret_refs::has_references(server)
-                    && remote::is_auth_error(&e),
-                auth_target: (server.url.is_some() && remote::is_auth_error(&e))
-                    .then_some(conduit_lib::call_failure::AuthTarget::Endpoint),
+                needs_auth: auth_err,
+                auth_target,
+                cause,
                 message: e,
             })
         }
@@ -15385,6 +15437,7 @@ impl HostState {
                         message: "launch retired".to_string(),
                         needs_auth: false,
                         auth_target: None,
+                        cause: conduit_lib::router::ConnectCause::Unknown,
                     });
                 }
                 reads.before_connect(&spec);
@@ -15400,6 +15453,7 @@ impl HostState {
                         message: "launch retired".to_string(),
                         needs_auth: false,
                         auth_target: None,
+                        cause: conduit_lib::router::ConnectCause::Unknown,
                     });
                 }
                 resubscribe_server_resources(&mut ds, &server_id, &subs);
@@ -25172,6 +25226,7 @@ mod tests {
                 id: id.into(),
                 needs_auth,
                 auth_target: None,
+                cause: conduit_lib::router::ConnectCause::Unknown,
                 connecting: false,
                 failures: 3,
                 last_error: "the server closed the connection".into(),
@@ -25195,6 +25250,11 @@ mod tests {
         let sign_in = at("\nNeeds sign-in (not retried until its credentials change):\n- LOCKED: ");
         assert!(stopped < retrying && retrying < sign_in, "{text}");
         assert_eq!(text.matches("\n- ").count(), 3, "{text}");
+        assert_eq!(
+            text.matches("Toolport log").count(),
+            1,
+            "log location hint should appear once per status block: {text}"
+        );
         assert_eq!(
             pending.each_ref().map(unavailable_label),
             ["not connected", "retrying", "needs sign-in"]
@@ -27461,6 +27521,7 @@ done"#;
                     message: "not in this test".into(),
                     needs_auth: false,
                     auth_target: None,
+                    cause: conduit_lib::router::ConnectCause::Unknown,
                 })
             }),
             ReconnectBackoff::default(),
@@ -28096,6 +28157,7 @@ done"#;
                     message: "initialize timed out".into(),
                     needs_auth: false,
                     auth_target: None,
+                    cause: conduit_lib::router::ConnectCause::TimedOut,
                 })
             }),
             ReconnectBackoff::default(),
@@ -28423,6 +28485,7 @@ done"#;
                     message: "needs authentication".into(),
                     needs_auth: true,
                     auth_target: Some(conduit_lib::call_failure::AuthTarget::Endpoint),
+                    cause: conduit_lib::router::ConnectCause::AuthRequired { status: None },
                 })
             }),
             ReconnectBackoff::default(),
@@ -28869,6 +28932,7 @@ done"#;
                         needs_auth,
                         auth_target: needs_auth
                             .then_some(conduit_lib::call_failure::AuthTarget::Endpoint),
+                        cause: conduit_lib::router::ConnectCause::Unknown,
                     })
                 }),
                 ReconnectBackoff {
@@ -29336,6 +29400,7 @@ done"#;
                         message: "Temporary failure in name resolution".into(),
                         needs_auth: false,
                         auth_target: None,
+                        cause: conduit_lib::router::ConnectCause::DnsFailed,
                     });
                 }
                 // The demand retry hangs rather than answering.
@@ -29344,6 +29409,7 @@ done"#;
                     message: "initialize timed out".into(),
                     needs_auth: false,
                     auth_target: None,
+                    cause: conduit_lib::router::ConnectCause::TimedOut,
                 })
             }),
             ReconnectBackoff {
@@ -48408,6 +48474,7 @@ done"#;
                     message: "never started in this test".into(),
                     needs_auth: false,
                     auth_target: None,
+                    cause: conduit_lib::router::ConnectCause::Unknown,
                 })
             }),
             ReconnectBackoff::default(),
