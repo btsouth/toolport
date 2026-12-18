@@ -117,12 +117,13 @@ only in `opencode.db` (SQLite) are not read yet, and `usage` says so.
 
 Shows every change first, and applies only what you confirm.
 
-| Option        | Meaning                                                     |
-| ------------- | ----------------------------------------------------------- |
-| `--dry-run`   | Show every file, link and keychain change without making it |
-| `--yes`       | Apply without asking                                        |
-| `--only KIND` | `skills`, `rules`, `secrets` or `all` (default)             |
-| `--connect`   | With secrets: also connect those agents to the gateway      |
+| Option                   | Meaning                                                                             |
+| ------------------------ | ----------------------------------------------------------------------------------- |
+| `--dry-run`              | Show every file, link and keychain change without making it                         |
+| `--yes`                  | Apply without asking                                                                |
+| `--only KIND`            | `skills`, `rules`, `secrets`, `project-secrets` (opt-in) or `all` (default)         |
+| `--connect`              | With secrets: also connect those agents to the gateway                              |
+| `--restore-project FILE` | Restore a project MCP file from a sealed backup written by `--only project-secrets` |
 
 Skills and rules fixes are the Skills page's checked repairs: each one is planned again
 from disk and refused if the problem changed since you saw it.
@@ -134,6 +135,17 @@ agent's own config is left as it was, so its copy stays until the agent uses the
 With `--connect` and a gateway installed (the Toolport app or `toolport-gateway`),
 Toolport also connects the agent and removes the moved plaintext copies, keeping a backup
 in Toolport's private backups.
+
+`--only project-secrets` is strictly opt-in (never included in `--only all`). It rewrites
+plaintext `env` values and clean `Authorization: Bearer <token>` headers in `.mcp.json`
+(`${VAR}`) and `.vscode/mcp.json` (`${env:VAR}`) comment-preservingly, skipping symlinks,
+duplicate keys, JSON5-only files, and `.cursor/mcp.json` (held while some Cursor builds
+fail to resolve `${env:...}` names ending in `_TOKEN` or `_KEY`). Before editing a file,
+Toolport seals the complete original file into an encrypted backup under
+`<data>/backups/project-secrets/` and prints the exact `toolport fix --restore-project`
+command to restore it. Export the listed environment variable names before restarting your
+agent (GUI apps launched from a dock or Start menu do not inherit shell exports), and
+rotate any credential that was ever committed to git.
 
 ### `toolport init` and `toolport up`
 

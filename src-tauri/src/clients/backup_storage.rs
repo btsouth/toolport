@@ -638,6 +638,115 @@ fn encode_with(
     .map_err(|e| e.to_string())
 }
 
+/// Seal an entire file as one opaque backup record (zero plaintext in the wrapper file)
+/// and write its standard [`Envelope`] under `<data>/backups/...`, so [`live_names`]
+/// protects the record from orphan sweeps and [`purge`] removes it with Toolport data.
+pub(crate) fn write_sealed_opaque_backup(
+    backup_path: &Path,
+    source_path: &Path,
+    payload: &str,
+) -> Result<(), String> {
+    let data_dir = backup_path
+        .parent()
+        .and_then(Path::parent)
+        .and_then(Path::parent)
+        .ok_or("Invalid project backup path")?;
+    let account = install_account(data_dir);
+    let local_key = if backup_local::active() {
+        backup_local::writing_key()?
+    } else {
+        None
+    };
+    let hash = match &local_key {
+        Some(id) => backup_local::mac(id, payload)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| {
+                "The backup vault key is unavailable. Project file unchanged.".to_string()
+            })?,
+        None => crate::registry::sha256_hex(payload),
+    };
+    let key = format!(
+        "project-{}-{}-{hash}",
+        crate::registry::sha256_hex(&path_identity(backup_path)),
+        crate::registry::sha256_hex(&source_path.to_string_lossy())
+    );
+    let stored = (|| -> Result<(), String> {
+        match &local_key {
+            Some(id) => backup_vault::write_local(id, &account, &key, payload)?,
+            None => backup_vault::write(&account, &key, payload)?,
+        }
+        let back = match &local_key {
+            Some(_) => backup_vault::status_local(&account, &key).map_err(|e| e.to_string())?,
+            None => backup_vault::read(&account, &key)?,
+        };
+        if back.as_deref() != Some(payload) {
+            return Err("Could not verify vaulted project backup. Project file unchanged.".into());
+        }
+        Ok(())
+    })();
+    if let Err(error) = stored {
+        let _ = match &local_key {
+            Some(_) => backup_vault::delete_local(&account, &key),
+            None => backup_vault::delete(&account, &key, false),
+        };
+        return Err(error);
+    }
+    let wrapper = serde_json::to_string(&Envelope {
+        toolport_backup_version: if local_key.is_some() { 2 } else { 1 },
+        account: account.clone(),
+        hash,
+        key: key.clone(),
+        generations: Vec::new(),
+        fallback: String::new(),
+        references: Vec::new(),
+        reference_markers: Vec::new(),
+        source_config_path: Some(source_path.to_string_lossy().into_owned()),
+        value_hashes: Vec::new(),
+        recovery_dismissed: None,
+        published_hash: None,
+        exact_eligible: None,
+        key_id: local_key.clone(),
+        legacy_generations: Vec::new(),
+        local_generations: Vec::new(),
+    })
+    .map_err(|e| e.to_string())?;
+    if let Some(parent) = backup_path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    if let Err(error) = crate::registry::atomic_write(backup_path, &wrapper) {
+        let _ = match &local_key {
+            Some(_) => backup_vault::delete_local(&account, &key),
+            None => backup_vault::delete(&account, &key, false),
+        };
+        return Err(error);
+    }
+    Ok(())
+}
+
+/// Authenticate and read back an opaque sealed project backup written by
+/// [`write_sealed_opaque_backup`]. Returns `(original_source_path, original_bytes)`.
+pub(crate) fn read_sealed_opaque_backup(backup_path: &Path) -> Result<(PathBuf, String), String> {
+    let raw = std::fs::read_to_string(backup_path)
+        .map_err(|e| format!("Could not read project backup: {e}"))?;
+    let saved = envelope(&raw)
+        .ok_or_else(|| "This file is not a valid Toolport project backup wrapper.".to_string())?;
+    let source = saved
+        .source_config_path
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .ok_or_else(|| {
+            "This backup wrapper does not record its source project file.".to_string()
+        })?;
+    let payload = saved
+        .read(&saved.key)?
+        .ok_or_else(|| "The vaulted payload for this backup is missing.".to_string())?;
+    if !saved.payload_ok(&payload) {
+        return Err("The vaulted backup payload failed its integrity check.".into());
+    }
+    Ok((source, payload))
+}
+
 // Notice operations inspect only public fallback metadata. They must never
 // contact a vault (even an unlocked one) or change a client config.
 pub(super) fn raw_metadata(text: &str) -> Result<(serde_json::Value, Vec<Reference>), String> {

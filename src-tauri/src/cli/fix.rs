@@ -13,6 +13,7 @@ use std::path::Path;
 use serde::Serialize;
 
 use super::format::{self, Severity, Style};
+use super::project_secrets::{self, AppliedProjectFile, ProjectSecretPlan};
 use super::scan::Snapshot;
 use super::{Args, CliError, Ctx, EXIT_OK};
 
@@ -22,6 +23,7 @@ pub enum Only {
     Skills,
     Rules,
     Secrets,
+    ProjectSecrets,
 }
 
 fn parse_only(value: Option<&str>) -> Result<Only, CliError> {
@@ -30,8 +32,9 @@ fn parse_only(value: Option<&str>) -> Result<Only, CliError> {
         "skills" => Ok(Only::Skills),
         "rules" => Ok(Only::Rules),
         "secrets" => Ok(Only::Secrets),
+        "project-secrets" => Ok(Only::ProjectSecrets),
         other => Err(CliError::new(format!("unknown fix kind '{other}'"))
-            .hint("use skills, rules, secrets or all")),
+            .hint("use skills, rules, secrets, project-secrets or all")),
     }
 }
 
@@ -95,6 +98,10 @@ pub struct FixReport {
     pub planned: Vec<PlannedFix>,
     #[serde(rename = "secrets")]
     pub vault_plans: Vec<VaultPlan>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub project_secrets: Vec<ProjectSecretPlan>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub project_applied: Vec<AppliedProjectFile>,
     pub gateway_available: bool,
     pub applied: Vec<String>,
     pub failed: Vec<String>,
@@ -114,7 +121,7 @@ fn plan_skills(snapshot: &Snapshot, only: Only) -> Vec<PlannedFix> {
                 Only::All => true,
                 Only::Rules => rules,
                 Only::Skills => !rules,
-                Only::Secrets => false,
+                Only::Secrets | Only::ProjectSecrets => false,
             }
         })
         .map(|i| {
@@ -279,9 +286,25 @@ fn plan_vault_plans(snapshot: &Snapshot) -> Vec<VaultPlan> {
 }
 
 pub fn plan(snapshot: &Snapshot, only: Only, dry_run: bool) -> FixReport {
+    plan_with_project(snapshot, None, only, dry_run)
+}
+
+pub fn plan_with_project(
+    snapshot: &Snapshot,
+    project: Option<&Path>,
+    only: Only,
+    dry_run: bool,
+) -> FixReport {
     let planned = plan_skills(snapshot, only);
     let vault_plans = if matches!(only, Only::All | Only::Secrets) {
         plan_vault_plans(snapshot)
+    } else {
+        Vec::new()
+    };
+    let project_secrets = if matches!(only, Only::ProjectSecrets) {
+        project
+            .map(|dir| project_secrets::plan_project_secrets(snapshot, dir))
+            .unwrap_or_default()
     } else {
         Vec::new()
     };
@@ -289,6 +312,7 @@ pub fn plan(snapshot: &Snapshot, only: Only, dry_run: bool) -> FixReport {
         dry_run,
         planned,
         vault_plans,
+        project_secrets,
         gateway_available: crate::clients::resolve_gateway_path_readonly().is_some(),
         ..Default::default()
     }
@@ -305,7 +329,7 @@ fn render_plan(r: &FixReport, style: &Style, connect: bool) -> String {
             "· plan"
         })
     ));
-    if r.planned.is_empty() && r.vault_plans.is_empty() {
+    if r.planned.is_empty() && r.vault_plans.is_empty() && r.project_secrets.is_empty() {
         out.push_str(&format!(
             "\n  {} Nothing to fix.\n",
             style.mark(Severity::Ok)
@@ -410,10 +434,72 @@ fn render_plan(r: &FixReport, style: &Style, connect: bool) -> String {
             ));
         }
     }
+    if !r.project_secrets.is_empty() {
+        out.push_str(&style.heading("Project MCP secrets (opt-in)"));
+        for p in &r.project_secrets {
+            out.push_str(&format!(
+                "  {} {}  {}\n",
+                style.cyan(if style.unicode { "◆" } else { "*" }),
+                style.bold(&p.relative_path),
+                style.dim(&p.display_path)
+            ));
+            if let Some(reason) = &p.refused {
+                out.push_str(&format!(
+                    "      {} {}\n",
+                    style.yellow("refused"),
+                    style.dim(reason)
+                ));
+                continue;
+            }
+            for e in &p.edits {
+                out.push_str(&format!(
+                    "      replace {}.{} ({}) -> {}\n",
+                    e.server, e.key, e.section, e.replacement
+                ));
+            }
+            for s in &p.skipped {
+                out.push_str(&format!(
+                    "      {} {}\n",
+                    style.yellow("skip"),
+                    style.dim(s)
+                ));
+            }
+        }
+        if r.project_secrets.iter().any(|p| !p.edits.is_empty()) {
+            out.push_str(&format!(
+                "  {}\n",
+                style.dim("A sealed full-file backup is saved under Toolport's private backups before any edit.")
+            ));
+            out.push_str(&format!(
+                "  {}\n",
+                style.dim("After applying, export the listed variables before starting your agent (GUI apps launched from a dock or Start menu do not inherit shell exports). Rewriting does not remove secrets from git history; rotate any committed keys.")
+            ));
+        }
+    }
     out
 }
 
 pub fn command(ctx: &Ctx, args: &Args) -> Result<i32, CliError> {
+    if let Some(backup_arg) = args.value("restore-project") {
+        let data_dir = super::data_dir()?;
+        let interactive = ctx.interactive && !args.has("yes");
+        let restored = project_secrets::restore_project_backup(backup_arg, &data_dir, interactive)
+            .map_err(CliError::new)?;
+        if ctx.json {
+            ctx.emit_json(&serde_json::json!({
+                "restored": restored.display().to_string(),
+                "backup": backup_arg,
+            }))?;
+        } else {
+            super::out(&format!(
+                "  {} Restored {} from sealed backup.\n",
+                ctx.style.mark(Severity::Ok),
+                format::home_relative(&restored)
+            ));
+        }
+        return Ok(EXIT_OK);
+    }
+
     let only = parse_only(args.value("only"))?;
     let dry_run = args.has("dry-run");
     let connect = args.has("connect");
@@ -422,9 +508,13 @@ pub fn command(ctx: &Ctx, args: &Args) -> Result<i32, CliError> {
     if let Some(e) = &snapshot.inventory_error {
         return Err(CliError::new(format!("couldn't read skills: {e}")));
     }
-    let mut report = plan(&snapshot, only, dry_run);
-    let actionable =
-        !report.planned.is_empty() || report.vault_plans.iter().any(VaultPlan::has_migratable);
+    let mut report = plan_with_project(&snapshot, ctx.project.as_deref(), only, dry_run);
+    let actionable = !report.planned.is_empty()
+        || report.vault_plans.iter().any(VaultPlan::has_migratable)
+        || report
+            .project_secrets
+            .iter()
+            .any(|p| p.refused.is_none() && !p.edits.is_empty());
     if dry_run || !actionable {
         if ctx.json {
             ctx.emit_json(&report)?;
@@ -442,6 +532,7 @@ pub fn command(ctx: &Ctx, args: &Args) -> Result<i32, CliError> {
                                 Only::Skills => " --only skills",
                                 Only::Rules => " --only rules",
                                 Only::Secrets => " --only secrets",
+                                Only::ProjectSecrets => " --only project-secrets",
                             },
                             if connect { " --connect" } else { "" }
                         ))
@@ -465,7 +556,13 @@ pub fn command(ctx: &Ctx, args: &Args) -> Result<i32, CliError> {
             return Ok(EXIT_OK);
         }
     }
-    apply(&mut report, project.as_deref(), connect);
+    let interactive_keyring = ctx.interactive && !args.has("yes");
+    apply(
+        &mut report,
+        project.as_deref(),
+        connect,
+        interactive_keyring,
+    );
     if ctx.json {
         ctx.emit_json(&report)?;
     } else {
@@ -493,7 +590,7 @@ pub fn command(ctx: &Ctx, args: &Args) -> Result<i32, CliError> {
     })
 }
 
-fn apply(report: &mut FixReport, project: Option<&str>, connect: bool) {
+fn apply(report: &mut FixReport, project: Option<&str>, connect: bool, interactive_keyring: bool) {
     apply_skills(
         report,
         |id| {
@@ -507,6 +604,48 @@ fn apply(report: &mut FixReport, project: Option<&str>, connect: bool) {
         |id, fingerprint| crate::skills::fix_issue(id, fingerprint, project).map(|_| ()),
     );
     apply_vault_plans(report, connect);
+    if !report.project_secrets.is_empty() {
+        match super::data_dir() {
+            Ok(data_dir) => {
+                let (done, errs) = project_secrets::apply_project_secret_plans(
+                    &report.project_secrets,
+                    &data_dir,
+                    interactive_keyring,
+                );
+                let mut all_vars = BTreeSet::new();
+                for item in &done {
+                    report.applied.push(format!(
+                        "{}: rewrote {} credential(s) to env references (backup: {})",
+                        item.path, item.edits, item.backup_path
+                    ));
+                    report.notes.push(format!(
+                        "Restore {}: toolport fix --restore-project {}",
+                        item.path, item.backup_path
+                    ));
+                    all_vars.extend(item.env_vars.iter().cloned());
+                }
+                if !all_vars.is_empty() {
+                    let exports: Vec<String> = all_vars
+                        .iter()
+                        .map(|v| format!("export {v}=<value>"))
+                        .collect();
+                    report.notes.push(format!(
+                        "Set before next agent start: {}",
+                        exports.join("; ")
+                    ));
+                    report.notes.push(
+                        "GUI apps started from a dock or Start menu do not inherit shell exports; Claude Code may drop or fail servers when an env var is unset.".into()
+                    );
+                    report.notes.push(
+                        "Rewriting the file does not remove secrets from git history; rotate any credential that was ever committed.".into()
+                    );
+                }
+                report.project_applied = done;
+                report.failed.extend(errs);
+            }
+            Err(e) => report.failed.push(e.message),
+        }
+    }
 }
 
 /// Skills and rules repairs, each with the fingerprint the user saw in the preview. An

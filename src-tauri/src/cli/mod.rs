@@ -11,6 +11,7 @@ pub mod format;
 pub mod hook;
 pub mod manifest;
 pub mod portability;
+pub mod project_secrets;
 pub mod report;
 pub mod scan;
 pub mod usage;
@@ -245,16 +246,17 @@ pub const COMMANDS: &[Command] = &[
     Command {
         name: "fix",
         summary: "Preview and apply safe fixes for skills, rules and secrets",
-        usage: "toolport fix [--dry-run] [--yes] [--only skills|rules|secrets|all]",
+        usage: "toolport fix [--dry-run] [--yes] [--only skills|rules|secrets|project-secrets|all] [--restore-project FILE]",
         flags: &[
             switch("dry-run", "Show every change without touching disk"),
             Flag { long: "yes", short: Some('y'), value: None, help: "Apply without asking" },
-            valued("only", "KIND", "skills, rules, secrets or all (default all)"),
+            valued("only", "KIND", "skills, rules, secrets, project-secrets (opt-in) or all (default all)"),
             switch("connect", "With secrets: also point those agents at the Toolport gateway"),
+            valued("restore-project", "FILE", "Restore a project MCP file from a sealed backup"),
         ],
         positionals: (0, 0),
-        examples: &["toolport fix --dry-run", "toolport fix --only skills --yes", "toolport fix --only secrets"],
-        about: "Skills and rules fixes use the same checked repairs as the Skills page. Secrets moves plaintext credentials from agent configs into Toolport's registry and your OS keychain. Agent configs are only rewired with --connect and a gateway install.",
+        examples: &["toolport fix --dry-run", "toolport fix --only skills --yes", "toolport fix --only secrets", "toolport fix --only project-secrets --dry-run"],
+        about: "Skills and rules fixes use the same checked repairs as the Skills page. Secrets moves plaintext credentials from agent configs into Toolport's registry and your OS keychain. Agent configs are only rewired with --connect and a gateway install. Opt-in --only project-secrets rewrites plaintext env and Bearer-header credentials in .mcp.json and .vscode/mcp.json to env references after sealing a full-file backup (restorable with --restore-project).",
     },
     Command {
         name: "init",
