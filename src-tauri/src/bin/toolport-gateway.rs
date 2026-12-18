@@ -3959,7 +3959,10 @@ fn pending_sections(
             ));
         }
     }
-    if !out.is_empty() {
+    let has_error = pending.iter().any(|status| {
+        !status.last_error.is_empty() || status.cause != conduit_lib::router::ConnectCause::Unknown
+    });
+    if !out.is_empty() && has_error {
         out.push_str("Details are in the Toolport log.\n");
     }
     out
@@ -4094,11 +4097,8 @@ fn enabled_summary_with(
             for (p, c) in &counts {
                 out.push_str(&format!("- {p}: {c} tool(s)\n"));
             }
-            // An enabled server contributing no tools to a populated catalog is the
-            // classic symptom of an auth-gated server that hasn't been signed into
-            // yet (e.g. Atlassian's OAuth), or one that failed to connect. Call it
-            // out so the agent (and user) can self-diagnose instead of assuming the
-            // server is simply missing.
+            // Pending or auth-gated servers are already listed above; anything left
+            // here is still connecting, idle, or simply exposes no tools.
             let silent: Vec<&str> = servers
                 .iter()
                 // `counts` is keyed by `tool_prefix`, which lower-cases.
@@ -10790,11 +10790,16 @@ fn connect_one_result(
                 let msg = format!("'{}' failed: {error}", server.id);
                 eprintln!("toolport: {msg}");
                 glog(&msg);
+                let cause = if error.starts_with("could not read ") {
+                    conduit_lib::router::ConnectCause::VaultUnavailable
+                } else {
+                    conduit_lib::router::ConnectCause::LaunchInputMissing
+                };
                 return Err(ConnectFailure {
                     message: error,
                     needs_auth: false,
                     auth_target: None,
-                    cause: conduit_lib::router::ConnectCause::LaunchInputUnavailable,
+                    cause,
                 });
             }
         };
@@ -10864,50 +10869,88 @@ fn connect_one_result(
             let msg = format!("'{}' failed: {e}", server.id);
             eprintln!("toolport: {msg}");
             glog(&msg);
-            if server.command.is_some() {
-                if !missing_secrets.is_empty() && !spawn_failed {
-                    return Err(ConnectFailure {
-                        needs_auth: true,
-                        auth_target: Some(conduit_lib::call_failure::AuthTarget::ServiceCredential),
-                        cause: conduit_lib::router::ConnectCause::MissingSecrets {
-                            keys: missing_secrets,
-                        },
-                        message: e,
-                    });
-                }
-                let cause = if spawn_failed {
-                    conduit_lib::router::ConnectCause::SpawnFailed
-                } else {
-                    conduit_lib::router::ConnectCause::from_stdio_error(&e)
-                };
-                return Err(ConnectFailure {
-                    needs_auth: false,
-                    auth_target: None,
-                    cause,
-                    message: e,
-                });
-            }
-            let auth_err = server.url.is_some() && remote::is_auth_error(&e);
-            let auth_target =
-                auth_err.then_some(if conduit_lib::secret_refs::has_references(server) {
-                    conduit_lib::call_failure::AuthTarget::ServiceCredential
-                } else {
-                    conduit_lib::call_failure::AuthTarget::Endpoint
-                });
-            let cause = if auth_err {
-                conduit_lib::router::ConnectCause::AuthRequired {
-                    status: conduit_lib::router::extract_http_status(&e),
-                }
-            } else {
-                conduit_lib::router::ConnectCause::from_remote_error(&e)
-            };
-            Err(ConnectFailure {
-                needs_auth: auth_err,
-                auth_target,
-                cause,
-                message: e,
-            })
+            Err(classify_connect_error(
+                server,
+                missing_secrets,
+                spawn_failed,
+                e,
+            ))
         }
+    }
+}
+
+fn classify_connect_error(
+    server: &ServerEntry,
+    missing_secrets: Vec<String>,
+    spawn_failed: bool,
+    error: String,
+) -> ConnectFailure {
+    if server.command.is_some() {
+        if spawn_failed {
+            return ConnectFailure {
+                needs_auth: false,
+                auth_target: None,
+                cause: conduit_lib::router::ConnectCause::SpawnFailed,
+                message: error,
+            };
+        }
+        let cause = conduit_lib::router::ConnectCause::from_stdio_error(&error);
+        // Only park as missing-credentials when the child actually exited or closed
+        // its pipe; a slow startup timeout with an optional blank secret stays in backoff.
+        if !missing_secrets.is_empty()
+            && matches!(
+                cause,
+                conduit_lib::router::ConnectCause::ProcessExited { .. }
+                    | conduit_lib::router::ConnectCause::ConnectionClosed
+            )
+        {
+            return ConnectFailure {
+                needs_auth: true,
+                auth_target: Some(conduit_lib::call_failure::AuthTarget::ServiceCredential),
+                cause: conduit_lib::router::ConnectCause::MissingSecrets {
+                    keys: missing_secrets,
+                },
+                message: error,
+            };
+        }
+        return ConnectFailure {
+            needs_auth: false,
+            auth_target: None,
+            cause,
+            message: error,
+        };
+    }
+    if server.url.is_some() && conduit_lib::secret_refs::has_references(server) {
+        // Remote servers backed by external secret references stay in backoff so a
+        // later retry re-reads the updated reference after the user fixes it (#1112).
+        // Match only the HTTP status code so response body text cannot steer the cause.
+        let status = conduit_lib::router::extract_http_status(error.lines().next().unwrap_or(""));
+        let cause = if matches!(status, Some(401 | 403)) {
+            conduit_lib::router::ConnectCause::ServiceAuthRejected { status }
+        } else {
+            conduit_lib::router::ConnectCause::from_remote_error(&error)
+        };
+        return ConnectFailure {
+            needs_auth: false,
+            auth_target: None,
+            cause,
+            message: error,
+        };
+    }
+    let auth_err = server.url.is_some() && remote::is_auth_error(&error);
+    let auth_target = auth_err.then_some(conduit_lib::call_failure::AuthTarget::Endpoint);
+    let cause = if auth_err {
+        conduit_lib::router::ConnectCause::AuthRequired {
+            status: conduit_lib::router::extract_http_status(&error),
+        }
+    } else {
+        conduit_lib::router::ConnectCause::from_remote_error(&error)
+    };
+    ConnectFailure {
+        needs_auth: auth_err,
+        auth_target,
+        cause,
+        message: error,
     }
 }
 
@@ -25271,6 +25314,128 @@ mod tests {
             "{text}"
         );
         assert_eq!(pending_sections(&[], str::to_string), "");
+
+        // When every listed server is only connecting (no error yet), omit the log note.
+        let connecting_only = conduit_lib::router::PendingStatus {
+            id: "booting".into(),
+            needs_auth: false,
+            auth_target: None,
+            cause: conduit_lib::router::ConnectCause::Unknown,
+            connecting: true,
+            failures: 0,
+            last_error: String::new(),
+            retry_in: None,
+        };
+        let text = pending_sections(&[connecting_only], str::to_string);
+        assert!(text.contains("- booting: connecting"), "{text}");
+        assert!(
+            !text.contains("Toolport log"),
+            "connecting-only block must not mention log details: {text}"
+        );
+    }
+
+    #[test]
+    fn classify_connect_error_only_parks_when_appropriate() {
+        let mut stdio_server = stub_server("local", "Local");
+        stdio_server.command = Some("demo-mcp".into());
+        stdio_server.url = None;
+
+        // Missing secret + child exited -> parks with ServiceCredential + MissingSecrets.
+        let parked = classify_connect_error(
+            &stdio_server,
+            vec!["API_TOKEN".into()],
+            false,
+            "downstream server exited (status 1)".into(),
+        );
+        assert!(parked.needs_auth);
+        assert_eq!(
+            parked.auth_target,
+            Some(conduit_lib::call_failure::AuthTarget::ServiceCredential)
+        );
+        assert_eq!(
+            parked.cause,
+            conduit_lib::router::ConnectCause::MissingSecrets {
+                keys: vec!["API_TOKEN".into()]
+            }
+        );
+
+        // Missing optional secret + startup timeout -> stays in backoff (does not park).
+        let timed_out = classify_connect_error(
+            &stdio_server,
+            vec!["OPTIONAL_KEY".into()],
+            false,
+            "initialize timed out after 30s".into(),
+        );
+        assert!(!timed_out.needs_auth);
+        assert_eq!(timed_out.cause, conduit_lib::router::ConnectCause::TimedOut);
+
+        // Spawn failure -> stays in backoff with SpawnFailed even if a secret is absent.
+        let spawn = classify_connect_error(
+            &stdio_server,
+            vec!["API_TOKEN".into()],
+            true,
+            "failed to spawn: No such file or directory".into(),
+        );
+        assert!(!spawn.needs_auth);
+        assert_eq!(spawn.cause, conduit_lib::router::ConnectCause::SpawnFailed);
+
+        // Remote server with a secret reference answering HTTP 401 -> stays in backoff so
+        // fixing the secret in the password manager recovers on retry (#1112).
+        let mut ref_remote = stub_server("remote-ref", "Remote Ref");
+        ref_remote.command = None;
+        ref_remote.transport = "http".into();
+        ref_remote.url = Some("https://mcp.example.com/mcp".into());
+        let mut ref_fields = serde_json::Map::new();
+        ref_fields.insert("source".into(), json!("op://vault/item/token"));
+        ref_remote.env.push(conduit_lib::registry::EnvVar {
+            key: "Authorization".into(),
+            value: None,
+            secret: true,
+            unknown_fields: ref_fields,
+        });
+        let rejected = classify_connect_error(
+            &ref_remote,
+            Vec::new(),
+            false,
+            "HTTP 401 Unauthorized".into(),
+        );
+        assert!(!rejected.needs_auth);
+        assert_eq!(
+            rejected.cause,
+            conduit_lib::router::ConnectCause::ServiceAuthRejected { status: Some(401) }
+        );
+
+        // HTTP 503 whose body mentions "401 unauthorized" must not be misclassified as auth.
+        let body_503 = classify_connect_error(
+            &ref_remote,
+            Vec::new(),
+            false,
+            "HTTP 503 Service Unavailable: upstream returned 401 unauthorized".into(),
+        );
+        assert!(!body_503.needs_auth);
+        assert_eq!(
+            body_503.cause,
+            conduit_lib::router::ConnectCause::HttpStatus { status: 503 }
+        );
+
+        // Ordinary remote server (no secret refs) answering HTTP 401 -> parks as Endpoint.
+        let mut oauth_remote = ref_remote.clone();
+        oauth_remote.env.clear();
+        let oauth_401 = classify_connect_error(
+            &oauth_remote,
+            Vec::new(),
+            false,
+            "HTTP 401 Unauthorized".into(),
+        );
+        assert!(oauth_401.needs_auth);
+        assert_eq!(
+            oauth_401.auth_target,
+            Some(conduit_lib::call_failure::AuthTarget::Endpoint)
+        );
+        assert_eq!(
+            oauth_401.cause,
+            conduit_lib::router::ConnectCause::AuthRequired { status: Some(401) }
+        );
     }
 
     #[test]
@@ -35780,9 +35945,9 @@ done"#;
         ];
         let out = enabled_summary(&host, &reg, &cached, None, None);
         assert!(out.contains("github: 2 tool(s)"));
-        assert!(out.contains("Enabled but exposing 0 tools"));
+        assert!(out.contains("Enabled with 0 tools listed"));
         // The silent server is named under the hint; the one with tools is not.
-        let hint = out.split("Enabled but exposing 0 tools").nth(1).unwrap();
+        let hint = out.split("Enabled with 0 tools listed").nth(1).unwrap();
         assert!(hint.contains("atlassian"));
         assert!(!hint.contains("github"));
     }
@@ -35805,7 +35970,7 @@ done"#;
         ];
         let out = enabled_summary(&host, &reg, &cached, None, None);
         assert!(out.contains("file_system: 2 tool(s)"), "{out}");
-        assert!(!out.contains("Enabled but exposing 0 tools"), "{out}");
+        assert!(!out.contains("Enabled with 0 tools listed"), "{out}");
         // Same answer for a scoped HTTP caller, whose allow-set is raw ids too.
         let allowed: std::collections::HashSet<String> =
             ["file-system".to_string()].into_iter().collect();
@@ -35861,7 +36026,7 @@ done"#;
         });
         reg.set_server_enabled("default", "github", true).unwrap();
         let out = enabled_summary(&host, &reg, &[], None, None);
-        assert!(!out.contains("Enabled but exposing 0 tools"));
+        assert!(!out.contains("Enabled with 0 tools listed"));
     }
 
     #[test]

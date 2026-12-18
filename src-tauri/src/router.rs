@@ -1674,9 +1674,8 @@ impl Breaker {
 }
 
 /// Structured failure cause captured where the gateway detects the error, so
-/// downstream stderr or response bodies can never steer status wording or hints.
-#[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
-#[serde(tag = "kind", rename_all = "camelCase")]
+/// downstream stderr tails or HTTP response bodies do not steer status wording or hints.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum ConnectCause {
     #[default]
     Unknown,
@@ -1687,8 +1686,11 @@ pub enum ConnectCause {
     SecretRefFailed {
         message: String,
     },
-    LaunchInputUnavailable,
+    LaunchInputMissing,
     AuthRequired {
+        status: Option<u16>,
+    },
+    ServiceAuthRejected {
         status: Option<u16>,
     },
     SpawnFailed,
@@ -1706,31 +1708,68 @@ pub enum ConnectCause {
     },
 }
 
+fn format_missing_secret_keys(keys: &[String]) -> Option<String> {
+    const MAX_KEYS: usize = 5;
+    const MAX_LEN: usize = 64;
+    let mut cleaned: Vec<String> = Vec::new();
+    let mut extra = false;
+    for raw in keys {
+        let key: String = raw
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+            .take(MAX_LEN)
+            .collect();
+        if key.is_empty() || cleaned.contains(&key) {
+            continue;
+        }
+        if cleaned.len() == MAX_KEYS {
+            extra = true;
+            break;
+        }
+        cleaned.push(key);
+    }
+    if cleaned.is_empty() {
+        return None;
+    }
+    if extra {
+        cleaned.push("...".to_string());
+    }
+    Some(cleaned.join(", "))
+}
+
 impl ConnectCause {
     /// Short, fixed, secret-free summary suitable for agents and `toolport status`.
     pub fn summary(&self) -> Option<String> {
         match self {
             Self::Unknown => None,
-            Self::MissingSecrets { keys } if keys.is_empty() => Some(
-                "missing required credentials; add them in Toolport or set the env var".to_string(),
-            ),
-            Self::MissingSecrets { keys } => Some(format!(
-                "missing required credential(s): {}; add them in Toolport or set the env var",
-                keys.join(", ")
-            )),
+            Self::MissingSecrets { keys } => match format_missing_secret_keys(keys) {
+                Some(list) => Some(format!(
+                    "missing required credential(s): {list}; add them in Toolport or set the env var"
+                )),
+                None => Some(
+                    "missing required credentials; add them in Toolport or set the env var"
+                        .to_string(),
+                ),
+            },
             Self::VaultUnavailable => Some(
                 "its stored credentials could not be read; unlock your OS keychain and try again"
                     .to_string(),
             ),
             Self::SecretRefFailed { message } => Some(message.clone()),
-            Self::LaunchInputUnavailable => Some(
-                "its launch credentials could not be read; unlock your OS keychain or check the server settings in Toolport"
-                    .to_string(),
+            Self::LaunchInputMissing => Some(
+                "missing a required launch setting; check the server setup in Toolport".to_string(),
             ),
             Self::AuthRequired { status: Some(code) } => {
                 Some(format!("the server answered HTTP {code}"))
             }
             Self::AuthRequired { status: None } => Some("authentication required".to_string()),
+            Self::ServiceAuthRejected { status: Some(code) } => Some(format!(
+                "the server rejected its credentials (HTTP {code}); update the referenced secret and try again"
+            )),
+            Self::ServiceAuthRejected { status: None } => Some(
+                "the server rejected its credentials; update the referenced secret and try again"
+                    .to_string(),
+            ),
             Self::SpawnFailed => Some(
                 "the server command could not be started; check that it is installed and on PATH"
                     .to_string(),
@@ -1761,58 +1800,63 @@ impl ConnectCause {
         }
     }
 
-    /// Classify a stdio connect error (never treats arbitrary child stderr as a
-    /// vault or HTTP error).
+    /// Classify a stdio connect error from its first line only (the gateway sets
+    /// `SpawnFailed` directly, and child stderr lines after line 1 must not steer the cause).
     pub fn from_stdio_error(error: &str) -> Self {
-        let lower = error.to_ascii_lowercase();
-        if lower.contains("failed to spawn") {
-            return Self::SpawnFailed;
-        }
-        if lower.contains("exited") {
-            let status = code_after_str(&lower, "status ").and_then(|s| s.parse::<i32>().ok());
+        let first_line = error.lines().next().unwrap_or("").to_ascii_lowercase();
+        if first_line.contains("exited") {
+            let status = code_after_str(&first_line, "status ").and_then(|s| s.parse::<i32>().ok());
             return Self::ProcessExited { status };
         }
-        if lower.contains("timed out") || lower.contains("timeout") {
+        if first_line.contains("timed out") || first_line.contains("timeout") {
             return Self::TimedOut;
         }
-        if lower.contains("broken pipe") || lower.contains("eof") || lower.contains("closed") {
+        if first_line.contains("broken pipe")
+            || first_line.contains("eof")
+            || first_line.contains("closed")
+        {
             return Self::ConnectionClosed;
         }
         Self::Unknown
     }
 
-    /// Classify a remote HTTP/SSE transport error.
+    /// Classify a remote HTTP/SSE transport error. Matches HTTP status before transport
+    /// checks and matches Toolport's own vault-error prefix so response bodies cannot
+    /// steer wording.
     pub fn from_remote_error(error: &str) -> Self {
         if let Some(message) = crate::secret_refs::safe_status(error) {
             return Self::SecretRefFailed { message };
         }
-        let lower = error.to_ascii_lowercase();
-        if lower.contains("blocked: private or local address") {
+        let first_line = error.lines().next().unwrap_or("").to_ascii_lowercase();
+        if first_line.contains("blocked: private or local address") {
             return Self::BlockedAddress;
         }
-        if let Some(code) = extract_http_status(error) {
+        if let Some(code) = extract_http_status(&first_line) {
             return Self::HttpStatus { status: code };
         }
-        if lower.contains("vault") || lower.contains("keychain") || lower.contains("keyring") {
+        if first_line.contains("could not read the vaulted") {
             return Self::VaultUnavailable;
         }
-        if lower.contains("name resolution")
-            || lower.contains("dns")
-            || lower.contains("resolve")
-            || lower.contains("host not found")
+        if first_line.contains("name resolution")
+            || first_line.contains("dns")
+            || first_line.contains("resolve")
+            || first_line.contains("host not found")
         {
             return Self::DnsFailed;
         }
-        if lower.contains("connection refused") {
+        if first_line.contains("connection refused") {
             return Self::ConnectionRefused;
         }
-        if lower.contains("certificate") || lower.contains("tls") {
+        if first_line.contains("certificate") || first_line.contains("tls") {
             return Self::TlsFailed;
         }
-        if lower.contains("timed out") || lower.contains("timeout") {
+        if first_line.contains("timed out") || first_line.contains("timeout") {
             return Self::TimedOut;
         }
-        if lower.contains("broken pipe") || lower.contains("eof") || lower.contains("closed") {
+        if first_line.contains("broken pipe")
+            || first_line.contains("eof")
+            || first_line.contains("closed")
+        {
             return Self::ConnectionClosed;
         }
         Self::Unknown
@@ -2679,7 +2723,7 @@ impl Router {
                 status.describe()
             ),
             Some(status) => format!(
-                "no route for tool '{exposed_name}': server '{}' has not connected yet ({}). \
+                "no route for tool '{exposed_name}': server '{}' has not connected yet: {}. \
                  Try again shortly.",
                 status.id,
                 status.describe()
@@ -12349,6 +12393,66 @@ mod tests {
         status.auth_target = None;
         status.cause = ConnectCause::VaultUnavailable;
         assert!(status.describe().contains("unlock your OS keychain"));
+
+        // Missing-secret key names are sanitized and capped.
+        let capped = ConnectCause::MissingSecrets {
+            keys: vec![
+                "KEY_1".into(),
+                "KEY_2".into(),
+                "KEY_3".into(),
+                "KEY_4".into(),
+                "KEY_5".into(),
+                "KEY_6".into(),
+                "BAD\nKEY!".into(),
+            ],
+        }
+        .summary()
+        .unwrap();
+        assert!(
+            capped.contains("KEY_1, KEY_2, KEY_3, KEY_4, KEY_5, ..."),
+            "{capped}"
+        );
+        assert!(!capped.contains("KEY_6"), "{capped}");
+        assert!(!capped.contains('\n'), "{capped}");
+    }
+
+    #[test]
+    fn classifiers_ignore_stderr_tails_and_response_bodies() {
+        // Stdio classifier inspects only line 1 and never turns stderr text into SpawnFailed
+        // or a fake exit code.
+        assert_eq!(
+            ConnectCause::from_stdio_error(
+                "downstream server exited (status 2)\nstderr: failed to spawn helper status 99"
+            ),
+            ConnectCause::ProcessExited { status: Some(2) }
+        );
+        assert_eq!(
+            ConnectCause::from_stdio_error(
+                "downstream server exited\nstderr: failed to spawn child (status 7)"
+            ),
+            ConnectCause::ProcessExited { status: None }
+        );
+        assert_eq!(
+            ConnectCause::from_stdio_error("downstream server timed out\nstderr: vault locked"),
+            ConnectCause::TimedOut
+        );
+
+        // Remote classifier checks HTTP status before transport keywords and only matches
+        // Toolport's own vault-read prefix, not body prose.
+        assert_eq!(
+            ConnectCause::from_remote_error("HTTP 503: upstream vault keychain dns tls error"),
+            ConnectCause::HttpStatus { status: 503 }
+        );
+        assert_eq!(
+            ConnectCause::from_remote_error("server said vault unavailable"),
+            ConnectCause::Unknown
+        );
+        assert_eq!(
+            ConnectCause::from_remote_error(
+                "could not read the vaulted OAuth token: keychain locked"
+            ),
+            ConnectCause::VaultUnavailable
+        );
     }
 
     #[test]
