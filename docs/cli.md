@@ -42,12 +42,15 @@ Checks every agent on this machine and prints one screen:
   each has, whether it is connected to the Toolport gateway, and configs that can't be
   read.
 - **Plaintext secrets on disk**: the agent, file, server and setting name of every
-  credential stored in plain text: env vars, the `Authorization` header, secrets in a
-  URL, and secret arguments. Values are never printed. References such as
-  `${GITHUB_TOKEN}` or `{env:X}` are not counted. The project folder's `.mcp.json`,
-  `.cursor/mcp.json` and `.vscode/mcp.json` are checked the same way. `toolport fix`
-  doesn't edit those files, so replace the value with an env var reference there and
-  rotate the key if the file was ever committed.
+  credential stored in plain text: env vars, `Authorization` and custom HTTP headers,
+  secrets in a URL, and secret arguments. Values are never printed. References such as
+  `${GITHUB_TOKEN}` or `{env:X}` are not counted. Servers that Toolport can't import
+  (such as custom headers, `env_http_headers`, or non-bearer `Authorization`) are still
+  flagged; `toolport fix` skips them, so replace those literal values with env var
+  references in the agent config. The project folder's `.mcp.json`, `.cursor/mcp.json`
+  and `.vscode/mcp.json` are checked the same way. `toolport fix` doesn't edit those
+  files, so replace the value with an env var reference there and rotate the key if the
+  file was ever committed.
 - **MCP drift**: servers configured separately in several agents (duplicates), and
   servers with the same name but a different command, arguments or URL (conflicts).
 - **Skills and rules**: broken skill links, Codex entries that turn off a missing skill,
@@ -124,11 +127,13 @@ Shows every change first, and applies only what you confirm.
 Skills and rules fixes are the Skills page's checked repairs: each one is planned again
 from disk and refused if the problem changed since you saw it.
 
-`--only secrets` moves each server with a plaintext credential into Toolport and its
-credentials into your OS keychain. The agent's own config is left as it was, so its
-copy stays until the agent uses the gateway. With `--connect` and a gateway installed
-(the Toolport app or `toolport-gateway`), Toolport also connects the agent and removes
-the plaintext copies, keeping a backup in Toolport's private backups.
+`--only secrets` moves each importable server with a plaintext credential into Toolport
+and its credentials into your OS keychain (servers Toolport can't import, such as custom
+headers, `env_http_headers`, or non-bearer `Authorization`, are listed as skipped). The
+agent's own config is left as it was, so its copy stays until the agent uses the gateway.
+With `--connect` and a gateway installed (the Toolport app or `toolport-gateway`),
+Toolport also connects the agent and removes the moved plaintext copies, keeping a backup
+in Toolport's private backups.
 
 ### `toolport init` and `toolport up`
 
