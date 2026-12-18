@@ -209,12 +209,19 @@ impl Snapshot {
     }
 }
 
-pub fn collect(snapshot: &Snapshot, project: Option<&Path>, include_info: bool) -> ScanReport {
-    let agents = agent_rows(snapshot);
+/// All plaintext secret findings across agent configs and, when present, project MCP files.
+/// Shared by `toolport scan` and `toolport hook check` so both report the same count.
+pub fn all_secret_findings(snapshot: &Snapshot, project: Option<&Path>) -> Vec<SecretFinding> {
     let mut secrets = secret_findings(snapshot);
     if let Some(project) = project {
         secrets.extend(project_secret_findings(snapshot, project));
     }
+    secrets
+}
+
+pub fn collect(snapshot: &Snapshot, project: Option<&Path>, include_info: bool) -> ScanReport {
+    let agents = agent_rows(snapshot);
+    let secrets = all_secret_findings(snapshot, project);
     let drift = drift(snapshot);
     let (skills, startup) = match &snapshot.inventory {
         Some(inv) => (skills_summary(inv, include_info), budget(inv)),
