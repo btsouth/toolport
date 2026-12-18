@@ -490,9 +490,9 @@ impl Health {
     }
 }
 
-pub fn health(snapshot: &Snapshot) -> Health {
+pub fn health(snapshot: &Snapshot, project: Option<&Path>) -> Health {
     Health {
-        plaintext_secrets: super::scan::secret_findings(snapshot).len(),
+        plaintext_secrets: super::scan::all_secret_findings(snapshot, project).len(),
         broken_skill_links: snapshot
             .inventory
             .as_ref()
@@ -538,7 +538,7 @@ pub fn command(ctx: &Ctx, args: &Args) -> Result<i32, CliError> {
             let snapshot = crate::registry::with_lock_timeout_cap(HOOK_LOCK_TIMEOUT, || {
                 Snapshot::read(project.as_deref())
             });
-            let h = health(&snapshot);
+            let h = health(&snapshot, ctx.project.as_deref());
             if ctx.json {
                 let _ = ctx.emit_json(&h);
             } else if let Some(line) = h.line() {
@@ -860,5 +860,70 @@ mod tests {
             h.line().unwrap(),
             "toolport: 2 plaintext secrets on disk, 1 broken skill link (run 'toolport scan')"
         );
+    }
+
+    #[test]
+    fn health_counts_project_mcp_secrets_and_matches_scan() {
+        let dir = scratch("hook-health-project");
+        std::fs::write(
+            dir.join(".mcp.json"),
+            r#"{"mcpServers":{"github":{"command":"npx","args":["-y","server-github"],"env":{"GITHUB_TOKEN":"ghp_1234567890abcdef1234567890"}}}}"#,
+        )
+        .unwrap();
+        let cursor = dir.join(".cursor");
+        std::fs::create_dir_all(&cursor).unwrap();
+        std::fs::write(
+            cursor.join("mcp.json"),
+            r#"{"mcpServers":{"safe":{"command":"npx","args":["-y","server-safe"],"env":{"API_KEY":"${API_KEY}"}}}}"#,
+        )
+        .unwrap();
+
+        let snapshot = Snapshot {
+            clients: Vec::new(),
+            toolport: Vec::new(),
+            inventory: None,
+            inventory_error: None,
+        };
+        let scan_report = crate::cli::scan::collect(&snapshot, Some(&dir), false);
+        let h = health(&snapshot, Some(&dir));
+        assert_eq!(h.plaintext_secrets, 1);
+        assert_eq!(h.plaintext_secrets, scan_report.secrets.len());
+        assert_eq!(
+            h.line().as_deref(),
+            Some("toolport: 1 plaintext secret on disk (run 'toolport scan')")
+        );
+        assert_eq!(health(&snapshot, None).plaintext_secrets, 0);
+
+        // When the project folder is also an agent config folder, the same file is not counted twice.
+        let cursor_file = cursor.join("mcp.json");
+        std::fs::write(
+            &cursor_file,
+            r#"{"mcpServers":{"stripe":{"command":"npx","args":["-y","server-stripe"],"env":{"STRIPE_KEY":"lin_api_hookhealthsecret0987654321"}}}}"#,
+        )
+        .unwrap();
+        let mut client = crate::cli::scan::tests::client(
+            "cursor",
+            vec![crate::clients::McpServer {
+                name: "stripe".into(),
+                transport: "stdio".into(),
+                command: Some("npx".into()),
+                args: vec!["-y".into(), "server-stripe".into()],
+                env_keys: vec!["STRIPE_KEY".into()],
+                url: None,
+            }],
+        );
+        client.config_path = cursor_file.to_string_lossy().into_owned();
+        let dup_snapshot = Snapshot {
+            clients: vec![client],
+            toolport: Vec::new(),
+            inventory: None,
+            inventory_error: None,
+        };
+        let dup_scan = crate::cli::scan::collect(&dup_snapshot, Some(&dir), false);
+        let dup_health = health(&dup_snapshot, Some(&dir));
+        assert_eq!(dup_health.plaintext_secrets, 2);
+        assert_eq!(dup_health.plaintext_secrets, dup_scan.secrets.len());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
