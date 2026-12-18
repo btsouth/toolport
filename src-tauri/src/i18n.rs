@@ -323,6 +323,76 @@ fn format_date_time_for(
     }
 }
 
+/// A short local date and time, as the React app writes it with `fmtTs(ms)`
+/// (`toLocaleString(locale, {month: short, day: numeric, hour: 2-digit, minute: 2-digit})`):
+/// `Sep 21, 01:13 PM` in English, `21. Sept., 13:13` in German.
+pub fn format_short_date_time(month: u32, day: u32, hour: u32, minute: u32) -> String {
+    format_short_date_time_for(locale(), month, day, hour, minute)
+}
+
+fn format_short_date_time_for(
+    locale: &str,
+    month: u32,
+    day: u32,
+    hour: u32,
+    minute: u32,
+) -> String {
+    let idx = month.saturating_sub(1).min(11) as usize;
+    let h12 = match hour % 12 {
+        0 => 12,
+        h => h,
+    };
+    let am = hour < 12;
+    match locale {
+        "de" => {
+            const MONTHS: [&str; 12] = [
+                "Jan.", "Feb.", "März", "Apr.", "Mai", "Juni", "Juli", "Aug.", "Sept.", "Okt.",
+                "Nov.", "Dez.",
+            ];
+            format!("{day}. {}, {hour:02}:{minute:02}", MONTHS[idx])
+        }
+        "es" => {
+            const MONTHS: [&str; 12] = [
+                "ene", "feb", "mar", "abr", "may", "jun", "jul", "ago", "sept", "oct", "nov", "dic",
+            ];
+            format!("{day} {}, {hour:02}:{minute:02}", MONTHS[idx])
+        }
+        "fr" => {
+            const MONTHS: [&str; 12] = [
+                "janv.", "févr.", "mars", "avr.", "mai", "juin", "juil.", "août", "sept.", "oct.",
+                "nov.", "déc.",
+            ];
+            format!("{day} {}, {hour:02}:{minute:02}", MONTHS[idx])
+        }
+        "pt-BR" => {
+            const MONTHS: [&str; 12] = [
+                "jan.", "fev.", "mar.", "abr.", "mai.", "jun.", "jul.", "ago.", "set.", "out.",
+                "nov.", "dez.",
+            ];
+            format!("{day} de {}, {hour:02}:{minute:02}", MONTHS[idx])
+        }
+        "ja" | "zh-CN" => format!("{month}月{day}日 {hour:02}:{minute:02}"),
+        "ko" => format!(
+            "{month}월 {day}일 {} {h12:02}:{minute:02}",
+            if am { "오전" } else { "오후" }
+        ),
+        "zh-TW" => format!(
+            "{month}月{day}日 {}{h12:02}:{minute:02}",
+            if am { "上午" } else { "下午" }
+        ),
+        _ => {
+            const MONTHS: [&str; 12] = [
+                "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+            ];
+            format!(
+                "{} {day}, {h12:02}:{minute:02} {}",
+                MONTHS[idx],
+                if am { "AM" } else { "PM" }
+            )
+        }
+    }
+}
+
 pub fn revision() -> u64 {
     REVISION.load(Ordering::Acquire)
 }
@@ -450,6 +520,52 @@ mod tests {
             assert_eq!(f(locale, 2026, 11, 16, 1, 4), a, "{locale}");
             assert_eq!(f(locale, 2026, 1, 5, 13, 30), b, "{locale}");
             assert_eq!(f(locale, 2026, 12, 31, 0, 0), c, "{locale}");
+        }
+    }
+
+    #[test]
+    fn short_date_time_matches_react_across_locales() {
+        let f = super::format_short_date_time_for;
+        let cases = [
+            (
+                "en",
+                "Jan 5, 12:04 AM",
+                "Sep 19, 01:46 PM",
+                "Nov 16, 12:00 PM",
+            ),
+            (
+                "de",
+                "5. Jan., 00:04",
+                "19. Sept., 13:46",
+                "16. Nov., 12:00",
+            ),
+            ("es", "5 ene, 00:04", "19 sept, 13:46", "16 nov, 12:00"),
+            ("fr", "5 janv., 00:04", "19 sept., 13:46", "16 nov., 12:00"),
+            ("ja", "1月5日 00:04", "9月19日 13:46", "11月16日 12:00"),
+            (
+                "ko",
+                "1월 5일 오전 12:04",
+                "9월 19일 오후 01:46",
+                "11월 16일 오후 12:00",
+            ),
+            (
+                "pt-BR",
+                "5 de jan., 00:04",
+                "19 de set., 13:46",
+                "16 de nov., 12:00",
+            ),
+            ("zh-CN", "1月5日 00:04", "9月19日 13:46", "11月16日 12:00"),
+            (
+                "zh-TW",
+                "1月5日 上午12:04",
+                "9月19日 下午01:46",
+                "11月16日 下午12:00",
+            ),
+        ];
+        for (locale, a, b, c) in cases {
+            assert_eq!(f(locale, 1, 5, 0, 4), a, "{locale}");
+            assert_eq!(f(locale, 9, 19, 13, 46), b, "{locale}");
+            assert_eq!(f(locale, 11, 16, 12, 0), c, "{locale}");
         }
     }
 
