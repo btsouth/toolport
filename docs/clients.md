@@ -40,6 +40,7 @@ below for you, so you never have to edit these by hand.
 | OpenClaw                | `~/.openclaw/openclaw.json` (or `OPENCLAW_CONFIG_PATH`, `OPENCLAW_STATE_DIR`, `OPENCLAW_PROFILE`)                                                                            | JSON5 (`mcp.servers`)              |
 | OpenHands               | `~/.openhands/mcp.json` (or `OPENHANDS_PERSISTENCE_DIR`)                                                                                                                     | JSON (`mcpServers`)                |
 | nanobot (HKUDS)         | `~/.nanobot/config.json`                                                                                                                                                     | JSON (`tools.mcpServers`)          |
+| PicoClaw                | `$PICOCLAW_CONFIG`, else `$PICOCLAW_HOME/config.json` (default `~/.picoclaw/config.json`)                                                                                    | JSON (`tools.mcp.servers`)         |
 | ZCode                   | `~/.zcode/cli/config.json`                                                                                                                                                   | JSON (`mcp.servers`)               |
 | Command Code            | `~/.commandcode/mcp.json`                                                                                                                                                    | JSON (`mcpServers`)                |
 | WorkBuddy               | `~/.workbuddy/mcp.json`                                                                                                                                                      | JSON (`mcpServers`)                |
@@ -353,6 +354,33 @@ from the file; `NANOBOT_AGENTS__DEFAULTS__WORKSPACE` and
 `NANOBOT_AGENTS__DEFAULTS__DISABLED_SKILLS` environment overrides are not managed.
 When those fields are omitted from the file, nanobot can use environment values
 and load a different workspace or skill state than Toolport shows.
+
+### PicoClaw
+
+Toolport reads [PicoClaw](https://github.com/sipeed/picoclaw)'s `config.json`
+from `PICOCLAW_CONFIG` when it is set, else from the `PICOCLAW_HOME` folder,
+else from `~/.picoclaw` (`%USERPROFILE%\.picoclaw` on Windows). Set the same
+variable for both programs. Toolport leaves PicoClaw unresolved when the
+variable holds a relative path, since PicoClaw reads that from its own working
+folder. The file holds all of PicoClaw's settings and is strict JSON; Toolport
+changes only `tools.mcp` and keeps the rest of the text as it was.
+
+PicoClaw starts a server only when both `tools.mcp.enabled` and the server's
+own `enabled` are `true`, and Toolport lists only servers with `enabled: true`.
+Connect adds the gateway with `enabled: true` and turns `tools.mcp.enabled` on,
+as `picoclaw mcp add` does. If MCP is off while another server is enabled,
+turning MCP on would start that server too, so Toolport leaves the file
+untouched and asks you to turn on MCP in PicoClaw yourself first. Disconnect
+removes the gateway and turns MCP off only when no other server is left, as
+`picoclaw mcp remove` does; if the file is unchanged since Connect, Disconnect
+puts the original file back. `PICOCLAW_TOOLS_MCP_ENABLED` in PicoClaw's
+environment overrides the file's setting.
+
+PicoClaw refuses a config with fields it doesn't know, so Toolport writes only
+`enabled`, `type`, `command`, `args` and `env` (or `url` and `headers`), always
+with an explicit `type`. A server that needs a working directory can't be
+written. Import refuses a server that uses `env_file`, and Move into gateway
+refuses turned-off servers.
 
 ### ZCode setup
 

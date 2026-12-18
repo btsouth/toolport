@@ -325,6 +325,9 @@ fn run_inner<T>(
                 Format::JsonNanobotMcp => {
                     super::nanobot::root_from_content(text)?;
                 }
+                Format::JsonPicoClawMcp => {
+                    super::picoclaw::root_from_content(text)?;
+                }
                 _ => {}
             }
         }

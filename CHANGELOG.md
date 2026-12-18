@@ -18,6 +18,10 @@ Entries before the rename below shipped under the project's former name, Conduit
   Disconnect never leaves an empty `mcpServers` file behind. (#1480)
 - Support for NullClaw's stdio and HTTP MCP servers in `~/.nullclaw/config.json`
   or the directory selected by `NULLCLAW_HOME` (#1488).
+- Support for PicoClaw's MCP servers under `tools.mcp.servers` in
+  `~/.picoclaw/config.json`, `$PICOCLAW_HOME/config.json` or `$PICOCLAW_CONFIG`.
+  Connect turns on `tools.mcp.enabled` and refuses, leaving the file untouched,
+  when that would also start another server (#1487).
 - Support for Visual Studio 2022 (17.14+) and Visual Studio 2026 on Windows,
   managing `%USERPROFILE%\.mcp.json` when a `17.*` or `18.*` install folder is
   present under `%LOCALAPPDATA%\Microsoft\VisualStudio` (#1478).
