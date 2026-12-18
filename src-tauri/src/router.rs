@@ -1708,7 +1708,7 @@ pub enum ConnectCause {
     },
 }
 
-fn format_missing_secret_keys(keys: &[String]) -> Option<String> {
+fn format_missing_env_names(keys: &[String]) -> Option<String> {
     const MAX_KEYS: usize = 5;
     const MAX_LEN: usize = 64;
     let mut cleaned: Vec<String> = Vec::new();
@@ -1742,7 +1742,7 @@ impl ConnectCause {
     pub fn summary(&self) -> Option<String> {
         match self {
             Self::Unknown => None,
-            Self::MissingSecrets { keys } => match format_missing_secret_keys(keys) {
+            Self::MissingSecrets { keys } => match format_missing_env_names(keys) {
                 Some(list) => Some(format!(
                     "missing required credential(s): {list}; add them in Toolport or set the env var"
                 )),
