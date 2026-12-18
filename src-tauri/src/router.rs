@@ -1009,6 +1009,7 @@ pub enum SupervisorState {
 
 struct Supervisor {
     auth_target: Option<AuthTarget>,
+    cause: ConnectCause,
     state: SupervisorState,
     connect: Connect,
     backoff: ReconnectBackoff,
@@ -1037,6 +1038,7 @@ impl ServerSlot {
         let mut slot = Self::new(id.clone(), DownstreamServer::stopped(id, tools), None);
         slot.supervisor = Some(Mutex::new(Supervisor {
             auth_target: None,
+            cause: ConnectCause::Unknown,
             state: SupervisorState::Stopped,
             connect,
             backoff,
@@ -1131,6 +1133,7 @@ impl ServerSlot {
             id: self.id.clone(),
             needs_auth: state.state == SupervisorState::NeedsAuth,
             auth_target: state.auth_target,
+            cause: state.cause.clone(),
             connecting: state.state == SupervisorState::Starting,
             failures: state.failures,
             last_error: state.last_error.clone(),
@@ -1200,6 +1203,7 @@ impl ServerSlot {
                             message: "connection startup panicked".to_string(),
                             needs_auth: false,
                             auth_target: None,
+                            cause: ConnectCause::Unknown,
                         })
                     });
                 if let Some(slot) = weak.upgrade() {
@@ -1229,6 +1233,7 @@ impl ServerSlot {
                         Err(failure) => {
                             state.failures = state.failures.saturating_add(1);
                             state.auth_target = failure.auth_target;
+                            state.cause = failure.cause;
                             state.last_error = failure.message;
                             state.next_attempt = Instant::now()
                                 + state
@@ -1250,6 +1255,7 @@ impl ServerSlot {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             state.state = SupervisorState::Backoff;
+            state.cause = ConnectCause::Unknown;
             state.last_error = error.to_string();
             state.next_attempt = Instant::now() + state.backoff.base;
             return false;
@@ -1325,7 +1331,7 @@ impl ServerSlot {
                     .saturating_duration_since(Instant::now())
                     .as_secs()
                     + 1,
-                client_safe_error(&status.last_error)
+                status.error_summary_with_log_hint()
             )
         }
     }
@@ -1358,6 +1364,11 @@ impl ServerSlot {
             sanitize_segment(&self.id)
         ));
         state.state = SupervisorState::Degraded;
+        state.cause = if closed {
+            ConnectCause::ConnectionClosed
+        } else {
+            ConnectCause::Unknown
+        };
         state.last_error = error.to_string();
         state.failures = state.failures.saturating_add(1);
         state.next_attempt = Instant::now()
@@ -1385,6 +1396,7 @@ impl ServerSlot {
                     if server.connection_closed() == Some(true) {
                         crate::gatewaylog::append(&format!("supervisor_transition server={} reason=connection_closed prior=Ready next=Backoff", sanitize_segment(&self.id)));
                         state.state = SupervisorState::Degraded;
+                        state.cause = ConnectCause::ConnectionClosed;
                         state.last_error = "the server closed the connection".to_string();
                         state.failures = state.failures.saturating_add(1);
                         state.next_attempt = now
@@ -1661,12 +1673,217 @@ impl Breaker {
     }
 }
 
+/// Structured failure cause captured where the gateway detects the error, so
+/// downstream stderr tails or HTTP response bodies do not steer status wording or hints.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum ConnectCause {
+    #[default]
+    Unknown,
+    MissingSecrets {
+        keys: Vec<String>,
+    },
+    VaultUnavailable,
+    SecretRefFailed {
+        message: String,
+    },
+    LaunchInputMissing,
+    AuthRequired {
+        status: Option<u16>,
+    },
+    ServiceAuthRejected {
+        status: Option<u16>,
+    },
+    SpawnFailed,
+    ProcessExited {
+        status: Option<i32>,
+    },
+    BlockedAddress,
+    DnsFailed,
+    ConnectionRefused,
+    TlsFailed,
+    TimedOut,
+    ConnectionClosed,
+    HttpStatus {
+        status: u16,
+    },
+}
+
+fn format_missing_env_names(keys: &[String]) -> Option<String> {
+    const MAX_KEYS: usize = 5;
+    const MAX_LEN: usize = 64;
+    let mut cleaned: Vec<String> = Vec::new();
+    let mut extra = false;
+    for raw in keys {
+        let key: String = raw
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+            .take(MAX_LEN)
+            .collect();
+        if key.is_empty() || cleaned.contains(&key) {
+            continue;
+        }
+        if cleaned.len() == MAX_KEYS {
+            extra = true;
+            break;
+        }
+        cleaned.push(key);
+    }
+    if cleaned.is_empty() {
+        return None;
+    }
+    if extra {
+        cleaned.push("...".to_string());
+    }
+    Some(cleaned.join(", "))
+}
+
+impl ConnectCause {
+    /// Short, fixed, secret-free summary suitable for agents and `toolport status`.
+    pub fn summary(&self) -> Option<String> {
+        match self {
+            Self::Unknown => None,
+            Self::MissingSecrets { keys } => match format_missing_env_names(keys) {
+                Some(list) => Some(format!(
+                    "missing required credential(s): {list}; add them in Toolport or set the env var"
+                )),
+                None => Some(
+                    "missing required credentials; add them in Toolport or set the env var"
+                        .to_string(),
+                ),
+            },
+            Self::VaultUnavailable => Some(
+                "its stored credentials could not be read; unlock your OS keychain and try again"
+                    .to_string(),
+            ),
+            Self::SecretRefFailed { message } => Some(message.clone()),
+            Self::LaunchInputMissing => Some(
+                "missing a required launch setting; check the server setup in Toolport".to_string(),
+            ),
+            Self::AuthRequired { status: Some(code) } => {
+                Some(format!("the server answered HTTP {code}"))
+            }
+            Self::AuthRequired { status: None } => Some("authentication required".to_string()),
+            Self::ServiceAuthRejected { status: Some(code) } => Some(format!(
+                "the server rejected its credentials (HTTP {code}); update the referenced secret and try again"
+            )),
+            Self::ServiceAuthRejected { status: None } => Some(
+                "the server rejected its credentials; update the referenced secret and try again"
+                    .to_string(),
+            ),
+            Self::SpawnFailed => Some(
+                "the server command could not be started; check that it is installed and on PATH"
+                    .to_string(),
+            ),
+            Self::ProcessExited { status: Some(code) } => {
+                Some(format!("the server process exited (status {code})"))
+            }
+            Self::ProcessExited { status: None } => {
+                Some("the server process exited".to_string())
+            }
+            Self::BlockedAddress => Some(
+                "blocked: private or local address; allow local addresses in Toolport if intended"
+                    .to_string(),
+            ),
+            Self::DnsFailed => Some(
+                "the server's address could not be resolved; check the URL and network".to_string(),
+            ),
+            Self::ConnectionRefused => Some(
+                "the connection was refused; check that the server is running and reachable"
+                    .to_string(),
+            ),
+            Self::TlsFailed => Some(
+                "the TLS connection failed; check the server certificate".to_string(),
+            ),
+            Self::TimedOut => Some("the server did not answer in time".to_string()),
+            Self::ConnectionClosed => Some("the server closed the connection".to_string()),
+            Self::HttpStatus { status } => Some(format!("the server answered HTTP {status}")),
+        }
+    }
+
+    /// Classify a stdio connect error from its first line only (the gateway sets
+    /// `SpawnFailed` directly, and child stderr lines after line 1 must not steer the cause).
+    pub fn from_stdio_error(error: &str) -> Self {
+        let first_line = error.lines().next().unwrap_or("").to_ascii_lowercase();
+        if first_line.contains("exited") {
+            let status = code_after_str(&first_line, "status ").and_then(|s| s.parse::<i32>().ok());
+            return Self::ProcessExited { status };
+        }
+        if first_line.contains("timed out") || first_line.contains("timeout") {
+            return Self::TimedOut;
+        }
+        if first_line.contains("broken pipe")
+            || first_line.contains("eof")
+            || first_line.contains("closed")
+        {
+            return Self::ConnectionClosed;
+        }
+        Self::Unknown
+    }
+
+    /// Classify a remote HTTP/SSE transport error. Matches HTTP status before transport
+    /// checks and matches Toolport's own vault-error prefix so response bodies cannot
+    /// steer wording.
+    pub fn from_remote_error(error: &str) -> Self {
+        if let Some(message) = crate::secret_refs::safe_status(error) {
+            return Self::SecretRefFailed { message };
+        }
+        let first_line = error.lines().next().unwrap_or("").to_ascii_lowercase();
+        if first_line.contains("blocked: private or local address") {
+            return Self::BlockedAddress;
+        }
+        if let Some(code) = extract_http_status(&first_line) {
+            return Self::HttpStatus { status: code };
+        }
+        if first_line.contains("could not read the vaulted") {
+            return Self::VaultUnavailable;
+        }
+        if first_line.contains("name resolution")
+            || first_line.contains("dns")
+            || first_line.contains("resolve")
+            || first_line.contains("host not found")
+        {
+            return Self::DnsFailed;
+        }
+        if first_line.contains("connection refused") {
+            return Self::ConnectionRefused;
+        }
+        if first_line.contains("certificate") || first_line.contains("tls") {
+            return Self::TlsFailed;
+        }
+        if first_line.contains("timed out") || first_line.contains("timeout") {
+            return Self::TimedOut;
+        }
+        if first_line.contains("broken pipe")
+            || first_line.contains("eof")
+            || first_line.contains("closed")
+        {
+            return Self::ConnectionClosed;
+        }
+        Self::Unknown
+    }
+}
+
+pub fn extract_http_status(error: &str) -> Option<u16> {
+    let lower = error.to_ascii_lowercase();
+    code_after_str(&lower, "http ")?.parse::<u16>().ok()
+}
+
+fn code_after_str(lower: &str, marker: &str) -> Option<String> {
+    let at = lower.find(marker)? + marker.len();
+    let code: String = lower[at..]
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '-')
+        .collect();
+    (!code.is_empty()).then_some(code)
+}
+
 /// Why connecting a server failed, as the background retry needs it.
 #[derive(Debug, Clone)]
 pub struct ConnectFailure {
     pub message: String,
     pub needs_auth: bool,
     pub auth_target: Option<AuthTarget>,
+    pub cause: ConnectCause,
 }
 
 /// Connect (or re-connect) one server from scratch. Supplied by the gateway, like
@@ -1717,6 +1934,7 @@ fn reconnect_jitter() -> f64 {
 /// the transitions are unit-testable without sleeping.
 struct PendingState {
     auth_target: Option<AuthTarget>,
+    cause: ConnectCause,
     failures: u32,
     last_error: String,
     needs_auth: bool,
@@ -1731,6 +1949,7 @@ impl PendingState {
     fn new(failure: ConnectFailure, backoff: &ReconnectBackoff, now: Instant, jitter: f64) -> Self {
         let mut state = PendingState {
             auth_target: None,
+            cause: ConnectCause::Unknown,
             failures: 0,
             last_error: String::new(),
             needs_auth: false,
@@ -1773,6 +1992,7 @@ impl PendingState {
         self.last_error = failure.message;
         self.needs_auth = failure.needs_auth;
         self.auth_target = failure.auth_target;
+        self.cause = failure.cause;
         // Cap after jitter, so the slowest retry is the cap itself.
         let delay = backoff
             .delay(self.failures)
@@ -1812,6 +2032,7 @@ impl PendingServer {
             id: self.id.clone(),
             needs_auth: state.needs_auth,
             auth_target: state.auth_target,
+            cause: state.cause.clone(),
             connecting: state.in_flight || state.ready.is_some(),
             failures: state.failures,
             last_error: state.last_error.clone(),
@@ -1875,6 +2096,7 @@ pub struct PendingStatus {
     pub id: String,
     pub needs_auth: bool,
     pub auth_target: Option<AuthTarget>,
+    pub cause: ConnectCause,
     /// An attempt is running, or one just connected and is joining the catalog.
     pub connecting: bool,
     pub failures: u32,
@@ -1883,9 +2105,40 @@ pub struct PendingStatus {
 }
 
 impl PendingStatus {
-    /// One line describing the server's state, without its id.
+    /// Fixed, secret-free summary of the last error, without the log-location suffix.
+    pub fn error_summary(&self) -> String {
+        self.cause
+            .summary()
+            .unwrap_or_else(|| client_safe_error_summary(&self.last_error))
+    }
+
+    fn error_summary_with_log_hint(&self) -> String {
+        if let ConnectCause::SecretRefFailed { message } = &self.cause {
+            return message.clone();
+        }
+        if matches!(self.cause, ConnectCause::Unknown) {
+            return client_safe_error(&self.last_error);
+        }
+        format!("{}; details are in the Toolport log", self.error_summary())
+    }
+
+    /// One line describing the server's state, without its id, including the log hint.
     pub fn describe(&self) -> String {
-        let error = client_safe_error(&self.last_error);
+        self.format_description(true)
+    }
+
+    /// One line describing the server's state without repeating the log-location suffix
+    /// (for multi-line status sections that print the log note once).
+    pub fn describe_compact(&self) -> String {
+        self.format_description(false)
+    }
+
+    fn format_description(&self, with_log_hint: bool) -> String {
+        let error = if with_log_hint {
+            self.error_summary_with_log_hint()
+        } else {
+            self.error_summary()
+        };
         if self.needs_auth {
             let guidance = match self.auth_target {
                 Some(AuthTarget::Endpoint) => "MCP endpoint needs sign-in in Toolport",
@@ -1893,7 +2146,10 @@ impl PendingStatus {
                 _ => "needs sign-in in Toolport",
             };
             format!("{guidance} (last error: {error})")
-        } else if self.connecting && self.last_error.is_empty() {
+        } else if self.connecting
+            && self.last_error.is_empty()
+            && self.cause == ConnectCause::Unknown
+        {
             // A first attempt has no error to report. Inventing one sends
             // people looking for a failure that never happened.
             "connecting".to_string()
@@ -1918,7 +2174,17 @@ impl PendingStatus {
 /// child's stderr or a server's response body, either of which may echo a secret
 /// the gateway injected, so only a fixed category (with an exit or HTTP status)
 /// reaches the model. The full text is already in the gateway log.
-fn client_safe_error(error: &str) -> String {
+pub fn client_safe_error(error: &str) -> String {
+    if let Some(message) = crate::secret_refs::safe_status(error) {
+        return message;
+    }
+    format!(
+        "{}; details are in the Toolport log",
+        client_safe_error_summary(error)
+    )
+}
+
+pub fn client_safe_error_summary(error: &str) -> String {
     if let Some(message) = crate::secret_refs::safe_status(error) {
         return message;
     }
@@ -1931,7 +2197,7 @@ fn client_safe_error(error: &str) -> String {
             .collect();
         (!code.is_empty()).then_some(code)
     };
-    let summary = if lower.contains("blocked: private or local address") {
+    if lower.contains("blocked: private or local address") {
         "blocked: private or local address".to_string()
     } else if let Some(code) = code_after("http ") {
         format!("the server answered HTTP {code}")
@@ -1960,8 +2226,7 @@ fn client_safe_error(error: &str) -> String {
         "the server did not answer in time".to_string()
     } else {
         "the connection failed".to_string()
-    };
-    format!("{summary}; details are in the Toolport log")
+    }
 }
 
 /// Opaque handle on one pending server, so the gateway can cancel retries a
@@ -2439,14 +2704,27 @@ impl Router {
             );
         }
         match self.kick_pending(exposed_name, &visible) {
-            Some(status) if status.needs_auth => format!(
-                "no route for tool '{exposed_name}': server '{}' {}. Sign in, then try again.",
+            Some(status) if status.needs_auth => {
+                let next_step = match status.auth_target {
+                    Some(AuthTarget::ServiceCredential) => {
+                        "Update its credentials, then try again."
+                    }
+                    _ => "Sign in, then try again.",
+                };
+                format!(
+                    "no route for tool '{exposed_name}': server '{}' {}. {next_step}",
+                    status.id,
+                    status.describe()
+                )
+            }
+            Some(status) if status.retry_in.is_none() => format!(
+                "no route for tool '{exposed_name}': server '{}' is {}. Try again shortly.",
                 status.id,
                 status.describe()
             ),
             Some(status) => format!(
-                "no route for tool '{exposed_name}': server '{}' has not connected yet and is \
-                 {}. Try again shortly.",
+                "no route for tool '{exposed_name}': server '{}' has not connected yet: {}. \
+                 Try again shortly.",
                 status.id,
                 status.describe()
             ),
@@ -3150,6 +3428,7 @@ impl Router {
                     state.failures = 0;
                     state.last_error.clear();
                     state.auth_target = None;
+                    state.cause = ConnectCause::Unknown;
                     slot.breaker
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -4469,6 +4748,7 @@ impl Router {
                         {
                             state.state = SupervisorState::Ready;
                             state.auth_target = None;
+                            state.cause = ConnectCause::Unknown;
                             state.last_error.clear();
                         }
                     }
@@ -4514,7 +4794,11 @@ impl Router {
                                 if let CallFailureKind::Auth { target } = e.call_failure().kind {
                                     state.auth_target = Some(target);
                                 }
-                                state.last_error = e.to_string();
+                                let error_text = e.to_string();
+                                state.cause = ConnectCause::AuthRequired {
+                                    status: extract_http_status(&error_text),
+                                };
+                                state.last_error = error_text;
                             }
                         }
                     }
@@ -10762,6 +11046,7 @@ mod tests {
             message: message.to_string(),
             needs_auth,
             auth_target: needs_auth.then_some(AuthTarget::Endpoint),
+            cause: ConnectCause::Unknown,
         }
     }
 
@@ -11560,6 +11845,9 @@ mod tests {
                 message: "missing service credential".to_string(),
                 needs_auth: true,
                 auth_target: Some(AuthTarget::ServiceCredential),
+                cause: ConnectCause::MissingSecrets {
+                    keys: vec!["API_KEY".into()],
+                },
             })
         });
         let router = supervised_fixture(connect);
@@ -12050,6 +12338,7 @@ mod tests {
             id: "s".into(),
             needs_auth: false,
             auth_target: None,
+            cause: ConnectCause::Unknown,
             connecting: true,
             failures: 0,
             last_error: String::new(),
@@ -12061,6 +12350,108 @@ mod tests {
         assert_eq!(
             status.describe(),
             "connecting (last error: the server process exited (status 3); details are in the Toolport log)"
+        );
+    }
+
+    #[test]
+    fn structured_cause_cannot_be_steered_by_downstream_stderr_and_surfaces_missing_secrets() {
+        let mut status = PendingStatus {
+            id: "s".into(),
+            needs_auth: false,
+            auth_target: None,
+            cause: ConnectCause::ProcessExited { status: Some(3) },
+            connecting: false,
+            failures: 2,
+            last_error: "child stderr mentioned vault keychain HTTP 401".into(),
+            retry_in: Some(Duration::from_secs(4)),
+        };
+        assert!(
+            status
+                .describe()
+                .contains("the server process exited (status 3)"),
+            "{}",
+            status.describe()
+        );
+        assert!(
+            !status.describe().contains("stored credentials"),
+            "stderr prose must not hijack structured cause: {}",
+            status.describe()
+        );
+        assert!(!status.describe_compact().contains("Toolport log"));
+
+        status.needs_auth = true;
+        status.auth_target = Some(AuthTarget::ServiceCredential);
+        status.cause = ConnectCause::MissingSecrets {
+            keys: vec!["GITHUB_TOKEN".into()],
+        };
+        status.retry_in = None;
+        let desc = status.describe();
+        assert!(desc.contains("service API credential required"), "{desc}");
+        assert!(desc.contains("GITHUB_TOKEN"), "{desc}");
+
+        status.needs_auth = false;
+        status.auth_target = None;
+        status.cause = ConnectCause::VaultUnavailable;
+        assert!(status.describe().contains("unlock your OS keychain"));
+
+        // Missing-secret key names are sanitized and capped.
+        let capped = ConnectCause::MissingSecrets {
+            keys: vec![
+                "KEY_1".into(),
+                "KEY_2".into(),
+                "KEY_3".into(),
+                "KEY_4".into(),
+                "KEY_5".into(),
+                "KEY_6".into(),
+                "BAD\nKEY!".into(),
+            ],
+        }
+        .summary()
+        .unwrap();
+        assert!(
+            capped.contains("KEY_1, KEY_2, KEY_3, KEY_4, KEY_5, ..."),
+            "{capped}"
+        );
+        assert!(!capped.contains("KEY_6"), "{capped}");
+        assert!(!capped.contains('\n'), "{capped}");
+    }
+
+    #[test]
+    fn classifiers_ignore_stderr_tails_and_response_bodies() {
+        // Stdio classifier inspects only line 1 and never turns stderr text into SpawnFailed
+        // or a fake exit code.
+        assert_eq!(
+            ConnectCause::from_stdio_error(
+                "downstream server exited (status 2)\nstderr: failed to spawn helper status 99"
+            ),
+            ConnectCause::ProcessExited { status: Some(2) }
+        );
+        assert_eq!(
+            ConnectCause::from_stdio_error(
+                "downstream server exited\nstderr: failed to spawn child (status 7)"
+            ),
+            ConnectCause::ProcessExited { status: None }
+        );
+        assert_eq!(
+            ConnectCause::from_stdio_error("downstream server timed out\nstderr: vault locked"),
+            ConnectCause::TimedOut
+        );
+
+        // Remote classifier checks HTTP status before transport keywords and only matches
+        // Toolport's own vault-read prefix, not body prose.
+        assert_eq!(
+            ConnectCause::from_remote_error("HTTP 503: upstream vault keychain dns tls error"),
+            ConnectCause::HttpStatus { status: 503 }
+        );
+        assert_eq!(
+            ConnectCause::from_remote_error("server said vault unavailable"),
+            ConnectCause::Unknown
+        );
+        assert_eq!(
+            ConnectCause::from_remote_error(
+                "could not read the vaulted OAuth token: keychain locked"
+            ),
+            ConnectCause::VaultUnavailable
         );
     }
 
