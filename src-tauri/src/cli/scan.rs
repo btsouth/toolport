@@ -1077,7 +1077,7 @@ pub fn render(report: &ScanReport, style: &Style, all: bool) -> String {
             out.push_str(&format!(
                 "  {}\n",
                 style.hint(&format!(
-                    "{} skips agent servers with custom headers or non-bearer Authorization: replace each literal value with an env var reference in the agent config",
+                    "{} skips agent servers Toolport can't import (such as custom headers or non-bearer Authorization): replace each literal credential with an env var reference in the agent config",
                     style.cmd("toolport fix")
                 ))
             ));
@@ -1677,7 +1677,7 @@ pub(crate) mod tests {
         let unfixable_text = render(&unfixable_report, &Style::plain(), false);
         assert!(!unfixable_text.contains("moves them into your OS keychain"));
         assert!(!unfixable_text.contains("removes the agents' copies"));
-        assert!(unfixable_text.contains("skips agent servers with custom headers"));
+        assert!(unfixable_text.contains("skips agent servers Toolport can't import"));
         assert!(
             !unfixable_report
                 .next_steps

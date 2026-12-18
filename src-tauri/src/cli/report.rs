@@ -247,7 +247,7 @@ pub fn render(scan: &ScanReport, usage: &UsageReport, generated: &str) -> String
             .iter()
             .any(|s| s.source == "agent" && !s.fixable)
         {
-            h.push_str(" <code>toolport fix</code> skips agent servers with custom headers or non-bearer Authorization: replace each literal value with an env var reference.");
+            h.push_str(" <code>toolport fix</code> skips agent servers Toolport can't import (such as custom headers or non-bearer Authorization): replace each literal credential with an env var reference.");
         }
         if scan.secrets.iter().any(|s| s.source == "project") {
             h.push_str(" It doesn't edit project files: replace each value with an env var reference (<code>toolport init</code> writes a secret-free toolport.toml), and rotate the key if the file was ever committed.");

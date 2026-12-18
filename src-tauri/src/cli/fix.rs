@@ -404,7 +404,9 @@ fn render_plan(r: &FixReport, style: &Style, connect: bool) -> String {
         } else if !any_migratable {
             out.push_str(&format!(
                 "  {}\n",
-                style.hint("Replace literal values in skipped servers with env var references in the agent config.")
+                style.hint(
+                    "Replace literal credentials in skipped servers with env var references in the agent config."
+                )
             ));
         }
     }
@@ -421,8 +423,8 @@ pub fn command(ctx: &Ctx, args: &Args) -> Result<i32, CliError> {
         return Err(CliError::new(format!("couldn't read skills: {e}")));
     }
     let mut report = plan(&snapshot, only, dry_run);
-    let actionable = !report.planned.is_empty()
-        || report.vault_plans.iter().any(VaultPlan::has_migratable);
+    let actionable =
+        !report.planned.is_empty() || report.vault_plans.iter().any(VaultPlan::has_migratable);
     if dry_run || !actionable {
         if ctx.json {
             ctx.emit_json(&report)?;
@@ -580,10 +582,9 @@ fn apply_vault_plans(report: &mut FixReport, connect: bool) {
                         report.notes.push(format!("{}: {warning}", s.client_name));
                     }
                     if o.moved.is_empty() {
-                        report.applied.push(format!(
-                            "{}: connected the gateway",
-                            s.client_name
-                        ));
+                        report
+                            .applied
+                            .push(format!("{}: connected the gateway", s.client_name));
                     } else {
                         report.applied.push(format!(
                             "{}: moved {} into Toolport and connected the gateway",
@@ -753,10 +754,7 @@ mod tests {
 
     #[test]
     fn unfixable_servers_are_skipped_without_connecting_or_name_prefix_collisions() {
-        let dir = std::env::temp_dir().join(format!(
-            "toolport-fix-test-{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("toolport-fix-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let config_path = dir.join("mcp.json");
