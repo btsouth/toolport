@@ -239,8 +239,15 @@ pub fn render(scan: &ScanReport, usage: &UsageReport, generated: &str) -> String
             ));
         }
         h.push_str("</table><p class=dim>Values are never shown.");
-        if scan.secrets.iter().any(|s| s.source == "agent") {
+        if scan.secrets.iter().any(|s| s.fixable) {
             h.push_str(" <code>toolport fix --only secrets</code> moves agent copies into the OS keychain.");
+        }
+        if scan
+            .secrets
+            .iter()
+            .any(|s| s.source == "agent" && !s.fixable)
+        {
+            h.push_str(" <code>toolport fix</code> skips agent servers with custom headers or non-bearer Authorization: replace each literal value with an env var reference.");
         }
         if scan.secrets.iter().any(|s| s.source == "project") {
             h.push_str(" It doesn't edit project files: replace each value with an env var reference (<code>toolport init</code> writes a secret-free toolport.toml), and rotate the key if the file was ever committed.");
@@ -392,6 +399,7 @@ mod tests {
                 setting: "TOKEN".into(),
                 in_toolport: false,
                 source: "agent",
+                fixable: true,
             }],
             drift: Vec::new(),
             skills: Default::default(),
@@ -426,6 +434,7 @@ mod tests {
         ));
         assert!(!html.contains("edit project files"));
         scan.secrets[0].source = "project";
+        scan.secrets[0].fixable = false;
         let html = render(&scan, &usage, "2026-11-24");
         assert!(!html.contains("OS keychain"));
         assert!(html.contains("doesn't edit project files"));

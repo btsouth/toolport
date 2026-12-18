@@ -58,9 +58,13 @@ pub struct SecretFinding {
     /// copy is left: connecting the agent to the gateway removes it. Always false for a
     /// project file, which connecting an agent doesn't change.
     pub in_toolport: bool,
-    /// `agent` (an agent's own config, which `fix --only secrets` can vault) or `project`
-    /// (an MCP file in the project folder, such as `.mcp.json`, which `fix` never edits).
+    /// `agent` (an agent's own config) or `project` (an MCP file in the project folder,
+    /// such as `.mcp.json`, which `fix` never edits).
     pub source: &'static str,
+    /// True when `toolport fix --only secrets` can vault this server (an agent config server
+    /// accepted by Toolport's import). False for project files and for agent servers that
+    /// Toolport's import refuses (such as custom HTTP headers or non-bearer Authorization).
+    pub fixable: bool,
 }
 
 /// The project MCP files a scan checks, with the key that holds their servers.
@@ -438,8 +442,19 @@ pub fn server_secrets(
         setting: String::new(),
         in_toolport: false,
         source: "agent",
+        fixable: true,
     };
     credentials_in(&base, server, definition)
+}
+
+/// True when the raw definition carries any HTTP header map that `Import::prepare` may reject.
+fn has_header_fields(definition: Option<&serde_json::Value>) -> bool {
+    let Some(obj) = definition.and_then(|d| d.as_object()) else {
+        return false;
+    };
+    ["headers", "http_headers", "env_http_headers"]
+        .iter()
+        .any(|field| obj.get(*field).is_some())
 }
 
 /// The string-valued HTTP headers in a server definition.
@@ -485,18 +500,26 @@ fn credentials_in(
     let entry = crate::registry_controller::server_from_detected(server, &base.client_id);
     let import = match crate::import_credentials::Import::prepare(entry, definition) {
         Ok(import) => import,
-        Err(_) if base.source == "project" && headers(definition).next().is_some() => {
-            // An import refuses custom headers and non-bearer schemes, which must not hide a
-            // literal credential in a project file. Check the headers by the scan's value
-            // rules and the rest of the server without them.
+        Err(_) if has_header_fields(definition) => {
+            // An import refuses custom headers, `env_http_headers` and non-bearer schemes,
+            // which must not hide a literal credential in either a project file or an agent
+            // config. Check literal headers by the scan's value rules and the rest of the
+            // server without the header maps. Every finding from this server is marked
+            // non-fixable because Toolport's import refuses the whole server.
+            let unfixable = SecretFinding {
+                fixable: false,
+                ..base.clone()
+            };
             let mut stripped = definition.cloned().unwrap_or_default();
             if let Some(obj) = stripped.as_object_mut() {
                 obj.remove("headers");
                 obj.remove("http_headers");
+                obj.remove("env_http_headers");
             }
-            let mut out: BTreeSet<SecretFinding> = credentials_in(base, server, Some(&stripped))
-                .into_iter()
-                .collect();
+            let mut out: BTreeSet<SecretFinding> =
+                credentials_in(&unfixable, server, Some(&stripped))
+                    .into_iter()
+                    .collect();
             for (key, value) in headers(definition) {
                 if crate::import_credentials::provided(header_credential(key, value))
                     && !is_reference(value)
@@ -507,7 +530,11 @@ fn credentials_in(
                     } else {
                         key.clone()
                     };
-                    out.insert(finding("header", setting));
+                    out.insert(SecretFinding {
+                        kind: "header",
+                        setting,
+                        ..unfixable.clone()
+                    });
                 }
             }
             return out.into_iter().collect();
@@ -518,7 +545,12 @@ fn credentials_in(
                 .as_deref()
                 .is_some_and(crate::registry::arg_looks_secret)
             {
-                vec![finding("command", "command".into())]
+                vec![SecretFinding {
+                    kind: "command",
+                    setting: "command".into(),
+                    fixable: false,
+                    ..base.clone()
+                }]
             } else {
                 Vec::new()
             };
@@ -584,7 +616,7 @@ pub fn secret_findings(snapshot: &Snapshot) -> Vec<SecretFinding> {
                 server_secrets(client, server, definition.as_ref())
                     .into_iter()
                     .map(|f| SecretFinding {
-                        in_toolport: held,
+                        in_toolport: f.fixable && held,
                         ..f
                     }),
             );
@@ -633,6 +665,7 @@ pub fn project_secret_findings(snapshot: &Snapshot, project: &Path) -> Vec<Secre
                 setting: String::new(),
                 in_toolport: false,
                 source: "project",
+                fixable: false,
             };
             out.extend(credentials_in(&base, &server, Some(&definition)));
         }
@@ -869,7 +902,7 @@ fn read_capped(path: &Path) -> Option<String> {
 fn next_steps(report: &ScanReport) -> Vec<String> {
     let mut steps = Vec::new();
     let fixable = report.skills.issues.iter().filter(|i| i.fixable).count();
-    if report.secrets.iter().any(|s| s.source == "agent") || fixable > 0 {
+    if report.secrets.iter().any(|s| s.fixable) || fixable > 0 {
         steps.push("Run 'toolport fix --dry-run' to preview safe fixes".into());
     }
     if report.drift.iter().any(|d| d.kind == "duplicate")
@@ -1018,11 +1051,7 @@ pub fn render(report: &ScanReport, style: &Style, all: bool) -> String {
             ],
             2,
         ));
-        if report
-            .secrets
-            .iter()
-            .any(|s| s.source == "agent" && !s.in_toolport)
-        {
+        if report.secrets.iter().any(|s| s.fixable && !s.in_toolport) {
             out.push_str(&format!(
                 "  {}\n",
                 style.hint(&format!(
@@ -1031,12 +1060,25 @@ pub fn render(report: &ScanReport, style: &Style, all: bool) -> String {
                 ))
             ));
         }
-        if report.secrets.iter().any(|s| s.in_toolport) {
+        if report.secrets.iter().any(|s| s.fixable && s.in_toolport) {
             out.push_str(&format!(
                 "  {}\n",
                 style.hint(&format!(
                     "Toolport already holds the ones marked in Toolport; {} removes the agents' copies (needs the Toolport app or toolport-gateway)",
                     style.cmd("toolport fix --only secrets --connect")
+                ))
+            ));
+        }
+        if report
+            .secrets
+            .iter()
+            .any(|s| s.source == "agent" && !s.fixable)
+        {
+            out.push_str(&format!(
+                "  {}\n",
+                style.hint(&format!(
+                    "{} skips agent servers with custom headers or non-bearer Authorization: replace each literal value with an env var reference in the agent config",
+                    style.cmd("toolport fix")
                 ))
             ));
         }
@@ -1613,14 +1655,56 @@ pub(crate) mod tests {
         assert!(text.contains("moves them into your OS keychain"));
         assert!(!text.contains("doesn't edit project files"));
 
-        // Agent configs keep the import's rules: a server it can't import (custom
-        // headers) isn't listed, since `fix --only secrets` couldn't move it.
+        // Agent servers that Toolport's import refuses (custom headers, non-bearer
+        // Authorization, or env_http_headers) are still reported as plaintext secrets,
+        // marked non-fixable so hints don't promise `toolport fix` can move them.
         let mut remote = server("api", "", &[], &["Authorization", "X-Team"]);
         remote.command = None;
         remote.transport = "http".into();
         remote.url = Some("https://a.example/mcp".into());
-        let def = serde_json::json!({"url": remote.url, "headers": {"Authorization": BEARER, "X-Team": "eng"}});
-        assert!(server_secrets(&c, &remote, Some(&def)).is_empty());
+        let def = serde_json::json!({
+            "url": remote.url,
+            "headers": {"Authorization": BEARER, "X-API-Key": TOKEN, "X-Team": "eng"}
+        });
+        let unfixable = server_secrets(&c, &remote, Some(&def));
+        let settings: Vec<&str> = unfixable.iter().map(|f| f.setting.as_str()).collect();
+        assert_eq!(settings, vec!["Authorization", "X-API-Key"]);
+        assert!(unfixable.iter().all(|f| f.source == "agent" && !f.fixable));
+
+        let mut unfixable_report = collect(&empty_snapshot(), None, false);
+        unfixable_report.secrets = unfixable;
+        unfixable_report.next_steps = next_steps(&unfixable_report);
+        let unfixable_text = render(&unfixable_report, &Style::plain(), false);
+        assert!(!unfixable_text.contains("moves them into your OS keychain"));
+        assert!(!unfixable_text.contains("removes the agents' copies"));
+        assert!(unfixable_text.contains("skips agent servers with custom headers"));
+        assert!(
+            !unfixable_report
+                .next_steps
+                .iter()
+                .any(|s| s.contains("fix --dry-run")),
+            "next_steps should not offer fix when every finding is non-fixable: {:?}",
+            unfixable_report.next_steps
+        );
+
+        // Codex `env_http_headers` also causes Import::prepare to fail; stripping it
+        // reveals literal URL or env secrets on that server, still marked non-fixable.
+        let mut codex_remote = server("codex-api", "", &[], &["API_TOKEN"]);
+        codex_remote.command = None;
+        codex_remote.transport = "http".into();
+        codex_remote.url = Some(format!("https://a.example/mcp?api_key={TOKEN}"));
+        let codex_def = serde_json::json!({
+            "url": codex_remote.url,
+            "env_http_headers": {"X-Api-Key": "API_KEY"},
+            "env": {"API_TOKEN": TOKEN}
+        });
+        let codex_found = server_secrets(&c, &codex_remote, Some(&codex_def));
+        assert!(
+            codex_found.iter().any(|f| f.kind == "url"),
+            "URL secret must be found even when env_http_headers is set: {codex_found:?}"
+        );
+        assert!(codex_found.iter().all(|f| !f.fixable));
+
         assert!(report
             .next_steps
             .iter()

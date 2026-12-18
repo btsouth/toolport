@@ -42,12 +42,14 @@ Checks every agent on this machine and prints one screen:
   each has, whether it is connected to the Toolport gateway, and configs that can't be
   read.
 - **Plaintext secrets on disk**: the agent, file, server and setting name of every
-  credential stored in plain text: env vars, the `Authorization` header, secrets in a
-  URL, and secret arguments. Values are never printed. References such as
-  `${GITHUB_TOKEN}` or `{env:X}` are not counted. The project folder's `.mcp.json`,
-  `.cursor/mcp.json` and `.vscode/mcp.json` are checked the same way. `toolport fix`
-  doesn't edit those files, so replace the value with an env var reference there and
-  rotate the key if the file was ever committed.
+  credential stored in plain text: env vars, `Authorization` and custom HTTP headers,
+  secrets in a URL, and secret arguments. Values are never printed. References such as
+  `${GITHUB_TOKEN}` or `{env:X}` are not counted. Servers with custom headers or
+  non-bearer `Authorization` are flagged, and `toolport fix` skips them so you can
+  replace those literal values with env var references in the agent config. The project
+  folder's `.mcp.json`, `.cursor/mcp.json` and `.vscode/mcp.json` are checked the same
+  way. `toolport fix` doesn't edit those files, so replace the value with an env var
+  reference there and rotate the key if the file was ever committed.
 - **MCP drift**: servers configured separately in several agents (duplicates), and
   servers with the same name but a different command, arguments or URL (conflicts).
 - **Skills and rules**: broken skill links, Codex entries that turn off a missing skill,

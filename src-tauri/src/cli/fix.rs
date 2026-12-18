@@ -63,9 +63,29 @@ pub struct VaultPlan {
     /// Servers already in Toolport: vaulted earlier, only the agent still has a copy.
     pub already_in_toolport: Vec<String>,
     pub unsupported: Vec<String>,
+    /// Server names that `fix` skips (either refused by scan or by import review).
+    #[serde(skip)]
+    unsupported_servers: BTreeSet<String>,
     /// Whether scan found each of `servers` in Toolport already.
     #[serde(skip)]
     held: Vec<bool>,
+}
+
+impl VaultPlan {
+    /// Servers in this client that `fix` can actually import or migrate.
+    fn migratable_names(&self) -> Vec<String> {
+        self.servers
+            .iter()
+            .filter(|n| !self.unsupported_servers.contains(n.as_str()))
+            .cloned()
+            .collect()
+    }
+
+    fn has_migratable(&self) -> bool {
+        self.servers
+            .iter()
+            .any(|n| !self.unsupported_servers.contains(n.as_str()))
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Default)]
@@ -138,13 +158,22 @@ fn plan_skills(snapshot: &Snapshot, only: Only) -> Vec<PlannedFix> {
 /// Toolport already holds and the ones it can't import here. A server the review can't
 /// see is only "already in Toolport" when Toolport holds it; a plugin's server or a
 /// failed preview is reported as not importable instead.
-fn review(client_id: &str, servers: &[(String, bool)]) -> (Vec<String>, Vec<String>, Vec<String>) {
+fn review(
+    client_id: &str,
+    servers: &[(String, bool)],
+) -> (Vec<String>, Vec<String>, Vec<(String, String)>) {
     let (mut keys, mut already, mut unsupported) = (Vec::new(), Vec::new(), Vec::new());
+    if servers.is_empty() {
+        return (keys, already, unsupported);
+    }
     let candidates = match crate::registry_controller::preview_client_imports_for(client_id) {
         Ok(c) => c,
         Err(e) => {
             for (server, _) in servers {
-                unsupported.push(format!("{server}: couldn't review its config ({e})"));
+                unsupported.push((
+                    server.clone(),
+                    format!("{server}: couldn't review its config ({e})"),
+                ));
             }
             return (keys, already, unsupported);
         }
@@ -155,17 +184,35 @@ fn review(client_id: &str, servers: &[(String, bool)]) -> (Vec<String>, Vec<Stri
         });
         match found {
             Some(c) if c.unsupported.is_none() => keys.push(c.key.clone()),
-            Some(c) => unsupported.push(format!(
-                "{server}: {}",
-                c.unsupported.clone().unwrap_or_default()
+            Some(c) => unsupported.push((
+                server.clone(),
+                format!("{server}: {}", c.unsupported.clone().unwrap_or_default()),
             )),
             None if *held => already.push(server.clone()),
-            None => unsupported.push(format!(
-                "{server}: Toolport can't import this one from here; add it in the app"
+            None => unsupported.push((
+                server.clone(),
+                format!("{server}: Toolport can't import this one from here; add it in the app"),
             )),
         }
     }
     (keys, already, unsupported)
+}
+
+fn unfixable_reason(
+    client: &crate::clients::DetectedClient,
+    server: &crate::clients::McpServer,
+) -> String {
+    let entry = crate::registry_controller::server_from_detected(server, &client.id);
+    let definition = crate::clients::import_definition(client, &server.name)
+        .ok()
+        .flatten();
+    match crate::import_credentials::Import::prepare(entry, definition.as_ref()) {
+        Err(reason) => format!("{}: {reason}", server.name),
+        Ok(_) => format!(
+            "{}: Toolport can't import this server; replace the literal value with an env var reference",
+            server.name
+        ),
+    }
 }
 
 fn plan_vault_plans(snapshot: &Snapshot) -> Vec<VaultPlan> {
@@ -181,21 +228,28 @@ fn plan_vault_plans(snapshot: &Snapshot) -> Vec<VaultPlan> {
         let mut settings = 0usize;
         let mut servers = Vec::new();
         let mut held = Vec::new();
+        let mut review_pairs = Vec::new();
+        let mut unsupported_servers = BTreeSet::new();
+        let mut unsupported = Vec::new();
         for server in client.servers.iter().chain(&client.plugin_servers) {
-            let count = findings
+            let server_findings: Vec<_> = findings
                 .iter()
                 .filter(|f| f.client_id == client_id && f.server == server.name)
-                .count();
-            if count == 0 || servers.contains(&server.name) {
+                .collect();
+            if server_findings.is_empty() || servers.contains(&server.name) {
                 continue;
             }
-            settings += count;
+            settings += server_findings.len();
             servers.push(server.name.clone());
-            held.push(
-                findings
-                    .iter()
-                    .any(|f| f.client_id == client_id && f.server == server.name && f.in_toolport),
-            );
+            let is_fixable = server_findings.iter().all(|f| f.fixable);
+            let is_held = is_fixable && server_findings.iter().any(|f| f.in_toolport);
+            held.push(is_held);
+            if is_fixable {
+                review_pairs.push((server.name.clone(), is_held));
+            } else {
+                unsupported_servers.insert(server.name.clone());
+                unsupported.push(unfixable_reason(client, server));
+            }
         }
         if servers.is_empty() {
             continue;
@@ -207,15 +261,18 @@ fn plan_vault_plans(snapshot: &Snapshot) -> Vec<VaultPlan> {
             servers: servers.clone(),
             keys: Vec::new(),
             already_in_toolport: Vec::new(),
-            unsupported: Vec::new(),
+            unsupported,
+            unsupported_servers,
             client_id: client_id.clone(),
             held: held.clone(),
         };
-        let pairs: Vec<(String, bool)> = servers.iter().cloned().zip(held).collect();
-        let (keys, already, unsupported) = review(&client_id, &pairs);
+        let (keys, already, review_unsupported) = review(&client_id, &review_pairs);
         plan.keys = keys;
         plan.already_in_toolport = already;
-        plan.unsupported = unsupported;
+        for (name, reason) in review_unsupported {
+            plan.unsupported_servers.insert(name);
+            plan.unsupported.push(reason);
+        }
         plans.push(plan);
     }
     plans
@@ -282,17 +339,11 @@ fn render_plan(r: &FixReport, style: &Style, connect: bool) -> String {
                 style.bold(&s.client_name),
                 style.dim(&s.config_path)
             ));
+            let migratable = s.migratable_names();
             if !s.keys.is_empty() {
-                let names: Vec<&String> = s
-                    .servers
+                let names: Vec<&String> = migratable
                     .iter()
-                    .filter(|n| {
-                        !s.already_in_toolport.contains(n)
-                            && !s
-                                .unsupported
-                                .iter()
-                                .any(|u| u.starts_with(&format!("{n}:")))
-                    })
+                    .filter(|n| !s.already_in_toolport.contains(n))
                     .collect();
                 out.push_str(&format!(
                     "      move {} into Toolport, credentials into your OS keychain\n",
@@ -316,14 +367,22 @@ fn render_plan(r: &FixReport, style: &Style, connect: bool) -> String {
                     style.dim(u)
                 ));
             }
-            if connect && r.gateway_available {
-                out.push_str(&format!(
-                    "      then connect {} to the Toolport gateway and remove the plaintext copies (backup kept)\n",
-                    s.client_name
-                ));
+            if connect && r.gateway_available && !migratable.is_empty() {
+                if s.unsupported_servers.is_empty() {
+                    out.push_str(&format!(
+                        "      then connect {} to the Toolport gateway and remove the plaintext copies (backup kept)\n",
+                        s.client_name
+                    ));
+                } else {
+                    out.push_str(&format!(
+                        "      then connect {} to the Toolport gateway and remove the moved plaintext copies (backup kept; skipped servers keep their copies)\n",
+                        s.client_name
+                    ));
+                }
             }
         }
-        if !connect {
+        let any_migratable = r.vault_plans.iter().any(VaultPlan::has_migratable);
+        if any_migratable && !connect {
             out.push_str(&format!(
                 "  {}\n",
                 style.dim("Agent configs are left as they are, so the plaintext copies stay until the agent is connected.")
@@ -336,11 +395,16 @@ fn render_plan(r: &FixReport, style: &Style, connect: bool) -> String {
                     "install the Toolport app or toolport-gateway, then add --connect to rewire the agents".into()
                 })
             ));
-        } else if !r.gateway_available {
+        } else if any_migratable && !r.gateway_available {
             out.push_str(&format!(
                 "  {} {}\n",
                 style.mark(Severity::Warn),
                 "No Toolport gateway is installed, so agents can't be connected yet. Install the Toolport app or toolport-gateway first."
+            ));
+        } else if !any_migratable {
+            out.push_str(&format!(
+                "  {}\n",
+                style.hint("Replace literal values in skipped servers with env var references in the agent config.")
             ));
         }
     }
@@ -357,13 +421,14 @@ pub fn command(ctx: &Ctx, args: &Args) -> Result<i32, CliError> {
         return Err(CliError::new(format!("couldn't read skills: {e}")));
     }
     let mut report = plan(&snapshot, only, dry_run);
-    let nothing = report.planned.is_empty() && report.vault_plans.is_empty();
-    if dry_run || nothing {
+    let actionable = !report.planned.is_empty()
+        || report.vault_plans.iter().any(VaultPlan::has_migratable);
+    if dry_run || !actionable {
         if ctx.json {
             ctx.emit_json(&report)?;
         } else {
             let mut text = render_plan(&report, &ctx.style, connect);
-            if dry_run && !nothing {
+            if dry_run && actionable {
                 text.push_str(&format!(
                     "\n  {}\n",
                     ctx.style.hint(&format!(
@@ -488,17 +553,17 @@ fn apply_skills(
 fn apply_vault_plans(report: &mut FixReport, connect: bool) {
     let mut imported: BTreeSet<String> = BTreeSet::new();
     for s in report.vault_plans.clone() {
+        let names = s.migratable_names();
+        if names.is_empty() {
+            if !s.unsupported.is_empty() {
+                report.notes.push(format!(
+                    "{}: skipped unsupported servers; replace literal values with env var references in {}",
+                    s.client_name, s.config_path
+                ));
+            }
+            continue;
+        }
         if connect && report.gateway_available {
-            let names: Vec<String> = s
-                .servers
-                .iter()
-                .filter(|n| {
-                    !s.unsupported
-                        .iter()
-                        .any(|u| u.starts_with(&format!("{n}:")))
-                })
-                .cloned()
-                .collect();
             let outcome =
                 crate::registry_controller::preview_client_setup(&s.client_id).and_then(|review| {
                     crate::registry_controller::migrate_client_reviewed(
@@ -510,15 +575,23 @@ fn apply_vault_plans(report: &mut FixReport, connect: bool) {
                     )
                 });
             match outcome {
-                Ok(o) => report.applied.push(format!(
-                    "{}: moved {} into Toolport and connected the gateway",
-                    s.client_name,
-                    if o.moved.is_empty() {
-                        names.join(", ")
-                    } else {
-                        o.moved.join(", ")
+                Ok(o) => {
+                    for warning in o.result.outcome.warnings {
+                        report.notes.push(format!("{}: {warning}", s.client_name));
                     }
-                )),
+                    if o.moved.is_empty() {
+                        report.applied.push(format!(
+                            "{}: connected the gateway",
+                            s.client_name
+                        ));
+                    } else {
+                        report.applied.push(format!(
+                            "{}: moved {} into Toolport and connected the gateway",
+                            s.client_name,
+                            o.moved.join(", ")
+                        ));
+                    }
+                }
                 Err(e) => report.failed.push(format!("{}: {e}", s.client_name)),
             }
             continue;
@@ -528,6 +601,7 @@ fn apply_vault_plans(report: &mut FixReport, connect: bool) {
             .servers
             .iter()
             .zip(&s.held)
+            .filter(|(n, _)| !s.unsupported_servers.contains(n.as_str()))
             .map(|(n, held)| (n.clone(), *held || imported.contains(&n.to_lowercase())))
             .collect();
         let (keys, already, _) = review(&s.client_id, &pairs);
@@ -675,5 +749,103 @@ mod tests {
             report.failed,
             vec!["broken-links title: Couldn't find your home folder"]
         );
+    }
+
+    #[test]
+    fn unfixable_servers_are_skipped_without_connecting_or_name_prefix_collisions() {
+        let dir = std::env::temp_dir().join(format!(
+            "toolport-fix-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let config_path = dir.join("mcp.json");
+        std::fs::write(
+            &config_path,
+            r#"{
+              "mcpServers": {
+                "api": {
+                  "url": "https://a.example/mcp",
+                  "headers": {
+                    "Authorization": "Bearer lin_api_fixtestsecret0987654321",
+                    "X-Team": "eng"
+                  }
+                }
+              }
+            }"#,
+        )
+        .unwrap();
+
+        let mut client = crate::cli::scan::tests::client(
+            "cursor",
+            vec![crate::clients::McpServer {
+                name: "api".into(),
+                transport: "http".into(),
+                command: None,
+                args: Vec::new(),
+                env_keys: vec!["Authorization".into(), "X-Team".into()],
+                url: Some("https://a.example/mcp".into()),
+            }],
+        );
+        client.config_path = config_path.to_string_lossy().into_owned();
+        // Even if Toolport already holds a server with the same name and host,
+        // an unfixable custom-header server must stay in unsupported, never migratable.
+        let snapshot = Snapshot {
+            clients: vec![client],
+            toolport: vec![("api".into(), "https://a.example".into(), Vec::new())],
+            inventory: None,
+            inventory_error: None,
+        };
+        let plans = plan_vault_plans(&snapshot);
+        assert_eq!(plans.len(), 1);
+        assert!(plans[0].keys.is_empty());
+        assert!(plans[0].already_in_toolport.is_empty());
+        assert_eq!(plans[0].unsupported.len(), 1);
+        assert!(plans[0].migratable_names().is_empty());
+        assert!(!plans[0].has_migratable());
+
+        let report = FixReport {
+            dry_run: true,
+            vault_plans: plans,
+            gateway_available: true,
+            ..Default::default()
+        };
+        let text = render_plan(&report, &Style::plain(), true);
+        assert!(text.contains("skip"), "{text}");
+        assert!(
+            !text.contains("then connect"),
+            "must not promise connecting when every server is skipped: {text}"
+        );
+        assert!(text.contains("env var references"), "{text}");
+
+        // Server `a` must not collide with an unsupported server named `a:b`, and a
+        // mixed client with `--connect` must note that skipped servers keep their copies.
+        let mixed = VaultPlan {
+            client_id: "cursor".into(),
+            client_name: "Cursor".into(),
+            config_path: "~/.cursor/mcp.json".into(),
+            servers: vec!["a".into(), "a:b".into()],
+            settings: 2,
+            keys: vec!["key-a".into()],
+            already_in_toolport: Vec::new(),
+            unsupported: vec!["a:b: custom headers not supported".into()],
+            unsupported_servers: BTreeSet::from(["a:b".into()]),
+            held: vec![false, false],
+        };
+        assert_eq!(mixed.migratable_names(), vec!["a".to_string()]);
+        let mixed_report = FixReport {
+            dry_run: true,
+            vault_plans: vec![mixed],
+            gateway_available: true,
+            ..Default::default()
+        };
+        let mixed_text = render_plan(&mixed_report, &Style::plain(), true);
+        assert!(mixed_text.contains("move a into Toolport"), "{mixed_text}");
+        assert!(
+            mixed_text.contains("skipped servers keep their copies"),
+            "{mixed_text}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
