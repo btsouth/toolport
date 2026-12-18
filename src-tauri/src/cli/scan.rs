@@ -1701,7 +1701,7 @@ pub(crate) mod tests {
         let codex_found = server_secrets(&c, &codex_remote, Some(&codex_def));
         assert!(
             codex_found.iter().any(|f| f.kind == "url"),
-            "URL secret must be found even when env_http_headers is set: {codex_found:?}"
+            "URL secret must be found even when env_http_headers is set"
         );
         assert!(codex_found.iter().all(|f| !f.fixable));
 
