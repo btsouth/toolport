@@ -5239,10 +5239,12 @@ pub fn set_auth_token_with(
     bump_generation: impl FnOnce() -> Result<(), String>,
 ) -> Result<(), String> {
     let _mutation = acquire_auth_lock(server_id)?;
-    crate::remote::clear_oauth_state(server_id)
-        .map_err(|error| could_not_clear_sign_in_state(&error))?;
-    crate::secrets::set_secret(server_id, crate::secrets::HTTP_AUTH_KEY, token)
-        .map_err(|error| could_not_store_token(&error))?;
+    crate::remote::replace_oauth_state_with_token(server_id, token).map_err(
+        |error| match error {
+            crate::remote::CredentialStoreError::State(e) => could_not_clear_sign_in_state(&e),
+            crate::remote::CredentialStoreError::Token(e) => could_not_store_token(&e),
+        },
+    )?;
     bump_generation().map_err(|error| stored_token_but_reload_failed(&error))
 }
 
