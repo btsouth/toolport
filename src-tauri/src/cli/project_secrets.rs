@@ -463,7 +463,7 @@ fn write_preserving_mode(path: &Path, contents: &str) -> Result<(), String> {
 }
 
 /// Plan opt-in rewrites for every project MCP file under `project`.
-pub fn plan_project_secrets(snapshot: &Snapshot, project: &Path) -> Vec<ProjectSecretPlan> {
+pub fn plan_project_rewrites(snapshot: &Snapshot, project: &Path) -> Vec<ProjectSecretPlan> {
     // Match `scan::project_secret_findings`: ignore marker-required generic home clients
     // (such as Visual Studio's `%USERPROFILE%\.mcp.json`) so they never hide project files.
     let agent_files: BTreeSet<_> = snapshot
@@ -903,7 +903,7 @@ fn project_backup_dir(data_dir: &Path) -> PathBuf {
 ///
 /// Returns `(applied, notes, failed)`. Held files (such as `.cursor/mcp.json` in v1) are
 /// returned in `notes`, not `failed`, so they do not trigger a non-zero exit code.
-pub fn apply_project_secret_plans(
+pub fn apply_project_rewrites(
     plans: &[ProjectSecretPlan],
     data_dir: &Path,
     interactive: bool,
@@ -1200,7 +1200,7 @@ mod tests {
             let cursor_original = r#"{"mcpServers":{"c":{"command":"npx","env":{"API_TOKEN":"lin_api_cursorheld1234567890"}}}}"#;
             std::fs::write(cursor_dir.join("mcp.json"), cursor_original).unwrap();
 
-            let plans = plan_project_secrets(&empty_snapshot(), &project);
+            let plans = plan_project_rewrites(&empty_snapshot(), &project);
             assert_eq!(plans.len(), 3);
 
             let claude_plan = plans
@@ -1235,7 +1235,7 @@ mod tests {
             assert!(cursor_plan.held.is_some());
             assert!(cursor_plan.refused.is_none());
 
-            let (applied, notes, failed) = apply_project_secret_plans(&plans, &data_dir, false);
+            let (applied, notes, failed) = apply_project_rewrites(&plans, &data_dir, false);
             assert_eq!(applied.len(), 2);
             assert_eq!(notes.len(), 1); // Cursor held note
             assert!(failed.is_empty(), "held Cursor must not fail: {failed:?}");
@@ -1375,7 +1375,7 @@ mod tests {
         )
         .unwrap();
 
-        let plans = plan_project_secrets(&empty_snapshot(), &project);
+        let plans = plan_project_rewrites(&empty_snapshot(), &project);
         let claude = plans
             .iter()
             .find(|p| p.relative_path == ".mcp.json")
@@ -1437,7 +1437,7 @@ mod tests {
                 r#"{"mcpServers":{"a":{"command":"x","env":{"API_KEY":"lin_api_dup12345678901234","API_KEY":"lin_api_dup22345678901234"}}}}"#,
             )
             .unwrap();
-            let plans = plan_project_secrets(&empty_snapshot(), &dup_proj);
+            let plans = plan_project_rewrites(&empty_snapshot(), &dup_proj);
             assert!(plans[0]
                 .refused
                 .as_deref()
@@ -1451,7 +1451,7 @@ mod tests {
                 "{ mcpServers: { a: { command: 'x', env: { API_KEY: 'lin_api_json5secret1234567890' } } } }",
             )
             .unwrap();
-            let plans = plan_project_secrets(&empty_snapshot(), &j5_proj);
+            let plans = plan_project_rewrites(&empty_snapshot(), &j5_proj);
             assert!(plans[0]
                 .refused
                 .as_deref()
@@ -1465,7 +1465,7 @@ mod tests {
             let original = r#"{"mcpServers":{"a":{"command":"x","env":{"API_KEY":"lin_api_racesecret1234567890"}}}}"#;
             let concurrent_edit = r#"{"mcpServers":{"a":{"command":"y","env":{"API_KEY":"lin_api_racesecret1234567890"}}}}"#;
             std::fs::write(&mcp, original).unwrap();
-            let plans = plan_project_secrets(&empty_snapshot(), &race_proj);
+            let plans = plan_project_rewrites(&empty_snapshot(), &race_proj);
             assert_eq!(plans[0].edits.len(), 1);
             let err = apply_one_plan_with_hook(&plans[0], &data_dir, || {
                 std::fs::write(&mcp, concurrent_edit).unwrap();
@@ -1493,7 +1493,7 @@ mod tests {
                 )
                 .unwrap();
                 std::os::unix::fs::symlink(&outside, link_proj.join(".mcp.json")).unwrap();
-                let plans = plan_project_secrets(&empty_snapshot(), &link_proj);
+                let plans = plan_project_rewrites(&empty_snapshot(), &link_proj);
                 assert!(plans[0]
                     .refused
                     .as_deref()
@@ -1514,8 +1514,8 @@ mod tests {
             let original = r#"{"servers":{"gh":{"command":"npx","env":{"GITHUB_TOKEN":"ghp_guardtest1234567890abcdef123456789"}}}}"#;
             std::fs::write(&vscode_path, original).unwrap();
 
-            let plans = plan_project_secrets(&empty_snapshot(), &project);
-            let (applied, _, failed) = apply_project_secret_plans(&plans, &data_dir, false);
+            let plans = plan_project_rewrites(&empty_snapshot(), &project);
+            let (applied, _, failed) = apply_project_rewrites(&plans, &data_dir, false);
             assert!(failed.is_empty());
             let backup_name = applied[0].backup_name.clone();
             let backup_path = PathBuf::from(&applied[0].backup_path);
@@ -1580,14 +1580,14 @@ mod tests {
             let original = r#"{"mcpServers":{"demo":{"command":"npx","env":{"API_KEY":"lin_api_lockedtest1234567890"}}}}"#;
             std::fs::write(&mcp, original).unwrap();
 
-            let plans = plan_project_secrets(&empty_snapshot(), &project);
+            let plans = plan_project_rewrites(&empty_snapshot(), &project);
             assert_eq!(plans.len(), 1);
             assert_eq!(plans[0].edits.len(), 1);
 
             let mut applied_count = 0;
             let mut failed_count = 0;
             let prompts = crate::secrets::locked_store::write_prompts_during(|| {
-                let (applied, _, failed) = apply_project_secret_plans(&plans, &data_dir, false);
+                let (applied, _, failed) = apply_project_rewrites(&plans, &data_dir, false);
                 applied_count = applied.len();
                 failed_count = failed.len();
             });

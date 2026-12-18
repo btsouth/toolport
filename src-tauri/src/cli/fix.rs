@@ -303,7 +303,7 @@ pub fn plan_with_project(
     };
     let project_secrets = if matches!(only, Only::ProjectSecrets) {
         project
-            .map(|dir| project_secrets::plan_project_secrets(snapshot, dir))
+            .map(|dir| project_secrets::plan_project_rewrites(snapshot, dir))
             .unwrap_or_default()
     } else {
         Vec::new()
@@ -658,7 +658,7 @@ fn apply(report: &mut FixReport, project: Option<&str>, connect: bool, interacti
     if !report.project_secrets.is_empty() {
         match super::data_dir() {
             Ok(data_dir) => {
-                let (done, project_notes, errs) = project_secrets::apply_project_secret_plans(
+                let (done, project_notes, errs) = project_secrets::apply_project_rewrites(
                     &report.project_secrets,
                     &data_dir,
                     interactive_keyring,
@@ -1059,7 +1059,7 @@ mod tests {
             let original = r#"{"mcpServers":{"a":{"command":"npx","env":{"API_KEY":"lin_api_restorecli1234567890"}}}}"#;
             std::fs::write(&mcp, original).unwrap();
 
-            let plans = project_secrets::plan_project_secrets(
+            let plans = project_secrets::plan_project_rewrites(
                 &Snapshot {
                     clients: Vec::new(),
                     inventory: None,
@@ -1069,7 +1069,7 @@ mod tests {
                 &dir,
             );
             let (applied, _, failed) =
-                project_secrets::apply_project_secret_plans(&plans, &data_dir, false);
+                project_secrets::apply_project_rewrites(&plans, &data_dir, false);
             assert!(failed.is_empty());
             let backup_name = applied[0].backup_name.clone();
             let rewritten = std::fs::read_to_string(&mcp).unwrap();
