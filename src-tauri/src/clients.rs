@@ -334,7 +334,7 @@ fn machine_defs(include_detected: bool) -> Vec<ClientDef> {
     for location in locations {
         if let Some(mut def) = defs()
             .into_iter()
-            .find(|def| def.id == location.client_type)
+            .find(|def| def.id == location.client_type && supported_on_current_os(def.id))
         {
             def.location = Some(location);
             definitions.push(def);
@@ -5512,7 +5512,7 @@ fn app_present_for(config_path: &str, config_exists: bool) -> bool {
 /// Clients whose config filename sits directly in the home directory with a generic
 /// name shared by other tools (e.g. `~/.mcp.json` is also Claude Code's project file),
 /// so config existence alone must never count as the app being installed.
-fn requires_install_marker(id: &str) -> bool {
+pub(crate) fn requires_install_marker(id: &str) -> bool {
     id == "visual-studio"
 }
 
@@ -5682,7 +5682,7 @@ fn read_client(def: &ClientDef) -> DetectedClient {
         let app_present = !def.location.as_ref().is_some_and(|row| {
             locations::is_t3_home(row) && !t3code::path_is_safe(&row.config_path)
         }) && app_present_with_override(
-            def.id,
+            def.client_id(),
             &config_path,
             config_exists,
             install_marker.as_deref(),
@@ -6118,13 +6118,13 @@ pub fn client_metadata() -> Vec<DetectedClient> {
                 None
             };
             let app_present = app_present_with_override(
-                def.id,
+                def.client_id(),
                 &config_path,
                 raw_config_exists,
                 install_marker.as_deref(),
             ) && !data_folder_missing(def.id, path.as_deref());
-            let config_exists =
-                raw_config_exists && (!requires_install_marker(def.id) || app_present);
+            let config_exists = raw_config_exists
+                && (def.location.is_some() || !requires_install_marker(def.id) || app_present);
             DetectedClient {
                 id: def.client_id().into(),
                 name: def

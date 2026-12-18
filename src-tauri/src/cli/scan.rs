@@ -608,6 +608,7 @@ pub fn project_secret_findings(snapshot: &Snapshot, project: &Path) -> Vec<Secre
     let agent_files: BTreeSet<_> = snapshot
         .clients
         .iter()
+        .filter(|c| !clients::requires_install_marker(&c.id))
         .filter_map(|c| std::fs::canonicalize(&c.config_path).ok())
         .collect();
     let mut out = BTreeSet::new();
@@ -1696,5 +1697,41 @@ pub(crate) mod tests {
             ..other_args
         };
         assert!(!drift(&other_host)[1].in_toolport);
+    }
+
+    #[test]
+    fn visual_studio_home_mcp_json_does_not_hide_project_mcp_servers_secrets() {
+        let dir = std::env::temp_dir().join(format!(
+            "toolport-vs-project-scan-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mcp = dir.join(".mcp.json");
+        std::fs::write(
+            &mcp,
+            r#"{"mcpServers":{"demo":{"command":"npx","env":{"LINEAR_API_KEY":"lin_api_vsprojsecret0123456789"}}}}"#,
+        )
+        .unwrap();
+
+        let mut vs = client("visual-studio", Vec::new());
+        vs.config_path = mcp.display().to_string();
+        vs.app_present = false;
+        vs.config_exists = false;
+        let snapshot = Snapshot {
+            clients: vec![vs],
+            inventory: None,
+            inventory_error: None,
+            toolport: Vec::new(),
+        };
+        let found = project_secret_findings(&snapshot, &dir);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].server, "demo");
+        assert_eq!(found[0].setting, "LINEAR_API_KEY");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -2458,12 +2458,26 @@ fn visual_studio_presence_requires_marker_not_home_mcp_json() {
     row.app_present = true;
     assert!(row.is_present());
 
+    // A manually added Visual Studio location (`visual-studio@...`) explicitly targets
+    // a user-chosen file and does not require the global install marker.
+    assert!(app_present_with_override(
+        "visual-studio@custom",
+        &config.to_string_lossy(),
+        true,
+        None,
+    ));
+    row.id = "visual-studio@custom".into();
+    row.app_present = false;
+    row.config_exists = true;
+    assert!(row.is_present());
+
     let _ = std::fs::remove_dir_all(&root);
 }
 
 #[cfg(not(windows))]
 #[test]
 fn visual_studio_is_omitted_from_machine_defs_off_windows() {
+    let _fixture = Fixture::new("visual-studio-off-windows");
     assert!(!supported_on_current_os("visual-studio"));
     assert!(machine_defs(true)
         .iter()
@@ -2513,11 +2527,18 @@ fn visual_studio_json_servers_round_trip_keeps_mcp_servers_and_unrelated_keys() 
         json!(entry.command.as_deref().unwrap())
     );
 
+    // A manual edit made while connected survives disconnect.
+    let mut edited: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    edited["servers"]["user-added"] = json!({"type": "stdio", "command": "my-tool"});
+    std::fs::write(&path, serde_json::to_string_pretty(&edited).unwrap()).unwrap();
+
     edit_format(Format::JsonServers, &path, None, false).unwrap();
     let after: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
     assert_eq!(after["unrelated"], json!({"keep": true}));
     assert_eq!(after["mcpServers"]["claude-only"]["command"], json!("npx"));
+    assert_eq!(after["servers"]["user-added"]["command"], json!("my-tool"));
     assert!(after["servers"].get("toolport").is_none());
 
     let _ = std::fs::remove_dir_all(&root);
