@@ -55,6 +55,7 @@ const CLIENT_PATHS: &[(&str, &str, Expect)] = &[
             .join("User")
             .join("mcp.json")
     }),
+    ("visual-studio", "JsonServers", |h, _| h.join(".mcp.json")),
     ("amp", "JsonAmpMcpServers", |h, _| {
         h.join(".config/amp/settings.json")
     }),
@@ -237,6 +238,17 @@ fn every_client_has_a_documented_path_and_format_on_every_os() {
         );
         for platform in Platform::ALL {
             let home = mock_home(platform);
+            if !supported_on(id, platform) {
+                assert!(
+                    resolve_client_config_path(id, &home, platform).is_none(),
+                    "{id} must not resolve on {platform:?}"
+                );
+                assert!(
+                    resolve_client_config_path_env(id, &home, platform, &no_env).is_none(),
+                    "{id} env resolver must not resolve on {platform:?}"
+                );
+                continue;
+            }
             let table = resolve_client_config_path(id, &home, platform)
                 .unwrap_or_else(|| panic!("{id} has no {platform:?} path"));
             let with_env = resolve_client_config_path_env(id, &home, platform, &no_env).unwrap();
@@ -2347,4 +2359,247 @@ fn cortex_code_detects_only_the_active_config_directory() {
     let row = detect();
     assert!(row.app_present);
     assert!(!row.config_exists);
+}
+
+#[test]
+fn visual_studio_install_marker_requires_17_or_18_folder() {
+    let root = std::env::temp_dir().join(format!(
+        "toolport-vs-marker-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    let vs = root.join("Microsoft").join("VisualStudio");
+    std::fs::create_dir_all(&vs).unwrap();
+
+    // Missing or pre-MCP Visual Studio folders (2017 / 2019) and stray files do not count.
+    assert!(visual_studio_install_marker_in(&root).is_none());
+    std::fs::create_dir_all(vs.join("15.0_abc12345")).unwrap();
+    std::fs::create_dir_all(vs.join("16.0_def67890")).unwrap();
+    std::fs::write(vs.join("17.0_notadir"), "stray file").unwrap();
+    assert!(visual_studio_install_marker_in(&root).is_none());
+
+    // Visual Studio 2022 (`17.*`) counts.
+    let vs2022 = vs.join("17.0_a1b2c3d4");
+    std::fs::create_dir_all(&vs2022).unwrap();
+    assert_eq!(visual_studio_install_marker_in(&root), Some(vs2022.clone()));
+
+    // Visual Studio 2026 (`18.*`) also counts when 17.* is absent.
+    std::fs::remove_dir_all(&vs2022).unwrap();
+    let vs2026 = vs.join("18.0_e5f6a7b8");
+    std::fs::create_dir_all(&vs2026).unwrap();
+    assert_eq!(visual_studio_install_marker_in(&root), Some(vs2026));
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn visual_studio_presence_requires_marker_not_home_mcp_json() {
+    let root = std::env::temp_dir().join(format!(
+        "toolport-vs-presence-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let config = root.join(".mcp.json");
+    std::fs::write(&config, r#"{"mcpServers":{}}"#).unwrap();
+    let marker = root.join("17.0_a1b2c3d4");
+
+    // Existing ~/.mcp.json alone must not mark Visual Studio present.
+    assert!(!app_present_with_override(
+        "visual-studio",
+        &config.to_string_lossy(),
+        true,
+        None,
+    ));
+    assert!(!app_present_with_override(
+        "visual-studio",
+        &config.to_string_lossy(),
+        true,
+        Some(&marker),
+    ));
+
+    std::fs::create_dir_all(&marker).unwrap();
+    assert!(app_present_with_override(
+        "visual-studio",
+        &config.to_string_lossy(),
+        false,
+        Some(&marker),
+    ));
+
+    // Shared `DetectedClient::is_present` enforces the same marker-only rule.
+    let mut row = DetectedClient {
+        id: "visual-studio".into(),
+        name: "Visual Studio".into(),
+        uses_connectors: false,
+        location_removable: false,
+        location_kept_by_t3_code: false,
+        discovery: find_def("visual-studio").unwrap().discovery,
+        config_path: config.to_string_lossy().into_owned(),
+        config_exists: true,
+        app_present: false,
+        servers: Vec::new(),
+        plugin_servers: Vec::new(),
+        gateway_installed: false,
+        entry_state: GatewayEntryState::Absent,
+        error: None,
+        claude_profile: None,
+        t3_code: Vec::new(),
+        shared: None,
+    };
+    assert!(!row.is_present());
+    row.app_present = true;
+    assert!(row.is_present());
+
+    // A manually added Visual Studio location (`visual-studio@...`) explicitly targets
+    // a user-chosen file and does not require the global install marker.
+    assert!(app_present_with_override(
+        "visual-studio@custom",
+        &config.to_string_lossy(),
+        true,
+        None,
+    ));
+    row.id = "visual-studio@custom".into();
+    row.app_present = false;
+    row.config_exists = true;
+    assert!(row.is_present());
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[cfg(not(windows))]
+#[test]
+fn visual_studio_is_omitted_from_machine_defs_off_windows() {
+    let _fixture = Fixture::new("visual-studio-off-windows");
+    assert!(!supported_on_current_os("visual-studio"));
+    assert!(machine_defs(true)
+        .iter()
+        .all(|def| def.id != "visual-studio"));
+    assert!(detect_client("visual-studio").is_none());
+    assert!(client_metadata()
+        .iter()
+        .all(|row| row.id != "visual-studio"));
+}
+
+#[test]
+fn visual_studio_json_servers_round_trip_keeps_mcp_servers_and_unrelated_keys() {
+    let root = std::env::temp_dir().join(format!(
+        "toolport-vs-json-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let path = root.join(".mcp.json");
+    let original = concat!(
+        "{\n",
+        "  \"unrelated\": {\"keep\": true},\n",
+        "  \"mcpServers\": {\n",
+        "    \"claude-only\": {\"command\": \"npx\", \"args\": [\"-y\", \"demo\"]}\n",
+        "  }\n",
+        "}\n"
+    );
+    std::fs::write(&path, original).unwrap();
+
+    let entry = tests::sample_gateway(None, "visual-studio");
+    edit_format(Format::JsonServers, &path, Some(&entry), false).unwrap();
+
+    let connected: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(connected["unrelated"], json!({"keep": true}));
+    assert_eq!(
+        connected["mcpServers"]["claude-only"]["command"],
+        json!("npx")
+    );
+    assert_eq!(connected["servers"]["toolport"]["type"], json!("stdio"));
+    assert_eq!(
+        connected["servers"]["toolport"]["command"],
+        json!(entry.command.as_deref().unwrap())
+    );
+
+    // A manual edit made while connected survives disconnect.
+    let mut edited: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    edited["servers"]["user-added"] = json!({"type": "stdio", "command": "my-tool"});
+    std::fs::write(&path, serde_json::to_string_pretty(&edited).unwrap()).unwrap();
+
+    edit_format(Format::JsonServers, &path, None, false).unwrap();
+    let after: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(after["unrelated"], json!({"keep": true}));
+    assert_eq!(after["mcpServers"]["claude-only"]["command"], json!("npx"));
+    assert_eq!(after["servers"]["user-added"]["command"], json!("my-tool"));
+    assert!(after["servers"].get("toolport").is_none());
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[cfg(windows)]
+#[test]
+fn visual_studio_connect_and_disconnect_on_windows() {
+    let fixture = Fixture::new("visual-studio-windows");
+    let local_app_data = fixture.home.join("AppData").join("Local");
+    let _env = EnvRestore::set("LOCALAPPDATA", &local_app_data);
+    let path = fixture.home.join(".mcp.json");
+
+    // Without a 17.* / 18.* Visual Studio folder, even an existing ~/.mcp.json is ignored.
+    std::fs::write(&path, r#"{"mcpServers":{"claude":{"command":"demo"}}}"#).unwrap();
+    let row = detect_client("visual-studio").unwrap();
+    assert!(!row.app_present);
+    assert!(!row.config_exists);
+    assert!(!row.is_present());
+    assert!(row.servers.is_empty());
+    std::fs::remove_file(&path).unwrap();
+
+    // Create a Visual Studio 2022 install marker.
+    std::fs::create_dir_all(
+        local_app_data
+            .join("Microsoft")
+            .join("VisualStudio")
+            .join("17.0_a1b2c3d4"),
+    )
+    .unwrap();
+    let row = detect_client("visual-studio").unwrap();
+    assert!(row.app_present);
+    assert!(!row.config_exists);
+    assert!(row.is_present());
+
+    // Connect with file absent, then disconnect: only .mcp.json is removed and home stays.
+    install_gateway("visual-studio", None).unwrap();
+    assert!(path.is_file());
+    let outcome = uninstall_gateway("visual-studio").unwrap();
+    finish_uninstall("visual-studio", &outcome).unwrap();
+    assert!(!path.exists());
+    assert!(fixture.home.is_dir());
+
+    // Pre-existing file with mcpServers and unrelated keys survives connect and disconnect.
+    let original = "{\n  \"theme\": \"dark\",\n  \"mcpServers\": {\n    \"claude\": {\"command\": \"demo\"}\n  }\n}\n";
+    std::fs::write(&path, original).unwrap();
+    install_gateway("visual-studio", None).unwrap();
+    let connected: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(connected["theme"], json!("dark"));
+    assert_eq!(connected["mcpServers"]["claude"]["command"], json!("demo"));
+    assert_eq!(connected["servers"]["toolport"]["type"], json!("stdio"));
+
+    let outcome = uninstall_gateway("visual-studio").unwrap();
+    finish_uninstall("visual-studio", &outcome).unwrap();
+    let after: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(after["theme"], json!("dark"));
+    assert_eq!(after["mcpServers"]["claude"]["command"], json!("demo"));
+    assert!(after
+        .get("servers")
+        .and_then(|s| s.get("toolport"))
+        .is_none());
 }

@@ -244,7 +244,7 @@ impl Env {
         self.profiles.clear();
         self.detected_agents.clear();
         self.connected_agents.clear();
-        for client in clients.iter().filter(|c| c.app_present || c.config_exists) {
+        for client in clients.iter().filter(|c| c.is_present()) {
             self.detected_agents.insert(client.id.clone());
             if client.gateway_installed {
                 self.connected_agents.insert(client.id.clone());

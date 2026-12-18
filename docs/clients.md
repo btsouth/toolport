@@ -14,6 +14,7 @@ below for you, so you never have to edit these by hand.
 | Crush                   | `$CRUSH_GLOBAL_CONFIG/crush.json`, or `$XDG_CONFIG_HOME/crush/crush.json` (`~/.config/...` by default, Windows too)                                                          | JSON (`mcp`)                       |
 | VS Code                 | `<config>/Code/User/mcp.json`                                                                                                                                                | JSON (`servers`, `type: stdio`)    |
 | VS Code Insiders        | `<config>/Code - Insiders/User/mcp.json`                                                                                                                                     | JSON (`servers`, `type: stdio`)    |
+| Visual Studio           | `%USERPROFILE%\.mcp.json` (Windows only; requires a Visual Studio 2022 `17.*` or 2026 `18.*` install folder under `%LOCALAPPDATA%\Microsoft\VisualStudio`)                   | JSON (`servers`, `type: stdio`)    |
 | Devin Desktop (Cascade) | Shared with Devin Local / CLI                                                                                                                                                | JSON (`mcpServers`)                |
 | Devin Local / CLI       | `%APPDATA%/devin/mcp_config.json` (Windows), `$XDG_CONFIG_HOME/devin/mcp_config.json` (`~/.config/...` by default)                                                           | JSON (`mcpServers`)                |
 | OpenCode                | `$OPENCODE_CONFIG`, or `opencode.json(c)` in `$OPENCODE_CONFIG_DIR` or `$XDG_CONFIG_HOME/opencode` (`~/.config/...` by default)                                              | JSON (`mcp`, or 2.x `mcp.servers`) |
@@ -71,6 +72,16 @@ byte for byte on Disconnect; later user edits are preserved while Toolport's
 entry is removed. Toolport removes the file when it created it.
 `DEEPAGENTS_HOME` is used only when it is absolute or begins with `~/`; other
 values fall back to `~/.deepagents/.mcp.json`.
+
+### Visual Studio
+
+Visual Studio 2022 (17.14 and later) and Visual Studio 2026 read user-level MCP
+servers from `%USERPROFILE%\.mcp.json` on Windows. Because `.mcp.json` sits
+directly in the home folder and can belong to another tool, Toolport detects
+Visual Studio only when `%LOCALAPPDATA%\Microsoft\VisualStudio` contains a
+`17.*` or `18.*` instance folder (Visual Studio 17.13 and 17.14 share the `17.`
+prefix and cannot be distinguished by folder name alone). On macOS and Linux,
+Visual Studio is not detected.
 
 When a client moves its config, Toolport writes the connection where the client
 reads now, keeping its profile, on its next launch and on Connect. It takes its entry
