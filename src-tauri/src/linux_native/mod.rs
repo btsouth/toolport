@@ -7725,7 +7725,7 @@ fn security_notice_badge(event: &serde_json::Value) -> (&'static str, &'static s
         _ if event.get("change").and_then(serde_json::Value::as_str) == Some("changed") => {
             ("changed", "off")
         }
-        _ => ("new tool", "success"),
+        _ => ("new tool", "partial"),
     }
 }
 
@@ -7737,6 +7737,8 @@ fn flat_security_notice_row(
 ) -> gtk::Box {
     let container = gtk::Box::new(gtk::Orientation::Vertical, 4);
     let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    let content = wrap_box::WrapBox::new(8, 4);
+    content.set_hexpand(true);
 
     let (badge_key, badge_tone) = security_notice_badge(event);
     let badge = l10n::label(badge_key);
@@ -7744,7 +7746,7 @@ fn flat_security_notice_row(
     badge.add_css_class(badge_tone);
     badge.set_valign(gtk::Align::Center);
     badge.set_halign(gtk::Align::Start);
-    row.append(&badge);
+    content.append(&badge);
 
     let fallback = crate::i18n::tr("integrity baseline");
     let subject_text = ["tool", "server"]
@@ -7755,12 +7757,13 @@ fn flat_security_notice_row(
     let subject = gtk::Label::builder()
         .label(subject_text)
         .halign(gtk::Align::Start)
+        .valign(gtk::Align::Center)
         .xalign(0.0)
         .wrap(true)
         .wrap_mode(gtk::pango::WrapMode::WordChar)
         .css_classes(["monospace", "caption"])
         .build();
-    row.append(&subject);
+    content.append(&subject);
 
     if let Some(sigs) = event
         .get("signatures")
@@ -7771,12 +7774,13 @@ fn flat_security_notice_row(
             let sig_label = gtk::Label::builder()
                 .label(format!("({})", joined.join(", ")))
                 .halign(gtk::Align::Start)
+                .valign(gtk::Align::Center)
                 .xalign(0.0)
                 .wrap(true)
                 .wrap_mode(gtk::pango::WrapMode::WordChar)
                 .css_classes(["toolport-muted", "caption"])
                 .build();
-            row.append(&sig_label);
+            content.append(&sig_label);
         }
     }
 
@@ -7790,7 +7794,7 @@ fn flat_security_notice_row(
             "Recurred in {value0} separate time windows",
             &[("value0", &format!("{count}"))],
         )));
-        row.append(&recurrence);
+        content.append(&recurrence);
     }
 
     let timestamp = event
@@ -7808,16 +7812,16 @@ fn flat_security_notice_row(
     );
     let ts_label = gtk::Label::builder()
         .label(ts_text)
-        .hexpand(true)
-        .halign(gtk::Align::End)
+        .halign(gtk::Align::Start)
         .valign(gtk::Align::Center)
         .css_classes(["toolport-muted", "caption"])
         .build();
-    row.append(&ts_label);
+    content.append(&ts_label);
+    row.append(&content);
 
     let dismiss = gtk::Button::builder()
         .icon_name("window-close-symbolic")
-        .valign(gtk::Align::Center)
+        .valign(gtk::Align::Start)
         .css_classes(["flat", "circular"])
         .build();
     l10n::bind_tooltip(&dismiss, "Dismiss this notice");
@@ -7871,6 +7875,8 @@ fn flat_security_notice_row(
 /// One flat quiet-lane drift row matching React's `QuietDriftHistory`.
 fn flat_quiet_drift_row(event: &serde_json::Value, page: ActivityPage) -> gtk::Box {
     let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    let content = wrap_box::WrapBox::new(8, 4);
+    content.set_hexpand(true);
     let badge_key = if event.get("change").and_then(serde_json::Value::as_str) == Some("added") {
         "new tool"
     } else {
@@ -7881,7 +7887,7 @@ fn flat_quiet_drift_row(event: &serde_json::Value, page: ActivityPage) -> gtk::B
     badge.add_css_class("off");
     badge.set_valign(gtk::Align::Center);
     badge.set_halign(gtk::Align::Start);
-    row.append(&badge);
+    content.append(&badge);
 
     let tool_name = event
         .get("tool")
@@ -7890,12 +7896,13 @@ fn flat_quiet_drift_row(event: &serde_json::Value, page: ActivityPage) -> gtk::B
     let tool = gtk::Label::builder()
         .label(tool_name)
         .halign(gtk::Align::Start)
+        .valign(gtk::Align::Center)
         .xalign(0.0)
         .wrap(true)
         .wrap_mode(gtk::pango::WrapMode::WordChar)
         .css_classes(["toolport-muted", "monospace", "caption"])
         .build();
-    row.append(&tool);
+    content.append(&tool);
 
     let timestamp = event
         .get("ts")
@@ -7903,16 +7910,16 @@ fn flat_quiet_drift_row(event: &serde_json::Value, page: ActivityPage) -> gtk::B
         .unwrap_or(0);
     let ts_label = gtk::Label::builder()
         .label(short_activity_time(timestamp))
-        .hexpand(true)
-        .halign(gtk::Align::End)
+        .halign(gtk::Align::Start)
         .valign(gtk::Align::Center)
         .css_classes(["toolport-muted", "caption"])
         .build();
-    row.append(&ts_label);
+    content.append(&ts_label);
+    row.append(&content);
 
     let dismiss = gtk::Button::builder()
         .icon_name("window-close-symbolic")
-        .valign(gtk::Align::Center)
+        .valign(gtk::Align::Start)
         .css_classes(["flat", "circular"])
         .build();
     l10n::bind_tooltip(&dismiss, "Dismiss this change");
@@ -21802,6 +21809,82 @@ mod tests {
                 assert!(label.width() < whole, "{language} {style:?}");
                 assert!(label.layout().is_ellipsized(), "{language} {style:?}");
             }
+        }
+        crate::i18n::set_language("en").unwrap();
+    }
+
+    #[test]
+    fn security_notice_badge_matches_react_labels_and_tones() {
+        for (event, expected) in [
+            (
+                serde_json::json!({"type": "sync_change_refused"}),
+                ("synced change blocked", "error"),
+            ),
+            (
+                serde_json::json!({"type": "result_injection_blocked"}),
+                ("injection blocked", "error"),
+            ),
+            (
+                serde_json::json!({"type": "result_injection"}),
+                ("injected result", "off"),
+            ),
+            (
+                serde_json::json!({"type": "result_injection", "blocked": true}),
+                ("injected result", "error"),
+            ),
+            (
+                serde_json::json!({"type": "tool_poison_flag"}),
+                ("suspicious content", "off"),
+            ),
+            (
+                serde_json::json!({"type": "pins_load_failed"}),
+                ("integrity baseline lost", "off"),
+            ),
+            (
+                serde_json::json!({"type": "tool_drift", "change": "changed"}),
+                ("changed", "off"),
+            ),
+            (
+                serde_json::json!({"type": "tool_drift", "change": "added"}),
+                ("new tool", "partial"),
+            ),
+        ] {
+            assert_eq!(security_notice_badge(&event), expected, "{event}");
+        }
+    }
+
+    #[test]
+    #[ignore = "requires an isolated GTK desktop; run in omabox"]
+    fn flat_security_notice_row_fits_narrow_window_in_every_language() {
+        use super::*;
+        let _env = crate::registry::DataDirTestEnv::new("notice-row-narrow");
+        adw::init().unwrap();
+        let app = adw::Application::builder()
+            .application_id("com.tsout.Toolport.NoticeRowFixture")
+            .build();
+        let page = ActivityPage::new(&app);
+        let event = serde_json::json!({
+            "type": "sync_change_refused",
+            "tool": "github__get_file_contents",
+            "signatures": ["instruction_override"],
+            "ts": 1_790_000_000_000_u64,
+        });
+        for lang in [
+            "en", "de", "es", "fr", "ja", "ko", "pt-BR", "zh-CN", "zh-TW",
+        ] {
+            crate::i18n::set_language(lang).unwrap();
+            let row = flat_security_notice_row(&event, 3, page.clone());
+            let (min_width, _, _, _) = row.measure(gtk::Orientation::Horizontal, -1);
+            assert!(
+                min_width <= 398,
+                "security notice row exceeds 480px narrow Activity width in {lang}: min={min_width}"
+            );
+            let quiet = flat_quiet_drift_row(&event, page.clone());
+            let (quiet_min, _, _, _) = quiet.measure(gtk::Orientation::Horizontal, -1);
+            assert!(
+                quiet_min <= 398,
+                "quiet drift row exceeds 480px narrow Activity width in {lang}: min={quiet_min}"
+            );
         }
         crate::i18n::set_language("en").unwrap();
     }
