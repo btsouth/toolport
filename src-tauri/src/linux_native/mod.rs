@@ -6311,9 +6311,9 @@ impl ActivityPage {
         if !high.is_empty() {
             let collapsed = crate::integrity::collapse_security_by_identity(&high);
             let count = gtk::Label::new(Some(&collapsed.len().to_string()));
-            let rows = gtk::Box::new(gtk::Orientation::Vertical, 8);
+            let rows = gtk::Box::new(gtk::Orientation::Vertical, 6);
             for (event, count) in collapsed.into_iter().take(10) {
-                rows.append(&security_notice_card(&event, count, self.clone()));
+                rows.append(&flat_security_notice_row(&event, count, self.clone()));
             }
             let notices = activity_panel(
                 "security-low-symbolic",
@@ -6354,9 +6354,9 @@ impl ActivityPage {
         }
         if !info.is_empty() {
             let count = gtk::Label::new(Some(&info.len().to_string()));
-            let rows = gtk::Box::new(gtk::Orientation::Vertical, 8);
+            let rows = gtk::Box::new(gtk::Orientation::Vertical, 4);
             for event in info.iter().take(20) {
-                rows.append(&security_notice_card(event, 1, self.clone()));
+                rows.append(&flat_quiet_drift_row(event, self.clone()));
             }
             let quiet = activity_panel(
                 "document-open-recent-symbolic",
@@ -7699,16 +7699,236 @@ fn tool_change_record_card(event: &serde_json::Value, page: &ActivityPage) -> gt
 }
 
 fn tool_change_subject(event: &serde_json::Value) -> String {
+    let fallback = crate::i18n::tr("integrity baseline");
     let subject = ["tool", "server"]
         .into_iter()
         .filter_map(|field| event.get(field).and_then(serde_json::Value::as_str))
         .find(|value| !value.is_empty())
-        .unwrap_or("integrity baseline");
+        .unwrap_or(fallback.as_str());
     subject
         .split_once("__")
         .map(|(_, tool)| tool)
         .unwrap_or(subject)
         .replace('_', " ")
+}
+
+/// Badge label key and CSS tone matching React's `eventBadge` in `ActivityView.tsx`.
+fn security_notice_badge(event: &serde_json::Value) -> (&'static str, &'static str) {
+    let blocked = event["blocked"] == true || event["type"] == "result_injection_blocked";
+    let tone = if blocked { "error" } else { "off" };
+    match event.get("type").and_then(serde_json::Value::as_str) {
+        Some("sync_change_refused") => ("synced change blocked", "error"),
+        Some("result_injection_blocked") => ("injection blocked", tone),
+        Some("result_injection") => ("injected result", tone),
+        Some("tool_poison_flag") => ("suspicious content", tone),
+        Some("pins_load_failed") => ("integrity baseline lost", tone),
+        _ if event.get("change").and_then(serde_json::Value::as_str) == Some("changed") => {
+            ("changed", "off")
+        }
+        _ => ("new tool", "partial"),
+    }
+}
+
+/// One flat loud security notice row matching React's `SecurityNotices`.
+fn flat_security_notice_row(
+    event: &serde_json::Value,
+    count: usize,
+    page: ActivityPage,
+) -> gtk::Box {
+    let container = gtk::Box::new(gtk::Orientation::Vertical, 4);
+    let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    let content = wrap_box::WrapBox::new(8, 4);
+    content.set_hexpand(true);
+
+    let (badge_key, badge_tone) = security_notice_badge(event);
+    let badge = l10n::label(badge_key);
+    badge.add_css_class("toolport-badge");
+    badge.add_css_class(badge_tone);
+    badge.set_valign(gtk::Align::Center);
+    badge.set_halign(gtk::Align::Start);
+    content.append(&badge);
+
+    let fallback = crate::i18n::tr("integrity baseline");
+    let subject_text = ["tool", "server"]
+        .into_iter()
+        .filter_map(|field| event.get(field).and_then(serde_json::Value::as_str))
+        .find(|value| !value.is_empty())
+        .unwrap_or(fallback.as_str());
+    let subject = gtk::Label::builder()
+        .label(subject_text)
+        .halign(gtk::Align::Start)
+        .valign(gtk::Align::Center)
+        .xalign(0.0)
+        .wrap(true)
+        .wrap_mode(gtk::pango::WrapMode::WordChar)
+        .css_classes(["monospace", "caption"])
+        .build();
+    content.append(&subject);
+
+    if let Some(sigs) = event
+        .get("signatures")
+        .and_then(serde_json::Value::as_array)
+    {
+        let joined: Vec<&str> = sigs.iter().filter_map(serde_json::Value::as_str).collect();
+        if !joined.is_empty() {
+            let sig_label = gtk::Label::builder()
+                .label(format!("({})", joined.join(", ")))
+                .halign(gtk::Align::Start)
+                .valign(gtk::Align::Center)
+                .xalign(0.0)
+                .wrap(true)
+                .wrap_mode(gtk::pango::WrapMode::WordChar)
+                .css_classes(["toolport-muted", "caption"])
+                .build();
+            content.append(&sig_label);
+        }
+    }
+
+    if count > 1 {
+        let recurrence = gtk::Label::new(Some(&format!("×{count}")));
+        recurrence.add_css_class("toolport-badge");
+        recurrence.add_css_class("off");
+        recurrence.set_valign(gtk::Align::Center);
+        recurrence.set_halign(gtk::Align::Start);
+        recurrence.set_tooltip_text(Some(&crate::i18n::trf(
+            "Recurred in {value0} separate time windows",
+            &[("value0", &format!("{count}"))],
+        )));
+        content.append(&recurrence);
+    }
+
+    let timestamp = event
+        .get("ts")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    let ts_text = format!(
+        "{}{}",
+        if count > 1 {
+            crate::i18n::tr("last ")
+        } else {
+            String::new()
+        },
+        short_activity_time(timestamp)
+    );
+    let ts_label = gtk::Label::builder()
+        .label(ts_text)
+        .halign(gtk::Align::Start)
+        .valign(gtk::Align::Center)
+        .css_classes(["toolport-muted", "caption"])
+        .build();
+    content.append(&ts_label);
+    row.append(&content);
+
+    let dismiss = gtk::Button::builder()
+        .icon_name("window-close-symbolic")
+        .valign(gtk::Align::Start)
+        .css_classes(["flat", "circular"])
+        .build();
+    l10n::bind_tooltip(&dismiss, "Dismiss this notice");
+    l10n::bind_accessible_label(&dismiss, "Dismiss this notice");
+    let key = security_dismissal_key(event);
+    dismiss.connect_clicked(move |_| page.dismiss_security(vec![key.clone()]));
+    row.append(&dismiss);
+    container.append(&row);
+
+    if let Some(detail) = event
+        .get("detail")
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        container.append(
+            &gtk::Label::builder()
+                .label(detail)
+                .halign(gtk::Align::Fill)
+                .xalign(0.0)
+                .margin_start(4)
+                .wrap(true)
+                .wrap_mode(gtk::pango::WrapMode::WordChar)
+                .selectable(true)
+                .css_classes(["toolport-muted", "caption"])
+                .build(),
+        );
+    }
+
+    if let Some(evidence) = event
+        .get("evidence")
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        container.append(
+            &gtk::Label::builder()
+                .label(format!("{} {}", crate::i18n::tr("matched:"), evidence))
+                .halign(gtk::Align::Fill)
+                .xalign(0.0)
+                .margin_start(4)
+                .wrap(true)
+                .wrap_mode(gtk::pango::WrapMode::WordChar)
+                .selectable(true)
+                .css_classes(["toolport-muted", "monospace", "caption"])
+                .build(),
+        );
+    }
+
+    container
+}
+
+/// One flat quiet-lane drift row matching React's `QuietDriftHistory`.
+fn flat_quiet_drift_row(event: &serde_json::Value, page: ActivityPage) -> gtk::Box {
+    let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    let content = wrap_box::WrapBox::new(8, 4);
+    content.set_hexpand(true);
+    let badge_key = if event.get("change").and_then(serde_json::Value::as_str) == Some("added") {
+        "new tool"
+    } else {
+        "changed"
+    };
+    let badge = l10n::label(badge_key);
+    badge.add_css_class("toolport-badge");
+    badge.add_css_class("off");
+    badge.set_valign(gtk::Align::Center);
+    badge.set_halign(gtk::Align::Start);
+    content.append(&badge);
+
+    let tool_name = event
+        .get("tool")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    let tool = gtk::Label::builder()
+        .label(tool_name)
+        .halign(gtk::Align::Start)
+        .valign(gtk::Align::Center)
+        .xalign(0.0)
+        .wrap(true)
+        .wrap_mode(gtk::pango::WrapMode::WordChar)
+        .css_classes(["toolport-muted", "monospace", "caption"])
+        .build();
+    content.append(&tool);
+
+    let timestamp = event
+        .get("ts")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    let ts_label = gtk::Label::builder()
+        .label(short_activity_time(timestamp))
+        .halign(gtk::Align::Start)
+        .valign(gtk::Align::Center)
+        .css_classes(["toolport-muted", "caption"])
+        .build();
+    content.append(&ts_label);
+    row.append(&content);
+
+    let dismiss = gtk::Button::builder()
+        .icon_name("window-close-symbolic")
+        .valign(gtk::Align::Start)
+        .css_classes(["flat", "circular"])
+        .build();
+    l10n::bind_tooltip(&dismiss, "Dismiss this change");
+    l10n::bind_accessible_label(&dismiss, "Dismiss this change");
+    let key = security_dismissal_key(event);
+    dismiss.connect_clicked(move |_| page.dismiss_security(vec![key.clone()]));
+    row.append(&dismiss);
+
+    row
 }
 
 /// The details of a recorded tool change, without lines that ask for a review
@@ -7755,11 +7975,12 @@ fn security_notice_card(
         },
     );
     row.append(&badge);
+    let fallback = crate::i18n::tr("integrity baseline");
     let subject = ["tool", "server"]
         .into_iter()
         .filter_map(|field| event.get(field).and_then(serde_json::Value::as_str))
         .find(|value| !value.is_empty())
-        .unwrap_or("integrity baseline");
+        .unwrap_or(fallback.as_str());
     let subject = if event["type"] == "tool_drift" {
         subject
             .split_once("__")
@@ -7799,7 +8020,11 @@ fn security_notice_card(
         &gtk::Label::builder()
             .label(format!(
                 "{}{}",
-                if count > 1 { "last " } else { "" },
+                if count > 1 {
+                    crate::i18n::tr("last ")
+                } else {
+                    String::new()
+                },
                 relative_activity_time(timestamp)
             ))
             .css_classes(["toolport-muted", "caption"])
@@ -9593,6 +9818,23 @@ fn tool_identity_row(identity: &crate::integrity::ToolIdentity) -> gtk::Box {
             .build(),
     );
     row
+}
+
+fn short_activity_time(timestamp_ms: u64) -> String {
+    if timestamp_ms == 0 {
+        return crate::i18n::tr("Unknown time");
+    }
+    gtk::glib::DateTime::from_unix_local((timestamp_ms / 1000) as i64)
+        .ok()
+        .map(|t| {
+            crate::i18n::format_short_date_time(
+                t.month() as u32,
+                t.day_of_month() as u32,
+                t.hour() as u32,
+                t.minute() as u32,
+            )
+        })
+        .unwrap_or_else(|| crate::i18n::tr("Unknown time"))
 }
 
 fn relative_activity_time(timestamp_ms: u64) -> String {
@@ -21567,6 +21809,82 @@ mod tests {
                 assert!(label.width() < whole, "{language} {style:?}");
                 assert!(label.layout().is_ellipsized(), "{language} {style:?}");
             }
+        }
+        crate::i18n::set_language("en").unwrap();
+    }
+
+    #[test]
+    fn security_notice_badge_matches_react_labels_and_tones() {
+        for (event, expected) in [
+            (
+                serde_json::json!({"type": "sync_change_refused"}),
+                ("synced change blocked", "error"),
+            ),
+            (
+                serde_json::json!({"type": "result_injection_blocked"}),
+                ("injection blocked", "error"),
+            ),
+            (
+                serde_json::json!({"type": "result_injection"}),
+                ("injected result", "off"),
+            ),
+            (
+                serde_json::json!({"type": "result_injection", "blocked": true}),
+                ("injected result", "error"),
+            ),
+            (
+                serde_json::json!({"type": "tool_poison_flag"}),
+                ("suspicious content", "off"),
+            ),
+            (
+                serde_json::json!({"type": "pins_load_failed"}),
+                ("integrity baseline lost", "off"),
+            ),
+            (
+                serde_json::json!({"type": "tool_drift", "change": "changed"}),
+                ("changed", "off"),
+            ),
+            (
+                serde_json::json!({"type": "tool_drift", "change": "added"}),
+                ("new tool", "partial"),
+            ),
+        ] {
+            assert_eq!(security_notice_badge(&event), expected, "{event}");
+        }
+    }
+
+    #[test]
+    #[ignore = "requires an isolated GTK desktop; run in omabox"]
+    fn flat_security_notice_row_fits_narrow_window_in_every_language() {
+        use super::*;
+        let _env = crate::registry::DataDirTestEnv::new("notice-row-narrow");
+        adw::init().unwrap();
+        let app = adw::Application::builder()
+            .application_id("com.tsout.Toolport.NoticeRowFixture")
+            .build();
+        let page = ActivityPage::new(&app);
+        let event = serde_json::json!({
+            "type": "sync_change_refused",
+            "tool": "github__get_file_contents",
+            "signatures": ["instruction_override"],
+            "ts": 1_790_000_000_000_u64,
+        });
+        for lang in [
+            "en", "de", "es", "fr", "ja", "ko", "pt-BR", "zh-CN", "zh-TW",
+        ] {
+            crate::i18n::set_language(lang).unwrap();
+            let row = flat_security_notice_row(&event, 3, page.clone());
+            let (min_width, _, _, _) = row.measure(gtk::Orientation::Horizontal, -1);
+            assert!(
+                min_width <= 398,
+                "security notice row exceeds 480px narrow Activity width in {lang}: min={min_width}"
+            );
+            let quiet = flat_quiet_drift_row(&event, page.clone());
+            let (quiet_min, _, _, _) = quiet.measure(gtk::Orientation::Horizontal, -1);
+            assert!(
+                quiet_min <= 398,
+                "quiet drift row exceeds 480px narrow Activity width in {lang}: min={quiet_min}"
+            );
         }
         crate::i18n::set_language("en").unwrap();
     }

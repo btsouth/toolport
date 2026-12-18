@@ -406,11 +406,11 @@ function SecurityNotices({
               const badge = eventBadge(e);
               return (
                 <li key={securityKey(e)} className="flex flex-col gap-1">
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
                     <span className={`rounded px-1.5 py-0.5 font-medium ${badge.cls}`}>
                       {badge.label}
                     </span>
-                    <code className="font-mono text-foreground">
+                    <code className="min-w-0 break-all font-mono text-foreground">
                       {e.tool || e.server || tr("integrity baseline")}
                     </code>
                     {e.signatures && e.signatures.length > 0 && (
@@ -514,11 +514,13 @@ function QuietDriftHistory({
           </p>
           <ul className="space-y-1 text-meta">
             {events.slice(0, 20).map((e) => (
-              <li key={renderKey(e)} className="flex items-center gap-2">
+              <li key={renderKey(e)} className="flex flex-wrap items-center gap-2">
                 <span className="rounded bg-muted px-1.5 py-0.5 text-muted-foreground">
                   {e.change === "added" ? tr("new tool") : tr("changed")}
                 </span>
-                <code className="font-mono text-muted-foreground">{e.tool}</code>
+                <code className="min-w-0 break-all font-mono text-muted-foreground">
+                  {e.tool}
+                </code>
                 <span className="ml-auto text-muted-foreground">{fmtTs(e.ts)}</span>
                 <button
                   onClick={() => onDismiss(e)}
