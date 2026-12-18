@@ -70,19 +70,21 @@ Shows running Toolport shared gateway daemons and per-server runtime state for t
 data folder without taking registry locks, reading the OS keychain, waking idle servers,
 or keeping an idle daemon alive.
 
-| Option    | Meaning                                                                     |
-| --------- | --------------------------------------------------------------------------- |
-| `--check` | Exit 2 when no gateway is running, a daemon is busy, or a server is failing |
-| `--json`  | Print machine-readable JSON                                                 |
+| Option    | Meaning                                                                                                                 |
+| --------- | ----------------------------------------------------------------------------------------------------------------------- |
+| `--check` | Exit 2 when an enabled server has no running gateway, a daemon is busy, a server is failing, or the registry is corrupt |
+| `--json`  | Print machine-readable JSON                                                                                             |
 
 When a shared daemon is running, `status` reports its version, PID, session and launch
 counts, discovery mode, gateway log path, and each enabled server's state (`Ready`,
 `Idle (starts on demand)`, `Connecting`, `Retrying`, `Needs sign-in`, `Service key
-required`, `Keyring locked`, `Per project`, or `Server stopped`) with live or cached tool
-counts and a secret-free cause summary. Older daemons without `/host/status` fall back to
-`/host/topology`. When no shared daemon is running (for example in Docker `--http` mode or
-when offline), `status` prints the data folder, lists any other running gateway processes,
-and shows the offline configured servers with safe program basenames or URL hosts only.
+required`, `Keyring locked`, `Permission required`, `Timed out`, `Unreachable`,
+`Command or file not found`, `Connection closed`, `Server stopped`, or `Per project`)
+with live or cached tool counts and a secret-free cause summary. Older daemons without
+`/host/status` fall back to `/host/topology`. When no shared daemon is running (for
+example in Docker `--http` mode or when offline), `status` prints the data folder, lists
+any other running gateway processes, and shows configured servers with safe program
+basenames or URL hosts only.
 
 ### `toolport usage`
 

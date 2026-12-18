@@ -2038,6 +2038,14 @@ pub(crate) fn list_gateway_processes() -> Vec<GatewayProcess> {
     processes
 }
 
+/// Lightweight process list for `toolport status`: skips Windows PowerShell role
+/// lookups and extra `/host/identity` probes that would add latency or touch idle
+/// daemon activity.
+#[cfg(windows)]
+pub(crate) fn list_gateway_processes_for_status() -> Vec<GatewayProcess> {
+    windows_list_gateway_processes()
+}
+
 #[cfg(windows)]
 fn windows_assign_daemon_roles(processes: &mut [GatewayProcess]) {
     // A daemon that answers its own descriptor's identity probe is the host daemon.
@@ -2092,8 +2100,18 @@ pub(crate) fn list_gateway_processes() -> Vec<GatewayProcess> {
     linux_list_gateway_processes()
 }
 
+#[cfg(all(unix, not(target_os = "macos")))]
+pub(crate) fn list_gateway_processes_for_status() -> Vec<GatewayProcess> {
+    linux_list_gateway_processes()
+}
+
 #[cfg(target_os = "macos")]
 pub(crate) fn list_gateway_processes() -> Vec<GatewayProcess> {
+    macos_list_gateway_processes()
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn list_gateway_processes_for_status() -> Vec<GatewayProcess> {
     macos_list_gateway_processes()
 }
 

@@ -8,6 +8,10 @@ Entries before the rename below shipped under the project's former name, Conduit
 
 ### Added
 
+- Read-only `toolport status [--json] [--check]` CLI command and authenticated
+  `GET /host/status` daemon endpoint to inspect live gateway daemons and
+  per-server runtime state without taking registry locks, reading the OS
+  keychain, waking idle servers, or keeping an idle daemon alive.
 - Support for Deep Agents Code (`dcode`), managing its strict JSON user MCP
   configuration at `~/.deepagents/.mcp.json` or `$DEEPAGENTS_HOME/.mcp.json`.
   Invalid relative `DEEPAGENTS_HOME` values fall back to the default, and

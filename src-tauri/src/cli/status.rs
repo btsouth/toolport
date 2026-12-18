@@ -93,7 +93,14 @@ fn read_registry_read_only(data_dir: &Path) -> (Vec<ConfiguredServerRow>, Option
                 .collect();
             (rows, None)
         }
-        Err(error) => (Vec::new(), Some(error)),
+        Err(error) => {
+            let safe = if error.contains("newer version") {
+                error
+            } else {
+                "could not parse registry.json".to_string()
+            };
+            (Vec::new(), Some(safe))
+        }
     }
 }
 
@@ -212,7 +219,7 @@ pub fn build_report(
 
 pub fn collect(data_dir: &Path) -> StatusReport {
     let probes = daemon::probe_live_daemons(data_dir);
-    let processes = crate::gateway_publish::list_gateway_processes();
+    let processes = crate::gateway_publish::list_gateway_processes_for_status();
     build_report(data_dir, probes, processes)
 }
 
@@ -387,7 +394,12 @@ fn render_offline_servers(style: &Style, report: &StatusReport, out: &mut String
         .configured_servers
         .len()
         .saturating_sub(enabled.len());
-    out.push_str(&style.heading("Configured servers (offline)"));
+    let heading = if report.other_processes.is_empty() {
+        "Configured servers (offline)"
+    } else {
+        "Configured servers"
+    };
+    out.push_str(&style.heading(heading));
     if report.configured_servers.is_empty() {
         out.push_str(&format!("  {}\n", style.dim("No servers configured.")));
         return;
@@ -664,5 +676,35 @@ mod tests {
         assert!(unhealthy.attention);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn check_flag_maps_attention_to_exit_code_and_sanitizes_corrupt_registry() {
+        let dir = temp_dir("check");
+        // Corrupt registry containing a secret-like string must never echo it in registry_error.
+        std::fs::write(
+            dir.join("registry.json"),
+            r#"{"version": 1, "servers": "sk_live_never_echo_this"}"#,
+        )
+        .unwrap();
+        let report = build_report(&dir, Vec::new(), Vec::new());
+        assert!(report.attention);
+        let err = report.registry_error.as_deref().unwrap_or("");
+        assert_eq!(err, "could not parse registry.json");
+        assert!(!err.contains("sk_live_never_echo_this"));
+
+        let exit_with_check = if report.attention {
+            EXIT_FINDINGS
+        } else {
+            EXIT_OK
+        };
+        assert_eq!(exit_with_check, EXIT_FINDINGS);
+
+        // Empty data dir with no enabled servers has attention == false -> EXIT_OK.
+        let clean_dir = temp_dir("check-clean");
+        let clean = build_report(&clean_dir, Vec::new(), Vec::new());
+        assert!(!clean.attention);
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&clean_dir);
     }
 }

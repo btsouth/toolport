@@ -3559,7 +3559,9 @@ impl Router {
                         ConnectCause::Unknown
                     },
                     error_summary: has_error.then(|| status.error_summary()),
-                    retry_in: status.retry_in,
+                    retry_in: (state == SupervisorState::Backoff)
+                        .then_some(status.retry_in)
+                        .flatten(),
                 });
             } else {
                 out.push(ServerRuntimeStatus {
@@ -3600,7 +3602,9 @@ impl Router {
                     ConnectCause::Unknown
                 },
                 error_summary: has_error.then(|| status.error_summary()),
-                retry_in: status.retry_in,
+                retry_in: (state == SupervisorState::Backoff)
+                    .then_some(status.retry_in)
+                    .flatten(),
             });
         }
         out
@@ -12574,6 +12578,7 @@ mod tests {
 
     #[test]
     fn server_statuses_reports_ready_idle_and_failing_without_waking_idle_servers() {
+        let _data = crate::registry::DataDirTestEnv::new("router-server-statuses");
         let mut router = Router::new();
         router.add(mock_server("ready-srv"));
         let wake_calls = Arc::new(AtomicU64::new(0));
@@ -12612,6 +12617,7 @@ mod tests {
         assert_eq!(ready.state, SupervisorState::Ready);
         assert!(ready.tool_count > 0 && ready.tools_live);
         assert!(ready.error_summary.is_none());
+        assert!(ready.retry_in.is_none());
 
         let idle = statuses.iter().find(|s| s.id == "idle-srv").unwrap();
         assert_eq!(idle.state, SupervisorState::Stopped);
@@ -12619,6 +12625,21 @@ mod tests {
         assert_eq!(idle.tool_count, 1);
         assert!(!idle.tools_live);
         assert!(idle.error_summary.is_none());
+        assert!(idle.retry_in.is_none());
+
+        // Wake the supervised server to Ready and verify retry_in stays None (only Backoff
+        // reports a retry countdown).
+        let slot = router.slot_for("idle-srv").unwrap();
+        assert!(slot.start(true));
+        ready_supervisor(&mut router);
+        let after_wake = router.server_statuses();
+        let supervised_ready = after_wake.iter().find(|s| s.id == "idle-srv").unwrap();
+        assert_eq!(supervised_ready.state, SupervisorState::Ready);
+        assert!(supervised_ready.tools_live);
+        assert!(
+            supervised_ready.retry_in.is_none(),
+            "Ready supervised servers must never report retry_in"
+        );
 
         let failing = statuses.iter().find(|s| s.id == "failing-srv").unwrap();
         assert_eq!(failing.state, SupervisorState::Backoff);

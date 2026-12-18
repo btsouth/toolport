@@ -23764,7 +23764,8 @@ fn serve_http_loop_with_inflight(
     for request in server.incoming_requests() {
         let daemon_mode = state.daemon_mode.load(Ordering::SeqCst);
         let status_probe = daemon_mode && is_daemon_status_probe(&request);
-        if !status_probe {
+        let quiet_identity = daemon_mode && is_daemon_quiet_identity_probe(&request);
+        if !status_probe && !quiet_identity {
             state.touch_activity();
         }
         let request = match &identity {
@@ -23810,6 +23811,16 @@ fn serve_http_loop_with_inflight(
 fn is_daemon_identity_probe(request: &tiny_http::Request) -> bool {
     request.method() == &tiny_http::Method::Get
         && request.url().split('?').next() == Some(conduit_lib::daemon::IDENTITY_PATH)
+}
+
+fn is_daemon_quiet_identity_probe(request: &tiny_http::Request) -> bool {
+    if !is_daemon_identity_probe(request) {
+        return false;
+    }
+    request
+        .url()
+        .split_once('?')
+        .is_some_and(|(_, qs)| qs.split('&').any(|pair| pair == "quiet=1"))
 }
 
 fn is_daemon_status_probe(request: &tiny_http::Request) -> bool {
@@ -26217,6 +26228,32 @@ done"#;
         let snapshot: conduit_lib::daemon::DaemonStatusSnapshot =
             serde_json::from_str(&body).unwrap();
         assert_eq!(snapshot.pid, std::process::id());
+
+        // End-to-end CLI probe_daemon_descriptor against the real serve loop must also
+        // leave last_activity_ms and http_inflight untouched.
+        let descriptor = conduit_lib::daemon::DaemonDescriptor {
+            endpoint: addr.clone(),
+            token: "daemon-status-token".into(),
+            pid: std::process::id(),
+            compat: snapshot.compat.clone(),
+            protocol: conduit_lib::daemon::PROTOCOL_GENERATION,
+            created_at_ms: 0,
+        };
+        let probed = conduit_lib::daemon::probe_daemon_descriptor(
+            std::path::PathBuf::from("daemon-live.json"),
+            &descriptor,
+        )
+        .expect("probe_daemon_descriptor should verify the live serve loop");
+        assert!(matches!(
+            probed,
+            conduit_lib::daemon::LiveDaemonProbe::Live { .. }
+        ));
+        assert_eq!(
+            state.last_activity_ms.load(Ordering::SeqCst),
+            12345,
+            "probe_daemon_descriptor must not advance last_activity_ms"
+        );
+        assert_eq!(state.http_inflight.load(Ordering::Acquire), 0);
         let local = snapshot
             .servers
             .iter()
