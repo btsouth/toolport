@@ -153,6 +153,10 @@ fn parallel_client_overrides_leave_process_paths_and_other_threads_untouched() {
         );
         let scratch = home().unwrap();
         for def in defs() {
+            if !supported_on_current_os(def.id) {
+                assert!((def.path)().is_none(), "{}", def.id);
+                continue;
+            }
             assert!((def.path)().unwrap().starts_with(&scratch), "{}", def.id);
             if let Some(target) = client_rules_target(def.id, crate::instructions::Scope::Team) {
                 assert!(target.path.starts_with(&scratch), "{}", def.id);

@@ -157,6 +157,19 @@ pub struct DetectedClient {
     pub shared: Option<SharedEntry>,
 }
 
+impl DetectedClient {
+    /// Whether this client counts as present on the machine. Clients whose config file
+    /// sits at a generic home path (such as Visual Studio's `%USERPROFILE%\.mcp.json`)
+    /// require their install marker rather than treating any file at that path as an install.
+    pub fn is_present(&self) -> bool {
+        if requires_install_marker(&self.id) {
+            self.app_present
+        } else {
+            self.app_present || self.config_exists
+        }
+    }
+}
+
 /// A joined client shows whose entry it uses; the carrier lists who stays on it.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -297,8 +310,22 @@ impl ClientDef {
     }
 }
 
+fn supported_on(id: &str, platform: Platform) -> bool {
+    match id {
+        "visual-studio" => matches!(platform, Platform::Windows),
+        _ => true,
+    }
+}
+
+fn supported_on_current_os(id: &str) -> bool {
+    supported_on(id, Platform::current())
+}
+
 fn machine_defs(include_detected: bool) -> Vec<ClientDef> {
-    let mut definitions = defs();
+    let mut definitions: Vec<ClientDef> = defs()
+        .into_iter()
+        .filter(|def| supported_on_current_os(def.id))
+        .collect();
     let locations = if include_detected {
         locations::all()
     } else {
@@ -1091,6 +1118,10 @@ fn resolve_client_config_path(
         "omp" => home.join(".omp").join("agent").join("mcp.json"),
         "vscode" => config.join("Code").join("User").join("mcp.json"),
         "vscode-insiders" => config.join("Code - Insiders").join("User").join("mcp.json"),
+        "visual-studio" => match platform {
+            Platform::Windows => home.join(".mcp.json"),
+            Platform::MacOs | Platform::Linux => return None,
+        },
         "amp" => home.join(".config").join("amp").join("settings.json"),
         // Devin Desktop (formerly Windsurf) and the Devin CLI read one shared file.
         // `~/.codeium/windsurf/mcp_config.json` only feeds Cascade's optional
@@ -1810,6 +1841,8 @@ fn resolve_client_config_path_linux_in(
         "omp" => home.join(".omp").join("agent").join("mcp.json"),
         "vscode" => config.join("Code").join("User").join("mcp.json"),
         "vscode-insiders" => config.join("Code - Insiders").join("User").join("mcp.json"),
+        // Visual Studio is Windows-only.
+        "visual-studio" => return None,
         // Amp documents this literal home-relative location on Linux.
         "amp" => home.join(".config").join("amp").join("settings.json"),
         "windsurf" | "devin-cli" => config.join("devin").join("mcp_config.json"),
@@ -3445,6 +3478,20 @@ fn defs() -> Vec<ClientDef> {
             format: Format::JsonServers,
             uses_connectors: false,
             path: || client_config_path("vscode-insiders"),
+            plugin_scan: None,
+        },
+        // Visual Studio 2022 (17.14+) and Visual Studio 2026 read user-level MCP servers
+        // from `%USERPROFILE%\.mcp.json` (`servers` object, Windows only;
+        // https://learn.microsoft.com/en-us/visualstudio/ide/mcp-servers?view=visualstudio).
+        ClientDef {
+            location: None,
+            id: "visual-studio",
+            discovery: discovery::capabilities("visual-studio"),
+            tool_names: None,
+            name: "Visual Studio",
+            format: Format::JsonServers,
+            uses_connectors: false,
+            path: || client_config_path("visual-studio"),
             plugin_scan: None,
         },
         ClientDef {
@@ -5462,15 +5509,59 @@ fn app_present_for(config_path: &str, config_exists: bool) -> bool {
                 .unwrap_or(false))
 }
 
+/// Clients whose config filename sits directly in the home directory with a generic
+/// name shared by other tools (e.g. `~/.mcp.json` is also Claude Code's project file),
+/// so config existence alone must never count as the app being installed.
+fn requires_install_marker(id: &str) -> bool {
+    id == "visual-studio"
+}
+
 fn app_present_with_override(
+    id: &str,
     config_path: &str,
     config_exists: bool,
     install_marker: Option<&Path>,
 ) -> bool {
+    if requires_install_marker(id) {
+        return install_marker.is_some_and(Path::exists);
+    }
     match install_marker {
         Some(marker) => config_exists || marker.exists(),
         None => app_present_for(config_path, config_exists),
     }
+}
+
+/// Visual Studio 2022 (17.x) and Visual Studio 2026 (18.x) create versioned instance
+/// folders under `%LOCALAPPDATA%\Microsoft\VisualStudio\17.*` and `18.*`. Earlier
+/// releases (`15.*`, `16.*`) do not support MCP and are ignored. Note that 17.13 and
+/// 17.14 share the `17.` prefix and cannot be distinguished by folder name alone.
+fn visual_studio_install_marker_in(local_app_data: &Path) -> Option<PathBuf> {
+    let root = local_app_data.join("Microsoft").join("VisualStudio");
+    let entries = std::fs::read_dir(root).ok()?;
+    for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if !file_type.is_dir() {
+            continue;
+        }
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if name.starts_with("17.") || name.starts_with("18.") {
+            return Some(entry.path());
+        }
+    }
+    None
+}
+
+fn visual_studio_install_marker() -> Option<PathBuf> {
+    if !cfg!(windows) {
+        return None;
+    }
+    let local_app_data = client_local_data_dir()?;
+    visual_studio_install_marker_in(&local_app_data)
 }
 
 /// Warp keeps its state under the OS data dir, not next to its MCP config: it reads
@@ -5547,6 +5638,9 @@ fn install_override(id: &str) -> Option<PathBuf> {
             let legacy = cline_legacy_settings_path(&home, Platform::current(), &client_path_env);
             Some(legacy.parent()?.parent()?.to_path_buf())
         }
+        // Visual Studio's `~/.mcp.json` sits directly in `%USERPROFILE%`; only treat it
+        // as installed when a Visual Studio 17.* (2022) or 18.* (2026) folder exists.
+        "visual-studio" => visual_studio_install_marker(),
         _ => None,
     }
 }
@@ -5585,11 +5679,14 @@ fn read_client(def: &ClientDef) -> DetectedClient {
             None
         };
         // A T3 Code home whose folder became a link, or is gone, is never looked at.
-        let app_present =
-            !def.location.as_ref().is_some_and(|row| {
-                locations::is_t3_home(row) && !t3code::path_is_safe(&row.config_path)
-            }) && app_present_with_override(&config_path, config_exists, install_marker.as_deref())
-                && !data_folder_missing(def.id, native_path.as_deref());
+        let app_present = !def.location.as_ref().is_some_and(|row| {
+            locations::is_t3_home(row) && !t3code::path_is_safe(&row.config_path)
+        }) && app_present_with_override(
+            def.id,
+            &config_path,
+            config_exists,
+            install_marker.as_deref(),
+        ) && !data_folder_missing(def.id, native_path.as_deref());
         DetectedClient {
             id: def
                 .location
@@ -5652,6 +5749,16 @@ fn read_client(def: &ClientDef) -> DetectedClient {
         }
     };
     let config_path = locations::display_path(&path).display().to_string();
+
+    // A client whose config sits at a generic home path (such as Visual Studio's
+    // `%USERPROFILE%\.mcp.json`) must not claim or parse that file unless its
+    // install marker is present.
+    if def.location.is_none()
+        && requires_install_marker(def.id)
+        && install_override(def.id).is_none_or(|marker| !marker.exists())
+    {
+        return build(config_path, false, Vec::new(), None);
+    }
 
     if matches!(def.format, Format::JsonZCodeMcp) {
         return match zcode::detect(&path) {
@@ -5739,7 +5846,10 @@ pub fn detect_clients() -> Vec<DetectedClient> {
 /// The same definitions as the page's scan, so a duplicate or invalid location is never
 /// a second way to manage a file the page shows under another row.
 pub fn detect_client(client_id: &str) -> Option<DetectedClient> {
-    if let Some(def) = defs().into_iter().find(|def| def.id == client_id) {
+    if let Some(def) = defs()
+        .into_iter()
+        .find(|def| def.id == client_id && supported_on_current_os(def.id))
+    {
         return Some(read_client(&def));
     }
     machine_defs(true)
@@ -6001,7 +6111,20 @@ pub fn client_metadata() -> Vec<DetectedClient> {
                 .as_ref()
                 .map(|path| path.display().to_string())
                 .unwrap_or_default();
-            let config_exists = path.as_ref().is_some_and(|path| path.is_file());
+            let raw_config_exists = path.as_ref().is_some_and(|path| path.is_file());
+            let install_marker = if def.location.is_none() {
+                install_override(def.id)
+            } else {
+                None
+            };
+            let app_present = app_present_with_override(
+                def.id,
+                &config_path,
+                raw_config_exists,
+                install_marker.as_deref(),
+            ) && !data_folder_missing(def.id, path.as_deref());
+            let config_exists =
+                raw_config_exists && (!requires_install_marker(def.id) || app_present);
             DetectedClient {
                 id: def.client_id().into(),
                 name: def
@@ -6013,8 +6136,7 @@ pub fn client_metadata() -> Vec<DetectedClient> {
                 location_removable: def.location.as_ref().is_some_and(|row| row.manual),
                 location_kept_by_t3_code: false,
                 discovery: def.discovery,
-                app_present: app_present_for(&config_path, config_exists)
-                    && !data_folder_missing(def.id, path.as_deref()),
+                app_present,
                 config_path,
                 config_exists,
                 servers: Vec::new(),
@@ -16013,6 +16135,7 @@ command = "npx"
         let config = marker.join("mcp").join("mcp.json");
 
         assert!(!app_present_with_override(
+            "junie",
             &config.to_string_lossy(),
             false,
             Some(&marker)
@@ -16020,6 +16143,7 @@ command = "npx"
 
         std::fs::create_dir_all(&marker).unwrap();
         assert!(app_present_with_override(
+            "junie",
             &config.to_string_lossy(),
             false,
             Some(&marker)
@@ -19611,6 +19735,14 @@ rules:
             // The Windows behaviour is covered by
             // `hermes_path_falls_back_to_the_platform_dir_only_when_home_has_no_config`.
             if cfg!(windows) && client.id == "hermes" {
+                continue;
+            }
+            if !supported_on_current_os(client.id) {
+                assert!(
+                    (client.path)().is_none(),
+                    "{} should not resolve on this OS",
+                    client.id
+                );
                 continue;
             }
             #[cfg(not(all(unix, not(target_os = "macos"))))]

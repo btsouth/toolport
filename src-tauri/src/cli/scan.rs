@@ -200,7 +200,7 @@ impl Snapshot {
     /// tool's profile copy produces.
     pub fn present(&self) -> impl Iterator<Item = &DetectedClient> {
         self.clients.iter().filter(|c| {
-            (c.app_present || c.config_exists)
+            c.is_present()
                 && !c
                     .claude_profile
                     .as_ref()
