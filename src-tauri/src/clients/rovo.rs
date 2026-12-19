@@ -34,13 +34,13 @@ fn settings(id: &str) -> Result<(PathBuf, Mcp), String> {
         None => default,
         Some(raw) => absolute_env_dir(expand_leading_tilde(Some(raw.into())))
             .filter(|p| !locations::same_path(p, &yaml))
-            .ok_or("Rovo needs an absolute MCP file path separate from config.yml")?,
+            .ok_or("Rovo's mcp.mcpConfigPath must be an absolute path or start with ~/ and point to a file other than config.yml")?,
     };
     Ok((path, mcp))
 }
 
-pub(super) fn path(id: &str) -> Option<PathBuf> {
-    settings(id).ok().map(|(path, _)| path)
+pub(super) fn path(id: &str) -> Result<PathBuf, String> {
+    settings(id).map(|(path, _)| path)
 }
 
 impl Mcp {

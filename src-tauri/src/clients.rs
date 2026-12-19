@@ -2422,6 +2422,8 @@ fn resolve_opencode_config_path(json_path: PathBuf) -> Result<PathBuf, String> {
 fn resolved_definition_path(def: &ClientDef) -> Result<PathBuf, String> {
     if let Some(location) = &def.location {
         locations::validate(location)?;
+    } else if matches!(def.format, Format::JsonRovoMcpServers) {
+        return rovo::path(def.id);
     }
     let path = def
         .location
@@ -3829,7 +3831,7 @@ fn defs() -> Vec<ClientDef> {
             name: "Rovo Dev CLI",
             format: Format::JsonRovoMcpServers,
             uses_connectors: false,
-            path: || rovo::path("rovo-dev"),
+            path: || rovo::path("rovo-dev").ok(),
             plugin_scan: None,
         },
         ClientDef {
@@ -3840,7 +3842,7 @@ fn defs() -> Vec<ClientDef> {
             name: "Rovo CLI",
             format: Format::JsonRovoMcpServers,
             uses_connectors: false,
-            path: || rovo::path("rovo"),
+            path: || rovo::path("rovo").ok(),
             plugin_scan: None,
         },
         ClientDef {
@@ -5674,7 +5676,17 @@ fn install_override(id: &str) -> Option<PathBuf> {
     }
 }
 
+#[derive(Clone, Copy)]
+enum ClientScan {
+    Inventory,
+    GatewayReferences,
+}
+
 fn read_client(def: &ClientDef) -> DetectedClient {
+    read_client_for(def, ClientScan::Inventory)
+}
+
+fn read_client_for(def: &ClientDef, scan: ClientScan) -> DetectedClient {
     let plugin_servers = if def.location.is_none() {
         def.plugin_scan.map(|scan| scan()).unwrap_or_default()
     } else {
@@ -5767,7 +5779,12 @@ fn read_client(def: &ClientDef) -> DetectedClient {
                 .location
                 .as_ref()
                 .map(|row| row.config_path.clone())
-                .or_else(|| (def.path)());
+                .or_else(|| match def.format {
+                    Format::JsonRovoMcpServers => {
+                        client_config_path(def.id).map(|path| path.with_file_name("config.yml"))
+                    }
+                    _ => (def.path)(),
+                });
             let config_path = fallback
                 .as_ref()
                 .map(|path| path.display().to_string())
@@ -5849,7 +5866,13 @@ fn read_client(def: &ClientDef) -> DetectedClient {
     }
 
     let parsed = parse_client_content(def.format, &content).and_then(|servers| match def.format {
-        Format::JsonRovoMcpServers => rovo::active(def.id, servers),
+        // A disabled gateway still needs its binary when re-enabled. A manual
+        // JSON location has no associated CLI settings to filter it by.
+        Format::JsonRovoMcpServers
+            if def.location.is_none() && matches!(scan, ClientScan::Inventory) =>
+        {
+            rovo::active(def.id, servers)
+        }
         _ => Ok(servers),
     });
 
@@ -5866,9 +5889,16 @@ fn read_client(def: &ClientDef) -> DetectedClient {
 
 /// Probe every supported client and return what each currently has configured.
 pub fn detect_clients() -> Vec<DetectedClient> {
+    detect_clients_for(ClientScan::Inventory)
+}
+
+fn detect_clients_for(scan: ClientScan) -> Vec<DetectedClient> {
     // Background upkeep handles saved locations. Newly discovered config files
     // are read only when the user opens Clients.
-    let mut clients: Vec<_> = machine_defs(false).iter().map(read_client).collect();
+    let mut clients: Vec<_> = machine_defs(false)
+        .iter()
+        .map(|def| read_client_for(def, scan))
+        .collect();
     append_client_scan_errors(&mut clients);
     clients
 }
@@ -11172,7 +11202,10 @@ fn profile_key_from_config_text(content: &str, key: &str) -> Option<String> {
 /// entry leaves a reference nothing will ever repair.
 pub fn referenced_gateway_paths() -> Option<Vec<PathBuf>> {
     locations::saved().ok()?;
-    referenced_gateway_paths_for(&detect_clients(), &try_claude_code_config_paths().ok()?)
+    referenced_gateway_paths_for(
+        &detect_clients_for(ClientScan::GatewayReferences),
+        &try_claude_code_config_paths().ok()?,
+    )
 }
 
 fn referenced_gateway_paths_for(
@@ -17452,12 +17485,56 @@ command = "mcp-server-memory"   # keep this note
             .unwrap();
             assert!(resolved_definition_path(&def).is_err());
             std::fs::write(&yaml, "mcp: {mcpConfigPath: relative.json}").unwrap();
-            assert!(resolved_definition_path(&def).is_err());
+            let relative = read_client(&def);
+            assert!(relative.error.unwrap().contains("mcpConfigPath"));
+            assert_eq!(PathBuf::from(relative.config_path), yaml);
             std::fs::write(&yaml, "mcp: [").unwrap();
-            assert!(resolved_definition_path(&def).is_err());
+            let malformed = read_client(&def);
+            assert!(malformed.error.unwrap().contains("config.yml"));
+            assert_eq!(PathBuf::from(malformed.config_path), yaml);
+            assert!(referenced_gateway_paths().is_none());
             std::fs::remove_file(yaml).unwrap();
         }
         std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn rovo_disabled_gateways_still_protect_their_binaries() {
+        let data = crate::registry::DataDirTestEnv::new("rovo-disabled-gateways");
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = TestHome::set(&data.dir);
+        let _clear = isolated_client_env(&data.dir);
+        for (id, dir) in [("rovo-dev", ".rovodev"), ("rovo", ".rovo")] {
+            let state = data.dir.join(dir);
+            std::fs::create_dir_all(&state).unwrap();
+            let old = state.join("toolport-gateway-1.24.0");
+            let json = serde_json::json!({"mcpServers":{"toolport":{"command":old}}});
+            std::fs::write(state.join("mcp.json"), json.to_string()).unwrap();
+            let disabled = if id == "rovo" {
+                format!("stdio:{}:", old.display())
+            } else {
+                "toolport".into()
+            };
+            let config = serde_json::json!({"mcp":{"disabledMcpServers":[disabled]}});
+            std::fs::write(state.join("config.yml"), config.to_string()).unwrap();
+
+            let client = detect_client(id).unwrap();
+            assert!(client.error.is_none() && client.servers.is_empty());
+            assert!(!client.gateway_installed);
+            assert!(referenced_gateway_paths().unwrap().contains(&old));
+
+            let mut manual = find_def(id).unwrap();
+            let path = state.join("manual.json");
+            std::fs::write(&path, json.to_string()).unwrap();
+            manual.location = Some(locations::ClientLocation {
+                id: format!("{id}@manual"),
+                manual: true,
+                client_type: id.into(),
+                name: "Manual".into(),
+                config_path: path,
+            });
+            assert_eq!(read_client(&manual).servers.len(), 1);
+        }
     }
 
     #[test]
