@@ -563,7 +563,7 @@ fn key(format: Format) -> &'static str {
         | Format::JsonOpenCodeMcp
         | Format::JsonZCodeMcp
         | Format::JsonOpenClawMcp => "mcp",
-        Format::JsonNanobotMcp => "tools",
+        Format::JsonNanobotMcp | Format::JsonPicoClawMcp => "tools",
         Format::JsonAmpMcpServers => "amp.mcpServers",
         Format::JsonContextServers => "context_servers",
         Format::JsonNullClawMcpServers | Format::TomlMcpServers | Format::YamlMcpServers => {
@@ -635,6 +635,12 @@ fn gateway_names(format: Format, root: &Value) -> Vec<String> {
     let mut servers = root.get(key);
     if let Some(inner) = nested_in(format, root) {
         servers = servers.and_then(|value| value.get(inner));
+    }
+    // PicoClaw's map sits two levels down, in `tools.mcp.servers`.
+    if matches!(format, Format::JsonPicoClawMcp) {
+        servers = servers
+            .and_then(|tools| tools.get("mcp"))
+            .and_then(|mcp| mcp.get("servers"));
     }
     let owned = |entry: &Value| {
         if matches!(format, Format::JsonNullClawMcpServers) {
@@ -1073,6 +1079,31 @@ fn apply_inner(
     if matches!(format, Format::JsonOpenHandsMcpServers) {
         super::openhands::edit_gateway(path, None)?;
         moved::restore(client_id, format, path)?;
+        return Ok(true);
+    }
+    // PicoClaw keeps `tools.mcp.enabled` beside its server map, two levels down
+    // in `tools.mcp.servers`. Undoing Toolport's write as a whole would turn MCP
+    // back off under servers added since Connect, so put moved servers back first
+    // and then undo our edits to the server map entry by entry: MCP goes off only
+    // when no server is left. The unchanged-file path above still restores the
+    // original bytes.
+    if matches!(format, Format::JsonPicoClawMcp) {
+        moved::restore(client_id, format, path)?;
+        let original = mutation::value(format, record.original.as_deref())?;
+        let owned: Vec<String> = record
+            .preexisting_gateways
+            .iter()
+            .filter(|name| {
+                let entry = |root: &Value| {
+                    super::picoclaw::server_map(root)
+                        .ok()
+                        .and_then(|servers| servers.get(name.as_str()).cloned())
+                };
+                entry(&record.baseline) == entry(&original)
+            })
+            .cloned()
+            .collect();
+        super::picoclaw::undo_servers(path, &record.baseline, written_text, &owned)?;
         return Ok(true);
     }
     let mut before = record.baseline.clone();
@@ -1823,6 +1854,7 @@ mod tests {
             (Format::JsonOpenClawMcp, "{\n  // gateway\n  gateway: { port: 18789 },\n  mcp: { servers: { native: { command: 'native', args: [] } } },\n}\n"),
             (Format::JsonNanobotMcp, "{\n  \"agents\": {\"defaults\": {\"model\": \"m\"}},\n  \"tools\": {\n    \"web\": {\"enabled\": true},\n    \"mcpServers\": {\"native\": {\"command\": \"native\", \"args\": []}}\n  }\n}\n"),
             (Format::JsonOpenHandsMcpServers, "{\n  \"mcpServers\": {\n    \"native\": {\"command\": \"native\", \"args\": [], \"enabled\": true}\n  }\n}\n"),
+            (Format::JsonPicoClawMcp, "{\n  \"agents\": {\"defaults\": {\"model_name\": \"m\"}},\n  \"tools\": {\n    \"web\": {\"enabled\": true},\n    \"mcp\": {\"enabled\": true, \"servers\": {\"native\": {\"enabled\": true, \"command\": \"native\", \"args\": []}}}\n  }\n}\n"),
             (Format::JsonServers, "{ // user's comment\r\n \"servers\": {\"native\":{\"command\":\"native\",},},\r\n \"theme\": \"dark\",\r\n}"),
             (Format::JsonMcp, r#"{"mcp":{"native":{"command":"native","type":"stdio"}},"theme":"dark"}"#),
             (Format::JsonOpenCodeMcp, "{ // comment\n \"mcp\": {\"native\":{\"type\":\"local\",\"command\":[\"native\"],\"enabled\":true,},},\n}"),
