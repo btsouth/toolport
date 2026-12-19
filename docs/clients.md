@@ -38,6 +38,8 @@ below for you, so you never have to edit these by hand.
 | Reasonix                | `$REASONIX_HOME/config.toml` (default `~/.reasonix/config.toml`)                                                                                                             | TOML (`[[plugins]]`)               |
 | Codewhale               | `~/.codewhale/mcp.json` (or `CODEWHALE_MCP_CONFIG`, `mcp_config_path`)                                                                                                       | JSON (`servers`)                   |
 | OpenClaw                | `~/.openclaw/openclaw.json` (or `OPENCLAW_CONFIG_PATH`, `OPENCLAW_STATE_DIR`, `OPENCLAW_PROFILE`)                                                                            | JSON5 (`mcp.servers`)              |
+| Rovo Dev CLI            | `~/.rovodev/mcp.json` (or `mcp.mcpConfigPath`)                                                                                                                               | JSON (`mcpServers`)                |
+| Rovo CLI                | `~/.rovo/mcp.json` (or `mcp.mcpConfigPath`)                                                                                                                                  | JSON (`mcpServers`)                |
 | OpenHands               | `~/.openhands/mcp.json` (or `OPENHANDS_PERSISTENCE_DIR`)                                                                                                                     | JSON (`mcpServers`)                |
 | nanobot (HKUDS)         | `~/.nanobot/config.json`                                                                                                                                                     | JSON (`tools.mcpServers`)          |
 | ZCode                   | `~/.zcode/cli/config.json`                                                                                                                                                   | JSON (`mcp.servers`)               |
@@ -275,6 +277,19 @@ Workspace and extra skill roots follow OpenClaw's symlink boundaries. Escaped
 skill folders are skipped unless their real targets are covered by
 `skills.load.allowSymlinkTargets`. Managed and personal roots accept folder
 links; a linked `SKILL.md` must still stay inside its own skill folder.
+
+### Rovo setup
+
+Toolport lists the two Atlassian CLIs separately. [Rovo Dev CLI](https://support.atlassian.com/rovo/docs/connect-to-an-mcp-server-in-rovo-dev-cli/)
+(`acli rovodev`) uses `~/.rovodev/mcp.json`. The [standalone Rovo CLI](https://community.atlassian.com/forums/discussion/3315222/introducing-rovo-cli-beta)
+(`rovo`) uses `~/.rovo/mcp.json`.
+
+In each directory, Toolport reads `mcp.mcpConfigPath` and
+`mcp.disabledMcpServers` from `config.yml` without writing to it. Use an
+absolute path or a path starting with `~/`. A relative path depends on where
+you start Rovo, so Toolport will not guess. Toolport skips entries that
+match a disabled name or signature (`stdio:command:arguments` or
+`url:address`). Review the gateway in Rovo’s `/mcp` menu if prompted.
 
 ### OpenHands setup
 

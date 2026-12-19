@@ -362,6 +362,16 @@ fn run_inner<T>(
             )?;
             return Ok(result);
         }
+        // The disabled list belongs to the CLI installation, not to the JSON
+        // format. A standalone file has no associated config.yml to consult.
+        if matches!(client_id, "rovo" | "rovo-dev") {
+            super::rovo::check_edit(
+                client_id,
+                path,
+                original.as_deref(),
+                pending.output.as_deref(),
+            )?;
+        }
         let output = pending.output;
         #[cfg(test)]
         before_commit(path);

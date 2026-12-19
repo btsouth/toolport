@@ -78,6 +78,7 @@ mod round3_tests;
 mod round4_tests;
 #[cfg(test)]
 mod round5_tests;
+mod rovo;
 mod zcode;
 
 /// One MCP server, normalized across every client format.
@@ -219,6 +220,8 @@ enum Format {
     /// `type` hint other clients use), and bearer auth is declared via
     /// `bearerTokenEnvVar` naming a shell env var that holds the token.
     JsonKimiMcpServers,
+    /// Rovo stores the transport explicitly on local and remote entries.
+    JsonRovoMcpServers,
     /// Auggie CLI's top-level `mcpServers` object. Standard JSON shape, but the
     /// file is Auggie's whole user settings, so a non-object root is rejected
     /// instead of being replaced.
@@ -1173,6 +1176,8 @@ fn resolve_client_config_path(
         // OpenClaw resolves `~/.openclaw` from the user's home on every platform.
         "openclaw" => home.join(".openclaw").join("openclaw.json"),
         "openhands" => home.join(".openhands").join("mcp.json"),
+        "rovo-dev" => home.join(".rovodev").join("mcp.json"),
+        "rovo" => home.join(".rovo").join("mcp.json"),
         "nanobot" => home.join(".nanobot").join("config.json"),
         "command-code" => home.join(".commandcode").join("mcp.json"),
         "workbuddy" => home.join(".workbuddy").join("mcp.json"),
@@ -1885,6 +1890,8 @@ fn resolve_client_config_path_linux_in(
         // OpenClaw resolves `~/.openclaw` from the user's home on every platform.
         "openclaw" => home.join(".openclaw").join("openclaw.json"),
         "openhands" => home.join(".openhands").join("mcp.json"),
+        "rovo-dev" => home.join(".rovodev").join("mcp.json"),
+        "rovo" => home.join(".rovo").join("mcp.json"),
         "nanobot" => home.join(".nanobot").join("config.json"),
         "command-code" => home.join(".commandcode").join("mcp.json"),
         "workbuddy" => home.join(".workbuddy").join("mcp.json"),
@@ -3812,6 +3819,28 @@ fn defs() -> Vec<ClientDef> {
             // The OpenHands CLI's user MCP config. The web app keeps its servers
             // in its own settings store.
             path: openhands_path,
+            plugin_scan: None,
+        },
+        ClientDef {
+            location: None,
+            id: "rovo-dev",
+            discovery: discovery::capabilities("rovo-dev"),
+            tool_names: None,
+            name: "Rovo Dev CLI",
+            format: Format::JsonRovoMcpServers,
+            uses_connectors: false,
+            path: || rovo::path("rovo-dev"),
+            plugin_scan: None,
+        },
+        ClientDef {
+            location: None,
+            id: "rovo",
+            discovery: discovery::capabilities("rovo"),
+            tool_names: None,
+            name: "Rovo CLI",
+            format: Format::JsonRovoMcpServers,
+            uses_connectors: false,
+            path: || rovo::path("rovo"),
             plugin_scan: None,
         },
         ClientDef {
@@ -5819,7 +5848,10 @@ fn read_client(def: &ClientDef) -> DetectedClient {
         return build(config_path, true, Vec::new(), None);
     }
 
-    let parsed = parse_client_content(def.format, &content);
+    let parsed = parse_client_content(def.format, &content).and_then(|servers| match def.format {
+        Format::JsonRovoMcpServers => rovo::active(def.id, servers),
+        _ => Ok(servers),
+    });
 
     match parsed {
         Ok(servers) => build(config_path, true, servers, None),
@@ -6238,7 +6270,9 @@ fn parse_client_content(format: Format, content: &str) -> Result<Vec<McpServer>,
         Format::JsonAmpMcpServers => parse_json(content, "amp.mcpServers"),
         Format::JsonNullClawMcpServers => nullclaw::parse(content),
         Format::JsonQwenMcpServers => parse_qwen_json(content),
-        Format::JsonKimiMcpServers => parse_json(content, "mcpServers"),
+        Format::JsonKimiMcpServers | Format::JsonRovoMcpServers => {
+            parse_json(content, "mcpServers")
+        }
         Format::JsonAuggieMcpServers => parse_json(content, "mcpServers"),
         Format::JsonZCodeMcp => zcode::parse(content),
         Format::JsonOpenClawMcp => openclaw::parse(content),
@@ -9573,6 +9607,15 @@ fn write_format(
         Format::JsonNullClawMcpServers => nullclaw::write_servers(path, servers)?,
         Format::JsonQwenMcpServers => write_qwen_json(path, servers)?,
         Format::JsonKimiMcpServers => write_kimi_json(path, servers)?,
+        Format::JsonRovoMcpServers => write_json_with(
+            path,
+            "mcpServers",
+            servers,
+            false,
+            rovo::entry,
+            false,
+            false,
+        )?,
         Format::JsonAuggieMcpServers => write_auggie_json(path, servers)?,
         Format::JsonZCodeMcp => zcode::write_servers(path, servers)?,
         Format::JsonOpenClawMcp => openclaw::write_servers(path, servers)?,
@@ -10587,6 +10630,15 @@ fn edit_format(
         Format::JsonNullClawMcpServers => nullclaw::edit_gateway(path, entry)?,
         Format::JsonQwenMcpServers => edit_qwen_json_gateway(path, entry)?,
         Format::JsonKimiMcpServers => edit_kimi_json_gateway(path, entry)?,
+        Format::JsonRovoMcpServers => edit_json_gateway_with(
+            path,
+            "mcpServers",
+            entry,
+            false,
+            Some(rovo::entry),
+            false,
+            false,
+        )?,
         Format::JsonAuggieMcpServers => edit_auggie_json_gateway(path, entry)?,
         Format::JsonZCodeMcp => zcode::edit_gateway(path, entry)?,
         Format::JsonOpenClawMcp => openclaw::edit_gateway(path, entry)?,
@@ -17309,6 +17361,134 @@ command = "mcp-server-memory"   # keep this note
         drop(_clear);
         drop(_home);
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn rovo_clients_read_their_own_config_and_keep_disabled_servers() {
+        let _lock = crate::registry::data_dir_test_lock();
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let home = temp_path("rovo-home");
+        std::fs::create_dir_all(&home).unwrap();
+        let data = home.join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let _data = crate::registry::DataDirOverride::set(&data);
+        let _home = TestHome::set(&home);
+        let _clear = isolated_client_env(&home);
+        for (id, dir) in [("rovo-dev", ".rovodev"), ("rovo", ".rovo")] {
+            let def = find_def(id).unwrap();
+            let state = home.join(dir);
+            std::fs::create_dir_all(&state).unwrap();
+            assert_eq!(
+                resolved_definition_path(&def).unwrap(),
+                state.join("mcp.json")
+            );
+
+            let yaml = state.join("config.yml");
+            let path = home.join(format!("{id}.json"));
+            let settings =
+                format!("mcp:\n  mcpConfigPath: ~/{id}.json\n  disabledMcpServers: [paused, 'stdio:python:hello.py --verbose', 'url:https://disabled.example/mcp']\n");
+            std::fs::write(&yaml, &settings).unwrap();
+            assert_eq!(resolved_definition_path(&def).unwrap(), path);
+            let original = r#"{
+  "mcpServers": {
+    "local": {"command":"node","args":["server.js"],"env":{"MODE":"dev"},"transport":"stdio"},
+    "docs": {"url":"https://example.com/mcp","headers":{"X-Test":"fixture"},"transport":"http"},
+    "events": {"url":"https://example.com/events","transport":"sse"},
+    "paused": {"command":"keep","transport":"stdio"},
+    "by-command": {"command":"python","args":["hello.py","--verbose"]},
+    "by-url": {"url":"https://disabled.example/mcp","transport":"http"}
+  }
+}
+"#;
+            std::fs::write(&path, original).unwrap();
+            let detected = read_client(&def);
+            assert!(detected.error.is_none(), "{:?}", detected.error);
+            let names: Vec<_> = detected
+                .servers
+                .iter()
+                .map(|s| (s.name.as_str(), s.transport.as_str()))
+                .collect();
+            assert_eq!(
+                names,
+                [("docs", "http"), ("events", "sse"), ("local", "stdio")]
+            );
+            assert_eq!(detected.servers[0].env_keys, ["X-Test"]);
+            assert_eq!(detected.servers[2].env_keys, ["MODE"]);
+
+            // Replacing the whole list must not silently drop an invisible server.
+            let result = mutation::run(id, &path, def.format, || {
+                write_format(def.format, &path, &[stdio("local")], false)
+            });
+            assert!(result.unwrap_err().contains("disabled"), "{id}");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+            let entry = gateway_entry(Some("Work"), id).unwrap();
+            mutation::run(id, &path, def.format, || {
+                edit_format(def.format, &path, Some(&entry), false)
+            })
+            .unwrap();
+            assert!(read_client(&def).gateway_installed);
+            let json: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            assert_eq!(json["mcpServers"][GATEWAY_ENTRY_NAME]["transport"], "stdio");
+            assert_eq!(json["mcpServers"]["paused"]["command"], "keep");
+            mutation::run(id, &path, def.format, || {
+                edit_format(def.format, &path, None, false)
+            })
+            .unwrap();
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+            assert_eq!(std::fs::read_to_string(&yaml).unwrap(), settings);
+            std::fs::write(
+                &yaml,
+                format!("mcp:\n  mcpConfigPath: '{}'\n", path.display()),
+            )
+            .unwrap();
+            assert_eq!(resolved_definition_path(&def).unwrap(), path);
+
+            // JSON is also valid YAML. An alias must not let a gateway edit target config.yml.
+            std::fs::write(
+                &yaml,
+                serde_json::json!({"mcp": {"mcpConfigPath": format!("~/{dir}/../{dir}/config.yml")}}).to_string(),
+            )
+            .unwrap();
+            assert!(resolved_definition_path(&def).is_err());
+            std::fs::write(&yaml, "mcp: {mcpConfigPath: relative.json}").unwrap();
+            assert!(resolved_definition_path(&def).is_err());
+            std::fs::write(&yaml, "mcp: [").unwrap();
+            assert!(resolved_definition_path(&def).is_err());
+            std::fs::remove_file(yaml).unwrap();
+        }
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn rovo_round_trips_explicit_transports_and_remote_headers() {
+        let path = temp_path("rovo-roundtrip");
+        let format = find_def("rovo-dev").unwrap().format;
+        let entries = [
+            stdio("local"),
+            remote("docs", "http"),
+            remote("events", "sse"),
+        ];
+        write_format(format, &path, &entries, false).unwrap();
+        let content = std::fs::read_to_string(&path).unwrap();
+        let root: serde_json::Value = serde_json::from_str(&content).unwrap();
+        let parsed = parse_client_content(format, &content).unwrap();
+        assert_eq!(parsed.len(), entries.len());
+        for entry in entries {
+            let value = &root["mcpServers"][&entry.name];
+            assert_eq!(value["transport"], entry.transport);
+            assert!(value.get("type").is_none());
+            let server = parsed.iter().find(|s| s.name == entry.name).unwrap();
+            assert_eq!(server.transport, entry.transport);
+            assert_eq!(server.command, entry.command);
+            assert_eq!(server.url, entry.url);
+            assert_eq!(server.args, entry.args);
+        }
+        assert_eq!(
+            root["mcpServers"]["events"]["headers"]["Authorization"],
+            "Bearer fixture"
+        );
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
