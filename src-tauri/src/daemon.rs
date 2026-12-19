@@ -1330,6 +1330,7 @@ pub struct Rendezvous {
     compat: CompatKey,
     probe_timeout: Duration,
     silent_retry_timeout: Duration,
+    ready_timeout: Duration,
 }
 
 /// Cancellation shared by recovery stages, with an optional per-stage deadline.
@@ -1392,6 +1393,7 @@ impl Rendezvous {
             compat,
             probe_timeout: effective_probe_timeout(),
             silent_retry_timeout: effective_silent_retry_timeout(),
+            ready_timeout: READY_TIMEOUT,
         }
     }
 
@@ -1406,14 +1408,20 @@ impl Rendezvous {
         self
     }
 
+    #[cfg(test)]
+    fn with_ready_timeout(mut self, ready_timeout: Duration) -> Self {
+        self.ready_timeout = ready_timeout;
+        self
+    }
+
     pub fn descriptor_path(&self) -> PathBuf {
         descriptor_path(&self.data_dir, &self.compat)
     }
 
     /// Return the reachable compatible daemon's descriptor, starting one if
-    /// needed. `spawn` is the caller's way to launch `--daemon` (a detached child
-    /// in production, an in-process thread in tests). Exactly one caller in a
-    /// concurrent cold start runs `spawn`.
+    /// needed. This no-process callback is for in-process fixtures; production
+    /// uses [`Self::ensure_managed`] so rendezvous can stop a failed startup.
+    /// Exactly one caller in a concurrent cold start runs `spawn`.
     pub fn ensure(
         &self,
         spawn: impl FnMut() -> Result<(), String>,
@@ -1431,17 +1439,34 @@ impl Rendezvous {
 
     pub(crate) fn ensure_known_with_budget(
         &self,
-        spawn: impl FnMut() -> Result<(), String>,
+        mut spawn: impl FnMut() -> Result<(), String>,
         budget: Option<&RecoveryBudget<'_>>,
         known: Option<&DaemonDescriptor>,
     ) -> Result<DaemonDescriptor, EnsureError> {
         crate::startup_trace::Span::start(crate::startup_trace::Stage::Discovery)
-            .finish(self.ensure_known_inner(spawn, budget, known))
+            .finish(self.ensure_known_inner(|| spawn().map(|()| None), budget, known))
+    }
+
+    pub(crate) fn ensure_managed(
+        &self,
+        spawn: impl FnMut() -> Result<std::process::Child, String>,
+    ) -> Result<DaemonDescriptor, EnsureError> {
+        self.ensure_known_managed_with_budget(spawn, None, None)
+    }
+
+    pub(crate) fn ensure_known_managed_with_budget(
+        &self,
+        mut spawn: impl FnMut() -> Result<std::process::Child, String>,
+        budget: Option<&RecoveryBudget<'_>>,
+        known: Option<&DaemonDescriptor>,
+    ) -> Result<DaemonDescriptor, EnsureError> {
+        crate::startup_trace::Span::start(crate::startup_trace::Stage::Discovery)
+            .finish(self.ensure_known_inner(|| spawn().map(Some), budget, known))
     }
 
     fn ensure_known_inner(
         &self,
-        mut spawn: impl FnMut() -> Result<(), String>,
+        mut spawn: impl FnMut() -> Result<Option<std::process::Child>, String>,
         budget: Option<&RecoveryBudget<'_>>,
         known: Option<&DaemonDescriptor>,
     ) -> Result<DaemonDescriptor, EnsureError> {
@@ -1525,19 +1550,40 @@ impl Rendezvous {
             if let Some(budget) = budget {
                 budget.remaining()?;
             }
-            crate::startup_trace::Span::start(crate::startup_trace::Stage::Spawn).finish(spawn())?;
+            let mut child = crate::startup_trace::Span::start(crate::startup_trace::Stage::Spawn)
+                .finish(spawn())?;
             // Once spawned, retain the existing readiness window under election.
             // EOF must not release it early and let another adapter double-spawn.
             let not_cancelled = std::sync::atomic::AtomicBool::new(false);
-            let startup_budget = budget.map(|_| RecoveryBudget::new(READY_TIMEOUT, &not_cancelled));
+            let startup_budget =
+                budget.map(|_| RecoveryBudget::new(self.ready_timeout, &not_cancelled));
 
             // Wait for readiness while still holding the lock, so no second
             // contender spawns a daemon of its own. Until the daemon is ready,
             // silence and refusals both just mean "not answering yet", so every
             // non-live outcome keeps polling inside the budget.
-            return crate::startup_trace::Span::start(crate::startup_trace::Stage::Readiness)
-                .finish(self.wait_until_ready(&path, startup_budget.as_ref(), known))
-                .map_err(EnsureError::from);
+            let ready = crate::startup_trace::Span::start(crate::startup_trace::Stage::Readiness)
+                .finish(self.wait_until_ready(&path, startup_budget.as_ref(), known));
+            return match ready {
+                Ok(descriptor) => {
+                    if let Some(child) = child.take() {
+                        if child.id() == descriptor.pid {
+                            reap_child(child);
+                        } else {
+                            stop_child(child);
+                        }
+                    }
+                    Ok(descriptor)
+                }
+                Err(error) => {
+                    if let Some(child) = child.take() {
+                        let pid = child.id();
+                        stop_child(child);
+                        clear_spawned_child_descriptor(&path, &self.compat, pid);
+                    }
+                    Err(EnsureError::from(error))
+                }
+            };
         }
         Err("the daemon descriptor changed repeatedly during startup"
             .to_string()
@@ -1550,7 +1596,7 @@ impl Rendezvous {
         budget: Option<&RecoveryBudget<'_>>,
         known: Option<&DaemonDescriptor>,
     ) -> Result<DaemonDescriptor, String> {
-        let deadline = Instant::now() + READY_TIMEOUT;
+        let deadline = Instant::now() + self.ready_timeout;
         // A new daemon usually answers within a few milliseconds, so start with
         // short polls instead of making every cold start wait a full READY_POLL.
         let mut poll = Duration::from_millis(5);
@@ -1635,6 +1681,34 @@ impl Rendezvous {
             }
             std::thread::sleep(READY_POLL);
         }
+    }
+}
+
+fn reap_child(mut child: std::process::Child) {
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+}
+
+fn stop_child(mut child: std::process::Child) {
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// Remove only the descriptor still published by this failed startup. The
+/// election lock excludes another rendezvous winner; the descriptor lock and
+/// snapshot check protect a daemon that has already replaced its own pointer.
+fn clear_spawned_child_descriptor(path: &Path, compat: &CompatKey, pid: u32) {
+    let Some(seen) = read_descriptor(path)
+        .filter(|descriptor| descriptor.pid == pid && descriptor.claims_compat(compat))
+    else {
+        return;
+    };
+    let Ok(_descriptor_lock) = registry::lock_at_for(path, DESCRIPTOR_LOCK_TIMEOUT) else {
+        return;
+    };
+    if read_descriptor(path).as_ref() == Some(&seen) {
+        clear_descriptor_locked(path);
     }
 }
 
@@ -1897,6 +1971,136 @@ mod tests {
                 .spawn()
                 .unwrap()
         }
+    }
+
+    const READINESS_TEST_CHILD_DIR: &str = "TOOLPORT_TEST_READINESS_CHILD_DIR";
+
+    #[test]
+    fn readiness_timeout_child_process() {
+        let Some(dir) = std::env::var_os(READINESS_TEST_CHILD_DIR).map(PathBuf::from) else {
+            return;
+        };
+        let key = compat("test", &dir);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let descriptor = DaemonDescriptor::new(
+            listener.local_addr().unwrap().to_string(),
+            "readiness-test-child",
+            &key,
+        );
+        write_descriptor(&descriptor_path(&dir, &key), &descriptor).unwrap();
+        let stop = dir.join("readiness-test-child.stop");
+        while !stop.exists() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    struct ReadinessChildStop {
+        dir: PathBuf,
+        pid: Arc<std::sync::Mutex<Option<u32>>>,
+    }
+
+    impl Drop for ReadinessChildStop {
+        fn drop(&mut self) {
+            let _ = std::fs::write(self.dir.join("readiness-test-child.stop"), b"stop");
+            let pid = self.pid.lock().ok().and_then(|pid| *pid);
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while pid.is_some_and(process_exists) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+
+    fn spawn_readiness_test_child(dir: &Path) -> std::process::Child {
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "daemon::tests::readiness_timeout_child_process",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(READINESS_TEST_CHILD_DIR, dir)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap()
+    }
+
+    #[allow(clippy::zombie_processes)] // Rendezvous takes and reaps the returned child.
+    #[test]
+    fn readiness_timeout_reaps_the_spawned_daemon() {
+        let env = crate::registry::DataDirTestEnv::new("readiness-timeout");
+        let key = compat("test", &env.dir);
+        let pid = Arc::new(std::sync::Mutex::new(None));
+        let endpoint = Arc::new(std::sync::Mutex::new(None));
+        let _stop_child = ReadinessChildStop {
+            dir: env.dir.clone(),
+            pid: Arc::clone(&pid),
+        };
+        let readiness = Rendezvous::new(&env.dir, key)
+            .with_silent_timeouts(Duration::from_millis(20), Duration::from_millis(50));
+        let readiness = readiness.with_ready_timeout(Duration::from_millis(250));
+        let result = readiness.ensure_managed(|| {
+            let child = spawn_readiness_test_child(&env.dir);
+            let child_pid = child.id();
+            *pid.lock().unwrap() = Some(child_pid);
+            let path = readiness.descriptor_path();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                if let Some(descriptor) =
+                    read_descriptor(&path).filter(|descriptor| descriptor.pid == child_pid)
+                {
+                    *endpoint.lock().unwrap() = Some(descriptor.endpoint);
+                    return Ok(child);
+                }
+                if Instant::now() >= deadline {
+                    stop_child(child);
+                    return Err("test daemon did not publish its descriptor".into());
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        });
+
+        assert!(result.unwrap_err().to_string().contains("ready"));
+        assert!(
+            !process_exists(pid.lock().unwrap().unwrap()),
+            "the spawned daemon outlived the readiness failure"
+        );
+        assert_eq!(
+            read_descriptor(&readiness.descriptor_path()),
+            None,
+            "the failed child left its descriptor behind"
+        );
+        assert!(
+            std::net::TcpStream::connect(endpoint.lock().unwrap().as_ref().unwrap()).is_err(),
+            "the failed child's listener remained open"
+        );
+
+        let retry = readiness
+            .ensure(|| {
+                let _ = start_listener(&env.dir, &compat("test", &env.dir));
+                Ok(())
+            })
+            .expect("a fresh daemon can be elected after timeout cleanup");
+        assert!(probe_identity(&retry).is_ok());
+    }
+
+    #[test]
+    fn spawned_child_cleanup_preserves_a_successor_descriptor() {
+        let dir = temp_dir("readiness-successor");
+        let key = compat("test", &dir);
+        let path = descriptor_path(&dir, &key);
+        let mut spawned = DaemonDescriptor::new("127.0.0.1:1", "spawned", &key);
+        spawned.pid = 42;
+        write_descriptor(&path, &spawned).unwrap();
+        clear_spawned_child_descriptor(&path, &key, spawned.pid);
+        assert_eq!(read_descriptor(&path), None);
+
+        let mut successor = DaemonDescriptor::new("127.0.0.1:2", "successor", &key);
+        successor.pid = 43;
+        write_descriptor(&path, &successor).unwrap();
+        clear_spawned_child_descriptor(&path, &key, spawned.pid);
+        assert_eq!(read_descriptor(&path), Some(successor));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
