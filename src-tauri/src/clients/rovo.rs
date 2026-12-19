@@ -77,9 +77,15 @@ pub(super) fn check_edit(
     path: &Path,
     before: Option<&str>,
     after: Option<&str>,
+    restoring_receipt: bool,
 ) -> Result<(), String> {
     let (current, mcp) = settings(id)?;
-    if path != current {
+    // A previous file can still need a Disconnect. The current disabled
+    // list applies only to the selected file, including aliases of it.
+    if restoring_receipt && !locations::same_path(path, &current) {
+        return Ok(());
+    }
+    if !restoring_receipt && path != current {
         return Err("Rovo's MCP path changed during the edit. Scan again.".into());
     }
     if mcp.disabled_mcp_servers.is_empty() {

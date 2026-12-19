@@ -17538,6 +17538,80 @@ command = "mcp-server-memory"   # keep this note
     }
 
     #[test]
+    fn rovo_rechecks_the_selected_file_before_commit() {
+        let data = crate::registry::DataDirTestEnv::new("rovo-recheck");
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = TestHome::set(&data.dir);
+        let _clear = isolated_client_env(&data.dir);
+        let def = find_def("rovo").unwrap();
+        let path = resolved_definition_path(&def).unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let yaml = path.with_file_name("config.yml");
+        let entry = gateway_entry(None, def.id).unwrap();
+        for change in [
+            "mcp: {mcpConfigPath: ~/new.json}",
+            "mcp: {disabledMcpServers: [toolport]}",
+        ] {
+            std::fs::write(&yaml, "{}").unwrap();
+            let settings = yaml.clone();
+            mutation::BEFORE_COMMIT.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(move |_| {
+                    std::fs::write(settings, change).unwrap();
+                }));
+            });
+            let result = mutation::run(def.id, &path, def.format, || {
+                edit_format(def.format, &path, Some(&entry), false)
+            });
+            assert!(result.is_err(), "{change}");
+            assert!(!path.exists() && !data.dir.join("new.json").exists());
+            assert!(!restore::record_path(def.id, &path).unwrap().exists());
+        }
+    }
+
+    #[test]
+    fn rovo_disconnect_restores_only_the_recorded_file_after_a_switch() {
+        let data = crate::registry::DataDirTestEnv::new("rovo-restore");
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = TestHome::set(&data.dir);
+        let _clear = isolated_client_env(&data.dir);
+        let def = find_def("rovo-dev").unwrap();
+        let old = resolved_definition_path(&def).unwrap();
+        std::fs::create_dir_all(old.parent().unwrap()).unwrap();
+        let native = r#"{"mcpServers":{"local":{"command":"keep"}}}"#;
+        std::fs::write(&old, native).unwrap();
+        let entry = gateway_entry(None, def.id).unwrap();
+        mutation::run(def.id, &old, def.format, || {
+            edit_format(def.format, &old, Some(&entry), false)
+        })
+        .unwrap();
+        let connected = std::fs::read_to_string(&old).unwrap();
+        assert_ne!(connected, native);
+
+        let yaml = old.with_file_name("config.yml");
+        // A receipt must not bypass disabled entries on the active file.
+        std::fs::write(&yaml, "mcp: {disabledMcpServers: [toolport]}").unwrap();
+        let denied = disconnect::restore_path(def.id, &old, def.format, None).unwrap_err();
+        assert!(denied.contains("disabled"));
+        assert_eq!(std::fs::read_to_string(&old).unwrap(), connected);
+
+        let next = data.dir.join("new.json");
+        let settings = "mcp: {mcpConfigPath: ~/new.json, disabledMcpServers: [toolport]}";
+        std::fs::write(&next, &connected).unwrap();
+        std::fs::write(&yaml, settings).unwrap();
+        assert_eq!(resolved_definition_path(&def).unwrap(), next);
+        // A receipt does not authorize ordinary edits to a stale path.
+        assert!(mutation::run(def.id, &old, def.format, || {
+            edit_format(def.format, &old, None, false)
+        })
+        .is_err());
+        assert_eq!(std::fs::read_to_string(&old).unwrap(), connected);
+        disconnect::restore_path(def.id, &old, def.format, None).unwrap();
+        assert_eq!(std::fs::read_to_string(&old).unwrap(), native);
+        assert_eq!(std::fs::read_to_string(&next).unwrap(), connected);
+        assert_eq!(std::fs::read_to_string(&yaml).unwrap(), settings);
+    }
+
+    #[test]
     fn rovo_round_trips_explicit_transports_and_remote_headers() {
         let path = temp_path("rovo-roundtrip");
         let format = find_def("rovo-dev").unwrap().format;

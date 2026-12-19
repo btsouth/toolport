@@ -964,7 +964,7 @@ fn apply_inner(
     let Some(record) = load(client_id, path)? else {
         return Ok(false);
     };
-    mutation::disconnecting();
+    mutation::restoring_receipt(client_id, path);
     let current = if mutation::exists(path) {
         Some(read_config_file(path)?)
     } else {
