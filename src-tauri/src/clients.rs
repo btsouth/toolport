@@ -17417,6 +17417,19 @@ command = "mcp-server-memory"   # keep this note
             );
 
             let yaml = state.join("config.yml");
+            for empty_or_null in [
+                "",
+                "# comment only\n",
+                "mcp:\n",
+                "mcp:\n  mcpConfigPath:\n  disabledMcpServers:\n",
+            ] {
+                std::fs::write(&yaml, empty_or_null).unwrap();
+                assert_eq!(
+                    resolved_definition_path(&def).unwrap(),
+                    state.join("mcp.json"),
+                    "{id}: {empty_or_null:?}"
+                );
+            }
             let path = home.join(format!("{id}.json"));
             let settings =
                 format!("mcp:\n  mcpConfigPath: ~/{id}.json\n  disabledMcpServers: [paused, 'stdio:python:hello.py --verbose', 'url:https://disabled.example/mcp']\n");

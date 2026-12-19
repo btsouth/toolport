@@ -8,13 +8,13 @@ use serde_json::Value;
 #[serde(default, rename_all = "camelCase")]
 struct Mcp {
     mcp_config_path: Option<String>,
-    disabled_mcp_servers: Vec<String>,
+    disabled_mcp_servers: Option<Vec<String>>,
 }
 
 #[derive(Default, serde::Deserialize)]
 #[serde(default)]
 struct Config {
-    mcp: Mcp,
+    mcp: Option<Mcp>,
 }
 
 // Never fall back to editing the default file when an existing config can't
@@ -24,9 +24,10 @@ fn settings(id: &str) -> Result<(PathBuf, Mcp), String> {
     let yaml = default.with_file_name("config.yml");
     let mcp = if yaml.try_exists().map_err(|e| e.to_string())? {
         let text = read_config_file(&yaml)?;
-        serde_yaml::from_str::<Config>(&text)
+        serde_yaml::from_str::<Option<Config>>(&text)
             .map_err(|_| "Could not read the MCP settings in Rovo's config.yml")?
-            .mcp
+            .and_then(|config| config.mcp)
+            .unwrap_or_default()
     } else {
         Mcp::default()
     };
@@ -46,11 +47,16 @@ pub(super) fn path(id: &str) -> Result<PathBuf, String> {
 impl Mcp {
     // The Rovo Dev docs show names. The standalone CLI uses the same signatures
     // it prints when asking the user to review a server. Keep both forms safe.
+    fn disabled_list(&self) -> &[String] {
+        self.disabled_mcp_servers.as_deref().unwrap_or(&[])
+    }
+
     fn disabled(&self, server: &McpServer) -> bool {
-        if self.disabled_mcp_servers.is_empty() {
+        let disabled = self.disabled_list();
+        if disabled.is_empty() {
             return false;
         }
-        if self.disabled_mcp_servers.contains(&server.name) {
+        if disabled.contains(&server.name) {
             return true;
         }
         let signature = if let Some(command) = &server.command {
@@ -60,7 +66,7 @@ impl Mcp {
         } else {
             return false;
         };
-        self.disabled_mcp_servers.contains(&signature)
+        disabled.contains(&signature)
     }
 }
 
@@ -88,7 +94,7 @@ pub(super) fn check_edit(
     if !restoring_receipt && path != current {
         return Err("Rovo's MCP path changed during the edit. Scan again.".into());
     }
-    if mcp.disabled_mcp_servers.is_empty() {
+    if mcp.disabled_list().is_empty() {
         return Ok(());
     }
     let read = |text: Option<&str>| match text.filter(|s| !s.trim().is_empty()) {
