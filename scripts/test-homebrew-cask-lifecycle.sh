@@ -11,7 +11,8 @@
 # it disconnects anything; the test-only HOMEBREW_TOOLPORT_CASK_TEST_IGNORE_*
 # variables hide one to check that a disagreement runs nothing and says so.
 # CI only: it installs into /Applications and touches ~/Library like a user would.
-set -euo pipefail
+set -Eeuo pipefail
+trap 'echo "Cask lifecycle failed at line $LINENO: $BASH_COMMAND" >&2' ERR
 [[ "${CI:-}" == true ]] || { echo "CI only: this installs a stub Toolport.app into /Applications" >&2; exit 2; }
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 HOMEBREW_NO_ANALYTICS=1 HOMEBREW_NO_ENV_HINTS=1
@@ -43,7 +44,11 @@ EOF
   printf '#!/bin/sh\necho "%s $*" >> "%s"\ncase "$*" in *--remove-data*) echo "{\\"leftovers\\":[]}";; esac\nexit 0\n' "$1" "$calls" \
     >"$app/Contents/MacOS/toolport-gateway"
   chmod +x "$app/Contents/MacOS/conduit" "$app/Contents/MacOS/toolport-gateway"
-  hdiutil create -quiet -volname Toolport -srcfolder "$stage" -format UDZO -ov "$work/Toolport-$1.dmg"
+  # Give each fixture its own volume name and explicit filesystem headroom.
+  # Keep hdiutil diagnostics visible if image creation itself fails.
+  echo "Building the Toolport $1 fixture image"
+  hdiutil create -volname "Toolport-$1" -srcfolder "$stage" -size 64m -fs HFS+ \
+    -format UDZO -ov "$work/Toolport-$1.dmg"
 }
 
 write_cask() { # write_cask <version>

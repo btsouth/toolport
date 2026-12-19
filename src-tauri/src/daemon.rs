@@ -2081,40 +2081,69 @@ mod tests {
     fn cancelled_startup_retains_election_until_its_daemon_is_ready() {
         let env = crate::registry::DataDirTestEnv::new("recovery-startup-election");
         let key = compat("test", &env.dir);
-        let dir = env.dir.clone();
-        let worker_key = key.clone();
-        let spawns = Arc::new(AtomicUsize::new(0));
-        let first_spawns = Arc::clone(&spawns);
-        let (started_tx, started_rx) = std::sync::mpsc::channel();
-        let first = std::thread::spawn(move || {
-            let cancelled = std::sync::atomic::AtomicBool::new(false);
-            let budget = RecoveryBudget::cancellable(&cancelled);
-            Rendezvous::new(&dir, worker_key.clone()).ensure_with_budget(
-                || {
-                    first_spawns.fetch_add(1, Ordering::SeqCst);
-                    let delayed_dir = dir.clone();
-                    let delayed_key = worker_key.clone();
-                    std::thread::spawn(move || {
-                        std::thread::sleep(Duration::from_millis(200));
-                        start_listener(&delayed_dir, &delayed_key);
-                    });
-                    cancelled.store(true, Ordering::SeqCst);
-                    started_tx.send(()).unwrap();
-                    Ok(())
-                },
-                Some(&budget),
-            )
+        let dir = &env.dir;
+        let rendezvous = Rendezvous::new(dir, key.clone());
+        let cancelled = std::sync::atomic::AtomicBool::new(false);
+        let budget = RecoveryBudget::cancellable(&cancelled);
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let endpoint = server.server_addr().to_ip().unwrap().to_string();
+        let descriptor = DaemonDescriptor::new(endpoint, "test", &key);
+        let identity = serde_json::to_string(&DaemonIdentity {
+            compat: key.fingerprint(),
+            protocol: PROTOCOL_GENERATION,
+            pid: std::process::id(),
+            gateway_version: "test".into(),
+            telemetry: None,
+        })
+        .unwrap();
+
+        std::thread::scope(|scope| {
+            let check_election = || {
+                let next_probe = || {
+                    server
+                        .recv_timeout(Duration::from_secs(1))
+                        .unwrap()
+                        .expect("expected a daemon identity probe")
+                };
+                let first_probe = next_probe();
+                let lock = registry::lock_once_at(&election_lock_base(dir, &key));
+                assert!(
+                    lock.is_err() && registry::take_lock_busy(),
+                    "cancellation released the election before readiness"
+                );
+                let second = scope.spawn(|| {
+                    Rendezvous::new(dir, key.clone())
+                        .ensure(|| panic!("must not start a second daemon"))
+                        .unwrap()
+                });
+                let second_probe = next_probe();
+                for probe in [first_probe, second_probe] {
+                    assert_eq!(probe.url(), IDENTITY_PATH);
+                    probe
+                        .respond(tiny_http::Response::from_string(&identity))
+                        .unwrap();
+                }
+                second.join().unwrap()
+            };
+            let mut responder = None;
+            let first = rendezvous
+                .ensure_with_budget(
+                    || {
+                        assert!(responder.is_none(), "must spawn only once");
+                        write_descriptor(&rendezvous.descriptor_path(), &descriptor)?;
+                        cancelled.store(true, Ordering::SeqCst);
+                        // Start the clock after filesystem setup. Hold the first
+                        // readiness response until we observe the election lock
+                        // and a second caller probing the same daemon.
+                        responder = Some(scope.spawn(check_election));
+                        Ok(())
+                    },
+                    Some(&budget),
+                )
+                .unwrap();
+            assert_eq!(first, descriptor);
+            assert_eq!(responder.unwrap().join().unwrap(), first);
         });
-        started_rx.recv_timeout(Duration::from_secs(1)).unwrap();
-        let second = Rendezvous::new(&env.dir, key.clone())
-            .ensure(|| {
-                spawns.fetch_add(1, Ordering::SeqCst);
-                start_listener(&env.dir, &key);
-                Ok(())
-            })
-            .unwrap();
-        assert_eq!(first.join().unwrap().unwrap(), second);
-        assert_eq!(spawns.load(Ordering::SeqCst), 1);
     }
 
     #[test]
