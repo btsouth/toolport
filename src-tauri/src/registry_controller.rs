@@ -13198,6 +13198,98 @@ API_KEY = "synthetic-first-origin"
         openhands_reviewed_move("mixed");
     }
 
+    fn picoclaw_reviewed_move(native_add: bool) {
+        let fixture = MoveFixture::new(&Registry::default());
+        let folder = fixture.root.join("picoclaw");
+        std::fs::create_dir_all(&folder).unwrap();
+        let _home = clients::EnvRestore::set("PICOCLAW_HOME", &folder);
+        let path = folder.join("config.json");
+        let servers = serde_json::json!({
+            "git": {"enabled":true, "command":"fixture-git", "env":{"PAT":"synthetic-private-pat"}},
+            "docs": {"enabled":true, "type":"http", "url":"https://example.test/mcp", "headers":{"Authorization":"Bearer synthetic-private-header"}},
+            "off": {"enabled":false, "command":"off"}
+        });
+        let original = serde_json::json!({
+            "agents": {"defaults": {"model_name": "mine"}},
+            "tools": {"web": {"enabled": true}, "mcp": {"enabled": true, "servers": servers}}
+        });
+        let bytes = format!("{}\n", serde_json::to_string_pretty(&original).unwrap());
+        std::fs::write(&path, &bytes).unwrap();
+        let review = preview_client_setup("picoclaw").unwrap();
+        let names = review
+            .items
+            .iter()
+            .map(|item| item.name.clone())
+            .collect::<Vec<_>>();
+        assert_eq!(names, ["docs", "git"]);
+        migrate_client_reviewed_with(
+            "picoclaw",
+            None,
+            false,
+            &names,
+            &review.revision,
+            |registry, _, _, _| {
+                let text = serde_json::to_string(registry).unwrap();
+                assert!(!text.contains("synthetic-private-pat"));
+                assert!(!text.contains("synthetic-private-header"));
+                Ok(Vec::new().into())
+            },
+        )
+        .unwrap();
+        let mut connected = json_file(&path);
+        let mcp = &connected["tools"]["mcp"];
+        assert_eq!(mcp["enabled"], true);
+        assert_eq!(mcp["servers"]["toolport"]["enabled"], true);
+        assert_eq!(mcp["servers"]["off"], servers["off"]);
+        assert!(mcp["servers"].get("git").is_none());
+        assert!(mcp["servers"].get("docs").is_none());
+        assert_eq!(connected["agents"], original["agents"]);
+        if native_add {
+            connected["tools"]["mcp"]["servers"]["native"] =
+                serde_json::json!({"enabled":true, "command":"native"});
+            std::fs::write(&path, connected.to_string()).unwrap();
+        }
+        let outcome = clients::uninstall_gateway("picoclaw").unwrap();
+        clients::finish_uninstall("picoclaw", &outcome).unwrap();
+        if native_add {
+            let mut expected = original.clone();
+            expected["tools"]["mcp"]["servers"]["native"] =
+                serde_json::json!({"enabled":true, "command":"native"});
+            assert_eq!(json_file(&path), expected);
+        } else {
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), bytes);
+        }
+    }
+
+    #[test]
+    fn picoclaw_reviewed_move_restores_servers_with_mcp_still_on() {
+        picoclaw_reviewed_move(false);
+        picoclaw_reviewed_move(true);
+    }
+
+    #[test]
+    fn picoclaw_reviewed_move_is_refused_while_mcp_is_off() {
+        let fixture = MoveFixture::new(&Registry::default());
+        let folder = fixture.root.join("picoclaw");
+        std::fs::create_dir_all(&folder).unwrap();
+        let _home = clients::EnvRestore::set("PICOCLAW_HOME", &folder);
+        let path = folder.join("config.json");
+        let bytes = "{\"tools\": {\"mcp\": {\"enabled\": false, \"servers\": {\"git\": {\"enabled\": true, \"command\": \"git-mcp\"}}}}}\n";
+        std::fs::write(&path, bytes).unwrap();
+        let review = preview_client_setup("picoclaw").unwrap();
+        let error = migrate_client_reviewed_with(
+            "picoclaw",
+            None,
+            false,
+            &["git".to_string()],
+            &review.revision,
+            |_, _, _, _| Ok(Vec::new().into()),
+        )
+        .unwrap_err();
+        assert!(error.contains("Turn on MCP in PicoClaw"), "{error}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), bytes);
+    }
+
     fn enabled_names(registry: &Registry, profile: &str) -> Vec<String> {
         let mut names = registry
             .servers

@@ -73,6 +73,8 @@ pub(super) fn is_client_path_key(key: &str) -> bool {
             | "SNOWFLAKE_HOME"
             | "DEEPAGENTS_HOME"
             | "NULLCLAW_HOME"
+            | "PICOCLAW_CONFIG"
+            | "PICOCLAW_HOME"
     )
 }
 
@@ -131,6 +133,8 @@ fn parallel_client_overrides_leave_process_paths_and_other_threads_untouched() {
         "SNOWFLAKE_HOME",
         "DEEPAGENTS_HOME",
         "NULLCLAW_HOME",
+        "PICOCLAW_CONFIG",
+        "PICOCLAW_HOME",
     ];
     let inherited: Vec<_> = keys.iter().map(std::env::var_os).collect();
     let _env: Vec<_> = keys

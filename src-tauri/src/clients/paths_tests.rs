@@ -137,6 +137,9 @@ const CLIENT_PATHS: &[(&str, &str, Expect)] = &[
     ("nanobot", "JsonNanobotMcp", |h, _| {
         h.join(".nanobot/config.json")
     }),
+    ("picoclaw", "JsonPicoClawMcp", |h, _| {
+        h.join(".picoclaw/config.json")
+    }),
     ("zcode", "JsonZCodeMcp", |h, _| {
         h.join(".zcode/cli/config.json")
     }),

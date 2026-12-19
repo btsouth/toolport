@@ -2250,6 +2250,18 @@
       }
     },
     {
+      "id": "picoclaw",
+      "evidence": "documentation only",
+      "initialize": null,
+      "initialMethods": [],
+      "listChanged": {
+        "supported": null,
+        "detail": "unverified"
+      },
+      "source": "https://github.com/sipeed/picoclaw/blob/bbf6893ca7afad27f1d00a0f5a45982a549c6ed6/docs/reference/tools_configuration.md#mcp-tool",
+      "observedSessionKind": null
+    },
+    {
       "id": "zcode",
       "evidence": "documentation only",
       "initialize": null,

@@ -83,10 +83,11 @@ fn deserialize_optional_live<'de, D: serde::Deserializer<'de>>(
 
 /// Where a format keeps its name -> definition server list.
 enum Container {
-    /// A top-level JSON object, optionally one level down (`mcp.servers`).
+    /// A top-level JSON object, optionally further down (`mcp.servers`, or
+    /// PicoClaw's `tools.mcp.servers`).
     Json {
         key: &'static str,
-        nested: Option<&'static str>,
+        nested: &'static [&'static str],
     },
     Toml,
     YamlMap(&'static str),
@@ -97,7 +98,7 @@ enum Container {
 }
 
 fn container(format: Format) -> Container {
-    let json = |key| Container::Json { key, nested: None };
+    let json = |key| Container::Json { key, nested: &[] };
     match format {
         Format::JsonMcpServers
         | Format::JsonCursorMcpServers
@@ -111,11 +112,15 @@ fn container(format: Format) -> Container {
         Format::JsonNullClawMcpServers => json("mcp_servers"),
         Format::JsonZCodeMcp | Format::JsonOpenClawMcp => Container::Json {
             key: "mcp",
-            nested: Some("servers"),
+            nested: &["servers"],
         },
         Format::JsonNanobotMcp => Container::Json {
             key: "tools",
-            nested: Some("mcpServers"),
+            nested: &["mcpServers"],
+        },
+        Format::JsonPicoClawMcp => Container::Json {
+            key: "tools",
+            nested: &["mcp", "servers"],
         },
         Format::JsonServers => json("servers"),
         Format::JsonMcp | Format::JsonOpenCodeMcp => json("mcp"),
@@ -140,7 +145,7 @@ fn container_in(format: Format, root: &serde_json::Value) -> Container {
     {
         return Container::Json {
             key: "mcp",
-            nested: Some("servers"),
+            nested: &["servers"],
         };
     }
     container(format)
@@ -178,8 +183,11 @@ pub(super) fn server_container(format: Format, root: &serde_json::Value) -> serd
     }
     match container(format) {
         Container::Json { key, nested } => {
-            let value = &root[key];
-            nested.map_or_else(|| value.clone(), |key| value[key].clone())
+            let mut value = &root[key];
+            for key in nested {
+                value = &value[*key];
+            }
+            value.clone()
         }
         Container::Toml => root["mcp_servers"].clone(),
         Container::YamlMap(key) | Container::YamlList(key) => root[key].clone(),
@@ -689,8 +697,8 @@ pub(super) fn remove_selected(format: Format, path: &Path, names: &[String]) -> 
             let original = read_config_file(path)?;
             let mut root = read_existing_json(&original, true)?;
             let mut servers = root.get_mut(key);
-            if let Some(nested) = nested {
-                servers = servers.and_then(|v| v.get_mut(nested));
+            for nested in nested {
+                servers = servers.and_then(|v| v.get_mut(*nested));
             }
             let servers = servers
                 .and_then(|v| v.as_object_mut())
@@ -699,7 +707,7 @@ pub(super) fn remove_selected(format: Format, path: &Path, names: &[String]) -> 
                 servers.remove(name);
             }
             // OpenCode 2.x still loads 1.x entries beside its `mcp.servers` map.
-            if nested.is_some() && matches!(format, Format::JsonOpenCodeMcp) {
+            if !nested.is_empty() && matches!(format, Format::JsonOpenCodeMcp) {
                 if let Some(mcp) = root.get_mut(key).and_then(|v| v.as_object_mut()) {
                     for name in names {
                         if !opencode_container_key(mcp, name) {
@@ -790,8 +798,8 @@ pub(super) fn backfill_identity(
             let mut servers = root
                 .get_mut(container_key)
                 .ok_or("Missing server container")?;
-            if let Some(nested) = nested {
-                servers = servers.get_mut(nested).ok_or("Missing server container")?;
+            for nested in nested {
+                servers = servers.get_mut(*nested).ok_or("Missing server container")?;
             }
             let entry = servers.get_mut(name).ok_or("Missing owned gateway")?;
             let env_key = if matches!(format, Format::JsonOpenCodeMcp) {
@@ -1066,8 +1074,8 @@ fn extract(format: Format, text: &str) -> Result<Vec<Moved>, String> {
                 root = serde_json::json!({"mcpServers": openhands::server_map(&root)?});
             }
             let mut servers = root.get(key).cloned();
-            if let Some(nested) = nested {
-                servers = servers.and_then(|value| value.get(nested).cloned());
+            for nested in nested {
+                servers = servers.and_then(|value| value.get(*nested).cloned());
             }
             // OpenCode: the 2.x map and 1.x entries, never `servers`/`timeout` themselves.
             if matches!(format, Format::JsonOpenCodeMcp) {
@@ -1207,14 +1215,16 @@ fn insert_missing(
             let mut servers = object
                 .entry(key)
                 .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
-            if let Some(nested) = nested {
+            let mut at = key.to_string();
+            for nested in nested {
                 servers = servers
                     .as_object_mut()
                     .ok_or(format!(
-                        "'{key}' must be an object; leaving the client config untouched."
+                        "'{at}' must be an object; leaving the client config untouched."
                     ))?
-                    .entry(nested)
+                    .entry(*nested)
                     .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+                at = format!("{at}.{nested}");
             }
             let servers = servers
                 .as_object_mut()

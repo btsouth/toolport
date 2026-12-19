@@ -72,6 +72,7 @@ mod data_dir_pin_tests;
 pub(crate) mod nanobot;
 pub(crate) mod openclaw;
 mod openhands;
+mod picoclaw;
 #[cfg(test)]
 mod round3_tests;
 #[cfg(test)]
@@ -272,6 +273,10 @@ enum Format {
     /// nanobot's strict JSON `config.json`, servers under the nested
     /// `tools.mcpServers` map with nanobot's `type` names; see `nanobot`.
     JsonNanobotMcp,
+    /// PicoClaw's strict JSON `config.json`, servers under `tools.mcp.servers`,
+    /// each with its own `enabled` beside the global `tools.mcp.enabled`; see
+    /// `picoclaw`.
+    JsonPicoClawMcp,
 }
 
 struct CombinedToolNameBudget {
@@ -1174,6 +1179,7 @@ fn resolve_client_config_path(
         "openclaw" => home.join(".openclaw").join("openclaw.json"),
         "openhands" => home.join(".openhands").join("mcp.json"),
         "nanobot" => home.join(".nanobot").join("config.json"),
+        "picoclaw" => home.join(".picoclaw").join("config.json"),
         "command-code" => home.join(".commandcode").join("mcp.json"),
         "workbuddy" => home.join(".workbuddy").join("mcp.json"),
         "workbuddy-ai" => home.join(".workbuddy-ai").join("mcp.json"),
@@ -1886,6 +1892,7 @@ fn resolve_client_config_path_linux_in(
         "openclaw" => home.join(".openclaw").join("openclaw.json"),
         "openhands" => home.join(".openhands").join("mcp.json"),
         "nanobot" => home.join(".nanobot").join("config.json"),
+        "picoclaw" => home.join(".picoclaw").join("config.json"),
         "command-code" => home.join(".commandcode").join("mcp.json"),
         "workbuddy" => home.join(".workbuddy").join("mcp.json"),
         "workbuddy-ai" => home.join(".workbuddy-ai").join("mcp.json"),
@@ -3825,6 +3832,20 @@ fn defs() -> Vec<ClientDef> {
             // HKUDS nanobot's instance config. `--home` and `--config` pick
             // another one per run, which Toolport can't see.
             path: || Some(nanobot::home_dir(&home()?).join("config.json")),
+            plugin_scan: None,
+        },
+        ClientDef {
+            location: None,
+            id: "picoclaw",
+            discovery: discovery::capabilities("picoclaw"),
+            tool_names: None,
+            name: "PicoClaw",
+            format: Format::JsonPicoClawMcp,
+            uses_connectors: false,
+            // `$PICOCLAW_CONFIG`, else `$PICOCLAW_HOME/config.json`, else
+            // `~/.picoclaw/config.json` on every platform. See GetConfigPath in
+            // https://github.com/sipeed/picoclaw/blob/main/cmd/picoclaw/internal/helpers.go
+            path: picoclaw::path,
             plugin_scan: None,
         },
         ClientDef {
@@ -6171,6 +6192,11 @@ pub(crate) fn import_definition(
             .map(|definition| nanobot::normalized_server(name, &definition))
             .transpose();
     }
+    if matches!(def.format, Format::JsonPicoClawMcp) {
+        return definition
+            .map(|definition| picoclaw::normalized_server(name, &definition))
+            .transpose();
+    }
     Ok(definition)
 }
 
@@ -6192,6 +6218,9 @@ pub(crate) fn validate_client_import(
             openhands::validate_import(Path::new(&client.config_path), names, migration)?
         }
         Some("nanobot") => nanobot::validate_import(Path::new(&client.config_path), names)?,
+        Some("picoclaw") => {
+            picoclaw::validate_import(Path::new(&client.config_path), names, migration)?
+        }
         _ => {}
     }
     Ok(())
@@ -6244,6 +6273,7 @@ fn parse_client_content(format: Format, content: &str) -> Result<Vec<McpServer>,
         Format::JsonOpenClawMcp => openclaw::parse(content),
         Format::JsonOpenHandsMcpServers => openhands::parse(content),
         Format::JsonNanobotMcp => nanobot::parse(content),
+        Format::JsonPicoClawMcp => picoclaw::parse(content),
         Format::JsonServers => parse_json(content, "servers"),
         Format::JsonMcp => parse_json(content, "mcp"),
         Format::JsonOpenCodeMcp => parse_opencode_json(content),
@@ -9578,6 +9608,7 @@ fn write_format(
         Format::JsonOpenClawMcp => openclaw::write_servers(path, servers)?,
         Format::JsonOpenHandsMcpServers => openhands::write_servers(path, servers)?,
         Format::JsonNanobotMcp => nanobot::write_servers(path, servers)?,
+        Format::JsonPicoClawMcp => picoclaw::write_servers(path, servers)?,
         Format::JsonServers => write_json_with(
             path,
             "servers",
@@ -10514,6 +10545,7 @@ fn config_is_whole_app_state(client_id: &str) -> bool {
             | "reasonix"
             | "openclaw"
             | "nanobot"
+            | "picoclaw"
             | "nullclaw"
             | "tabnine-cli"
             | "codebuddy-code"
@@ -10592,6 +10624,7 @@ fn edit_format(
         Format::JsonOpenClawMcp => openclaw::edit_gateway(path, entry)?,
         Format::JsonOpenHandsMcpServers => openhands::edit_gateway(path, entry)?,
         Format::JsonNanobotMcp => nanobot::edit_gateway(path, entry)?,
+        Format::JsonPicoClawMcp => picoclaw::edit_gateway(path, entry)?,
         Format::JsonServers => edit_json_gateway_with(
             path,
             "servers",
@@ -12186,6 +12219,8 @@ fn isolated_client_env(root: &Path) -> Vec<EnvRestore> {
         "SNOWFLAKE_HOME",
         "DEEPAGENTS_HOME",
         "NULLCLAW_HOME",
+        "PICOCLAW_CONFIG",
+        "PICOCLAW_HOME",
     ]
     .into_iter()
     .map(|key| EnvRestore::set(key, Path::new("")))
