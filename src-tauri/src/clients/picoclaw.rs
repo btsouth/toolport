@@ -31,8 +31,10 @@ const UNTOUCHED: &str = "leaving the PicoClaw config untouched";
 const CONFIG_VERSION: u64 = 3;
 
 /// PicoClaw settings a Toolport server can't carry, so importing a server that
-/// sets one would change how it runs.
-const NOT_IMPORTED: &[&str] = &["env_file"];
+/// sets one would change how it runs. `deferred` hides a server's tools behind
+/// PicoClaw's tool discovery; moved behind the gateway they would follow the
+/// gateway's setting instead.
+const NOT_IMPORTED: &[&str] = &["env_file", "deferred"];
 
 /// PicoClaw settings a user may add to the Toolport entry, kept when Toolport
 /// rewrites it.
@@ -43,7 +45,7 @@ const GATEWAY_SETTINGS: &[&str] = &["deferred"];
 /// empty variable as unset and uses a relative one from its working directory,
 /// which Toolport can't know, so a relative value leaves the client unresolved.
 pub(super) fn resolve_path(
-    home: &Path,
+    home: Option<&Path>,
     env: &dyn Fn(&str) -> Option<std::ffi::OsString>,
 ) -> Option<PathBuf> {
     let set = |key: &str| env(key).filter(|value| !value.is_empty());
@@ -53,11 +55,11 @@ pub(super) fn resolve_path(
     if let Some(dir) = set("PICOCLAW_HOME") {
         return absolute_env_dir(Some(dir)).map(|dir| dir.join("config.json"));
     }
-    Some(home.join(".picoclaw").join("config.json"))
+    Some(home?.join(".picoclaw").join("config.json"))
 }
 
 pub(super) fn path() -> Option<PathBuf> {
-    resolve_path(&home()?, &client_path_env)
+    resolve_path(home().as_deref(), &client_path_env)
 }
 
 /// Parse PicoClaw's strict JSON object. Repeated keys are refused for every
@@ -210,11 +212,14 @@ pub(super) fn normalized_server(name: &str, definition: &Value) -> Result<Value,
     Ok(Value::Object(value))
 }
 
-/// The servers PicoClaw starts once MCP is on, for import and the client list.
+/// The servers PicoClaw starts once MCP is on, for import and the client list,
+/// plus any entry in Toolport's slot the user turned off: it still counts as
+/// connected (so Disconnect, launch repair and binary cleanup see it), and a
+/// customized one there goes through Connect's confirmation like any other.
 fn inventory(servers: &Map<String, Value>) -> Vec<McpServer> {
     let mut inventory: Vec<McpServer> = servers
         .iter()
-        .filter(|(_, definition)| enabled(definition))
+        .filter(|(name, definition)| enabled(definition) || in_gateway_slot(name, definition))
         // PicoClaw reports an incomplete entry and still starts the others.
         .filter_map(|(name, definition)| {
             normalized_server(name, definition)
@@ -231,8 +236,12 @@ pub(super) fn parse(content: &str) -> Result<Vec<McpServer>, String> {
 }
 
 fn is_gateway(name: &str, definition: &Value) -> bool {
-    transport(definition) == Some("stdio")
-        && gateway_edit_matches(name, definition.get("command").and_then(Value::as_str))
+    transport(definition) == Some("stdio") && in_gateway_slot(name, definition)
+}
+
+/// An entry under a name Toolport reserves for its gateway, whatever its transport.
+fn in_gateway_slot(name: &str, definition: &Value) -> bool {
+    gateway_edit_matches(name, definition.get("command").and_then(Value::as_str))
 }
 
 /// Turning MCP on starts every enabled server. When MCP is off and a server
@@ -278,7 +287,7 @@ fn importable(name: &str, definition: &Value, migration: bool) -> Result<(), Str
     if let Some(field) = NOT_IMPORTED.iter().find(|field| {
         definition
             .get(**field)
-            .is_some_and(|value| value.as_str() != Some(""))
+            .is_some_and(|value| !value.is_null() && value.as_str() != Some(""))
     }) {
         return Err(format!(
             "Cannot import PicoClaw server '{name}': Toolport can't keep its '{field}' setting. Keep this server in PicoClaw, or set up the same behavior in Toolport by hand first."
@@ -443,6 +452,78 @@ pub(super) fn write_servers(path: &Path, entries: &[ServerEntry]) -> Result<(), 
         servers.insert(entry.name.clone(), value);
     }
     write_map(path, root, original.as_deref(), servers, turn_on)
+}
+
+/// `server` without the settings PicoClaw users change on Toolport's entry
+/// (`enabled` and [`GATEWAY_SETTINGS`]), for entries in Toolport's slot, so
+/// turning the gateway off is not taken as a customization.
+fn without_gateway_settings(name: &str, server: Option<&Value>) -> Option<Value> {
+    let mut server = server?.clone();
+    if in_gateway_slot(name, &server) {
+        if let Some(map) = server.as_object_mut() {
+            map.remove("enabled");
+            for key in GATEWAY_SETTINGS {
+                map.remove(*key);
+            }
+        }
+    }
+    Some(server)
+}
+
+/// Disconnect after the file changed since Connect: undo Toolport's own edits to
+/// `tools.mcp.servers` one entry at a time, from `baseline` (the servers before
+/// Connect) and `written` (what Toolport last wrote). An entry that still
+/// matches Toolport's write goes back to what it was, so a definition Connect
+/// replaced in Toolport's slot is restored and the gateway removed; an entry the
+/// user added or changed since stays, even under a name Toolport reserves.
+/// `owned` names gateway entries already in `baseline` from an older Toolport,
+/// which leave with ours. `tools.mcp.enabled` keeps its current value unless no
+/// server is left, as `picoclaw mcp remove` leaves it.
+pub(super) fn undo_servers(
+    path: &Path,
+    baseline: &Value,
+    written: Option<&str>,
+    owned: &[String],
+) -> Result<(), String> {
+    let mut before = server_map(baseline)?;
+    for name in owned {
+        before.remove(name);
+    }
+    let written = match written {
+        Some(text) => server_map(&root_from_content(text)?)?,
+        None => Map::new(),
+    };
+    let (root, original) = read_root(path)?;
+    let latest = server_map(&root)?;
+    let mut servers = latest.clone();
+    let names: std::collections::BTreeSet<&String> = before.keys().chain(written.keys()).collect();
+    for name in names {
+        let (was, ours) = (before.get(name), written.get(name));
+        if was == ours {
+            continue;
+        }
+        // The same server under a name with different case is the user's, unless
+        // Toolport wrote that name (its gateway replacing a `Toolport` entry).
+        if !latest.contains_key(name)
+            && latest
+                .keys()
+                .any(|key| key.eq_ignore_ascii_case(name) && !written.contains_key(key))
+        {
+            continue;
+        }
+        if without_gateway_settings(name, latest.get(name)) != without_gateway_settings(name, ours)
+        {
+            continue;
+        }
+        match was {
+            Some(server) => servers.insert(name.clone(), server.clone()),
+            None => servers.remove(name),
+        };
+    }
+    if servers == latest {
+        return Ok(());
+    }
+    write_map(path, root, original.as_deref(), servers, false)
 }
 
 #[cfg(test)]

@@ -95,30 +95,36 @@ fn picoclaw_path_follows_config_then_home_then_default() {
         }
     }
     let default = home.join(".picoclaw").join("config.json");
-    assert_eq!(resolve_path(&home, &env(None, None)), Some(default.clone()));
+    assert_eq!(
+        resolve_path(Some(&home), &env(None, None)),
+        Some(default.clone())
+    );
     // PICOCLAW_HOME moves the folder; PICOCLAW_CONFIG names the file and wins.
     assert_eq!(
-        resolve_path(&home, &env(None, Some(&custom))),
+        resolve_path(Some(&home), &env(None, Some(&custom))),
         Some(custom.join("config.json"))
     );
     assert_eq!(
-        resolve_path(&home, &env(Some(&file), Some(&custom))),
+        resolve_path(Some(&home), &env(Some(&file), Some(&custom))),
         Some(file.clone())
     );
-    assert_eq!(resolve_path(&home, &env(Some(&file), None)), Some(file));
+    assert_eq!(
+        resolve_path(Some(&home), &env(Some(&file), None)),
+        Some(file)
+    );
     // PicoClaw treats an empty variable as unset.
     let empty = |key: &str| -> Option<OsString> {
         matches!(key, "PICOCLAW_CONFIG" | "PICOCLAW_HOME").then(OsString::new)
     };
-    assert_eq!(resolve_path(&home, &empty), Some(default));
+    assert_eq!(resolve_path(Some(&home), &empty), Some(default));
     // A relative value depends on PicoClaw's working directory: unresolved,
     // never a guess at another file.
     let relative = Path::new("relative");
     assert_eq!(
-        resolve_path(&home, &env(Some(relative), Some(&custom))),
+        resolve_path(Some(&home), &env(Some(relative), Some(&custom))),
         None
     );
-    assert_eq!(resolve_path(&home, &env(None, Some(relative))), None);
+    assert_eq!(resolve_path(Some(&home), &env(None, Some(relative))), None);
 }
 
 #[test]
@@ -775,4 +781,191 @@ fn picoclaw_move_restore_names_the_level_that_is_not_an_object() {
     };
     assert!(error.contains("'tools.mcp' must be an object"), "{error}");
     assert_eq!(std::fs::read_to_string(&path).unwrap(), broken);
+}
+
+#[test]
+fn picoclaw_path_honors_its_variables_without_a_home() {
+    let file = std::env::temp_dir().join("pico.json");
+    let dir = std::env::temp_dir().join("pico-home");
+    let set = |key: &str| match key {
+        "PICOCLAW_CONFIG" => Some(file.clone().into_os_string()),
+        _ => None,
+    };
+    assert_eq!(resolve_path(None, &set), Some(file.clone()));
+    let home = |key: &str| (key == "PICOCLAW_HOME").then(|| dir.clone().into_os_string());
+    assert_eq!(resolve_path(None, &home), Some(dir.join("config.json")));
+    assert_eq!(resolve_path(None, &|_: &str| None), None);
+}
+
+#[test]
+fn picoclaw_lists_entries_in_toolport_slot_even_when_turned_off() {
+    let content = config(serde_json::json!({"enabled": true, "servers": {
+        "toolport": {"enabled": false, "type": "stdio", "command": "/old/toolport-gateway", "args": []},
+        "off": {"enabled": false, "command": "node"},
+        "on": {"enabled": true, "command": "node"}
+    }}));
+    let names: Vec<_> = parse(&content)
+        .unwrap()
+        .into_iter()
+        .map(|s| s.name)
+        .collect();
+    assert_eq!(names, ["on", "toolport"]);
+    // A turned-off entry of the user's own in Toolport's slot, local or remote, is
+    // listed too, so Connect sees the slot taken and asks before replacing it.
+    for custom in [
+        serde_json::json!({"enabled": false, "command": "node", "args": ["mine.js"]}),
+        serde_json::json!({"enabled": false, "type": "http", "url": "https://mine.example.com/mcp"}),
+    ] {
+        let content = config(serde_json::json!({"enabled": true, "servers": {"toolport": custom}}));
+        let rows = parse(&content).unwrap();
+        assert_eq!(rows.len(), 1, "{custom}");
+        assert!(owned_gateway_entry(&rows).is_some(), "{custom}");
+    }
+}
+
+#[test]
+fn picoclaw_production_turned_off_gateway_stays_connected() {
+    let fixture = paths_tests::Fixture::new("picoclaw-gateway-off");
+    let path = fixture.home.join(".picoclaw/config.json");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, config(Value::Null)).unwrap();
+    install_gateway("picoclaw", None).unwrap();
+    let mut root = read(&path);
+    root["tools"]["mcp"]["servers"][GATEWAY_ENTRY_NAME]["enabled"] = Value::Bool(false);
+    paths_tests::write(&path, &root);
+    assert!(detect_client("picoclaw").unwrap().gateway_installed);
+    // Disconnect still removes it, even though the file changed since Connect.
+    let outcome = uninstall_gateway("picoclaw").unwrap();
+    finish_uninstall("picoclaw", &outcome).unwrap();
+    assert_eq!(
+        read(&path)["tools"]["mcp"],
+        serde_json::json!({"enabled": false})
+    );
+}
+
+#[test]
+fn picoclaw_production_turned_off_custom_entry_in_toolport_slot_is_customized() {
+    let fixture = paths_tests::Fixture::new("picoclaw-custom-off");
+    let path = fixture.home.join(".picoclaw/config.json");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &path,
+        config(serde_json::json!({"enabled": true, "servers": {
+            "toolport": {"enabled": false, "command": "node", "args": ["mine.js"]}
+        }})),
+    )
+    .unwrap();
+    let row = detect_client("picoclaw").unwrap();
+    assert!(row.gateway_installed);
+    assert_eq!(
+        resolve_entry_state(&row.servers, None),
+        GatewayEntryState::Customized
+    );
+}
+
+/// Connect, then let `edit` change the file, then Disconnect; returns the servers left.
+fn disconnect_after(label: &str, servers: Value, edit: impl Fn(&mut Value)) -> Value {
+    let fixture = paths_tests::Fixture::new(label);
+    let path = fixture.home.join(".picoclaw/config.json");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &path,
+        config(serde_json::json!({"enabled": true, "servers": servers})),
+    )
+    .unwrap();
+    install_gateway("picoclaw", None).unwrap();
+    let mut root = read(&path);
+    root["agents"]["defaults"]["model_name"] = serde_json::json!("changed");
+    edit(&mut root);
+    paths_tests::write(&path, &root);
+    let outcome = uninstall_gateway("picoclaw").unwrap();
+    finish_uninstall("picoclaw", &outcome).unwrap();
+    let after = read(&path);
+    assert_eq!(after["agents"]["defaults"]["model_name"], "changed");
+    after["tools"]["mcp"]["servers"].clone()
+}
+
+#[test]
+fn picoclaw_production_disconnect_after_edits_restores_the_entry_connect_replaced() {
+    let custom = serde_json::json!({"enabled": true, "command": "node", "args": ["mine.js"]});
+    let git = serde_json::json!({"enabled": true, "command": "git-mcp"});
+    let left = disconnect_after(
+        "picoclaw-reset",
+        serde_json::json!({"toolport": custom, "git": git}),
+        |_| {},
+    );
+    assert_eq!(left, serde_json::json!({"toolport": custom, "git": git}));
+    // The same under a name that differs from Toolport's only in case.
+    let left = disconnect_after(
+        "picoclaw-reset-case",
+        serde_json::json!({"Toolport": custom, "git": git}),
+        |_| {},
+    );
+    assert_eq!(left, serde_json::json!({"Toolport": custom, "git": git}));
+}
+
+#[test]
+fn picoclaw_production_disconnect_after_edits_keeps_what_the_user_changed() {
+    let git = serde_json::json!({"enabled": true, "command": "git-mcp"});
+    // The user's own `conduit`, added after Connect, stays.
+    let conduit = serde_json::json!({"enabled": true, "type": "stdio", "command": "my-conduit"});
+    let left = disconnect_after(
+        "picoclaw-conduit",
+        serde_json::json!({"git": git}),
+        |root| {
+            root["tools"]["mcp"]["servers"]["conduit"] = conduit.clone();
+        },
+    );
+    assert_eq!(left, serde_json::json!({"git": git, "conduit": conduit}));
+    // A gateway entry the user pointed at their own wrapper stays too.
+    let left = disconnect_after(
+        "picoclaw-wrapper",
+        serde_json::json!({"git": git}),
+        |root| {
+            root["tools"]["mcp"]["servers"][GATEWAY_ENTRY_NAME]["command"] =
+                serde_json::json!("custom-wrapper");
+        },
+    );
+    assert_eq!(left[GATEWAY_ENTRY_NAME]["command"], "custom-wrapper");
+    assert_eq!(left["git"], git);
+    // Turning the gateway off or deferring it is not a change of its own: it leaves.
+    let left = disconnect_after(
+        "picoclaw-deferred",
+        serde_json::json!({"git": git}),
+        |root| {
+            let gateway = &mut root["tools"]["mcp"]["servers"][GATEWAY_ENTRY_NAME];
+            gateway["enabled"] = Value::Bool(false);
+            gateway["deferred"] = Value::Bool(true);
+        },
+    );
+    assert_eq!(left, serde_json::json!({"git": git}));
+}
+
+#[test]
+fn picoclaw_production_disconnect_after_edits_removes_an_older_gateway() {
+    let git = serde_json::json!({"enabled": true, "command": "git-mcp"});
+    let left = disconnect_after(
+        "picoclaw-legacy",
+        serde_json::json!({
+            "git": git,
+            "conduit": {"enabled": true, "type": "stdio", "command": "/old/conduit-gateway"}
+        }),
+        |_| {},
+    );
+    assert_eq!(left, serde_json::json!({"git": git}));
+}
+
+#[test]
+fn picoclaw_import_refuses_deferred_servers() {
+    let dir = Dir::new("deferred");
+    let path = dir.file(&config(serde_json::json!({"enabled": true, "servers": {
+        "hidden": {"enabled": true, "deferred": true, "command": "node"},
+        "shown": {"enabled": true, "deferred": false, "command": "node"},
+        "default": {"enabled": true, "deferred": null, "command": "node"}
+    }})));
+    for name in ["hidden", "shown"] {
+        let error = validate_import(&path, &[name.to_string()], true).unwrap_err();
+        assert!(error.contains("deferred"), "{error}");
+    }
+    validate_import(&path, &["default".to_string()], true).unwrap();
 }

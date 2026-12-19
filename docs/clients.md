@@ -366,14 +366,18 @@ folder. The file holds all of PicoClaw's settings and is strict JSON; Toolport
 changes only `tools.mcp` and keeps the rest of the text as it was.
 
 PicoClaw starts a server only when both `tools.mcp.enabled` and the server's
-own `enabled` are `true`, and Toolport lists only servers with `enabled: true`.
+own `enabled` are `true`, and Toolport lists only servers with `enabled: true`,
+plus an entry named `toolport` (or the older `conduit`) that you turned off, so
+it still counts as connected.
 Connect adds the gateway with `enabled: true` and turns `tools.mcp.enabled` on,
 as `picoclaw mcp add` does. If MCP is off while another server is enabled,
 turning MCP on would start that server too, so Toolport leaves the file
 untouched and asks you to turn on MCP in PicoClaw yourself first. Disconnect
 removes the gateway and turns MCP off only when no other server is left, as
 `picoclaw mcp remove` does; if the file is unchanged since Connect, Disconnect
-puts the original file back. If you turn MCP off while the gateway is there,
+puts the original file back. If it changed, Disconnect undoes only Toolport's own
+edits to `tools.mcp.servers`: an entry Connect replaced comes back, and an entry
+you added or changed since stays. If you turn MCP off while the gateway is there,
 Toolport leaves it off when it reconnects or repairs the gateway at launch. A
 `config.json` that Toolport creates gets PicoClaw's current `version` (3), so
 PicoClaw doesn't migrate it. `PICOCLAW_TOOLS_MCP_ENABLED` in PicoClaw's
@@ -382,8 +386,8 @@ environment overrides the file's setting; Toolport goes by the file.
 PicoClaw refuses a config with fields it doesn't know, so Toolport writes only
 `enabled`, `type`, `command`, `args` and `env` (or `url` and `headers`), always
 with an explicit `type`. A server that needs a working directory can't be
-written. Import refuses a server that uses `env_file`, and Move into gateway
-refuses turned-off servers.
+written. Import refuses a server that uses `env_file` or sets `deferred`, and
+Move into gateway refuses turned-off servers.
 
 ### ZCode setup
 

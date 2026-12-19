@@ -1081,14 +1081,29 @@ fn apply_inner(
         moved::restore(client_id, format, path)?;
         return Ok(true);
     }
-    // PicoClaw keeps `tools.mcp.enabled` beside its server map. Undoing Toolport's
-    // write as a whole would turn MCP back off under servers added since Connect,
-    // so put moved servers back first and then remove only our entry: MCP goes off
-    // only when no server is left. The unchanged-file path above still restores
-    // the original bytes.
+    // PicoClaw keeps `tools.mcp.enabled` beside its server map, two levels down
+    // in `tools.mcp.servers`. Undoing Toolport's write as a whole would turn MCP
+    // back off under servers added since Connect, so put moved servers back first
+    // and then undo our edits to the server map entry by entry: MCP goes off only
+    // when no server is left. The unchanged-file path above still restores the
+    // original bytes.
     if matches!(format, Format::JsonPicoClawMcp) {
         moved::restore(client_id, format, path)?;
-        super::picoclaw::edit_gateway(path, None)?;
+        let original = mutation::value(format, record.original.as_deref())?;
+        let owned: Vec<String> = record
+            .preexisting_gateways
+            .iter()
+            .filter(|name| {
+                let entry = |root: &Value| {
+                    super::picoclaw::server_map(root)
+                        .ok()
+                        .and_then(|servers| servers.get(name.as_str()).cloned())
+                };
+                entry(&record.baseline) == entry(&original)
+            })
+            .cloned()
+            .collect();
+        super::picoclaw::undo_servers(path, &record.baseline, written_text, &owned)?;
         return Ok(true);
     }
     let mut before = record.baseline.clone();
