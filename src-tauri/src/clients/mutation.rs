@@ -18,6 +18,7 @@ struct Pending {
     strict_json: bool,
     remove: bool,
     disconnecting: bool,
+    restoring_receipt: bool,
 }
 
 thread_local! {
@@ -176,6 +177,17 @@ pub(super) fn disconnecting() {
     PENDING.with(|slot| {
         if let Some(pending) = slot.borrow_mut().as_mut() {
             pending.disconnecting = true;
+        }
+    });
+}
+
+// Only restore::apply_inner has validated a receipt for this exact file.
+// A regular disconnect or an edit with an old path must not gain that authority.
+pub(super) fn restoring_receipt(client_id: &str, path: &Path) {
+    PENDING.with(|slot| {
+        if let Some(pending) = slot.borrow_mut().as_mut() {
+            pending.disconnecting = true;
+            pending.restoring_receipt = pending.client_id == client_id && pending.path == path;
         }
     });
 }
@@ -366,6 +378,20 @@ fn run_inner<T>(
             return Ok(result);
         }
         let output = pending.output;
+        // Standalone JSON locations have no installation settings.
+        let check_rovo = || {
+            if matches!(client_id, "rovo" | "rovo-dev") {
+                super::rovo::check_edit(
+                    client_id,
+                    path,
+                    original.as_deref(),
+                    output.as_deref(),
+                    pending.restoring_receipt,
+                )?;
+            }
+            Ok::<_, String>(())
+        };
+        check_rovo()?;
         #[cfg(test)]
         before_commit(path);
         super::locations::validate_mutation(client_id, path)?;
@@ -409,6 +435,9 @@ fn run_inner<T>(
                 })
                 .transpose()?;
             let commit = super::locations::validate_mutation(client_id, path).and_then(|()| {
+                // The CLI can switch files or disable a server while we save
+                // recovery data. On failure, roll the receipt back too.
+                check_rovo()?;
                 match super::folder_gone_message(client_id) {
                     Some(missing) => crate::registry::client_file::commit_in_existing_folder(
                         path,

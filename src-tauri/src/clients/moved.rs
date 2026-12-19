@@ -105,6 +105,7 @@ fn container(format: Format) -> Container {
         | Format::JsonCopilotMcpServers
         | Format::JsonDroidMcpServers
         | Format::JsonQwenMcpServers
+        | Format::JsonRovoMcpServers
         | Format::JsonKimiMcpServers
         | Format::JsonAuggieMcpServers
         | Format::JsonOpenHandsMcpServers => json("mcpServers"),

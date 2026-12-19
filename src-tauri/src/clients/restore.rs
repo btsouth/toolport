@@ -970,7 +970,7 @@ fn apply_inner(
     let Some(record) = load(client_id, path)? else {
         return Ok(false);
     };
-    mutation::disconnecting();
+    mutation::restoring_receipt(client_id, path);
     let current = if mutation::exists(path) {
         Some(read_config_file(path)?)
     } else {
@@ -1853,6 +1853,7 @@ mod tests {
             (Format::JsonZCodeMcp, r#"{"mcp":{"servers":{"native":{"command":"native"}}},"theme":"dark"}"#),
             (Format::JsonOpenClawMcp, "{\n  // gateway\n  gateway: { port: 18789 },\n  mcp: { servers: { native: { command: 'native', args: [] } } },\n}\n"),
             (Format::JsonNanobotMcp, "{\n  \"agents\": {\"defaults\": {\"model\": \"m\"}},\n  \"tools\": {\n    \"web\": {\"enabled\": true},\n    \"mcpServers\": {\"native\": {\"command\": \"native\", \"args\": []}}\n  }\n}\n"),
+            (Format::JsonRovoMcpServers, "{\n  \"mcpServers\": {\n    \"native\": {\"command\": \"native\", \"args\": [], \"transport\": \"stdio\"}\n  }\n}\n"),
             (Format::JsonOpenHandsMcpServers, "{\n  \"mcpServers\": {\n    \"native\": {\"command\": \"native\", \"args\": [], \"enabled\": true}\n  }\n}\n"),
             (Format::JsonPicoClawMcp, "{\n  \"agents\": {\"defaults\": {\"model_name\": \"m\"}},\n  \"tools\": {\n    \"web\": {\"enabled\": true},\n    \"mcp\": {\"enabled\": true, \"servers\": {\"native\": {\"enabled\": true, \"command\": \"native\", \"args\": []}}}\n  }\n}\n"),
             (Format::JsonServers, "{ // user's comment\r\n \"servers\": {\"native\":{\"command\":\"native\",},},\r\n \"theme\": \"dark\",\r\n}"),

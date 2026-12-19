@@ -8,6 +8,8 @@ Entries before the rename below shipped under the project's former name, Conduit
 
 ### Added
 
+- Support for Atlassian Rovo Dev CLI and standalone Rovo CLI MCP files, including
+  custom file paths and disabled servers in `config.yml`.
 - Read-only `toolport status [--json] [--check]` CLI command and authenticated
   `GET /host/status` daemon endpoint to inspect live gateway daemons and
   per-server runtime state without taking registry locks, reading the OS

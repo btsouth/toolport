@@ -134,6 +134,12 @@ const CLIENT_PATHS: &[(&str, &str, Expect)] = &[
     ("openhands", "JsonOpenHandsMcpServers", |h, _| {
         h.join(".openhands/mcp.json")
     }),
+    ("rovo-dev", "JsonRovoMcpServers", |h, _| {
+        h.join(".rovodev/mcp.json")
+    }),
+    ("rovo", "JsonRovoMcpServers", |h, _| {
+        h.join(".rovo/mcp.json")
+    }),
     ("nanobot", "JsonNanobotMcp", |h, _| {
         h.join(".nanobot/config.json")
     }),
