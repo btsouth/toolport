@@ -2148,6 +2148,30 @@
       }
     },
     {
+      "id": "rovo-dev",
+      "evidence": "documentation only",
+      "initialize": null,
+      "initialMethods": [],
+      "listChanged": {
+        "supported": null,
+        "detail": "unverified"
+      },
+      "source": "https://support.atlassian.com/rovo/docs/connect-to-an-mcp-server-in-rovo-dev-cli/",
+      "observedSessionKind": null
+    },
+    {
+      "id": "rovo",
+      "evidence": "documentation only",
+      "initialize": null,
+      "initialMethods": [],
+      "listChanged": {
+        "supported": null,
+        "detail": "unverified"
+      },
+      "source": "https://community.atlassian.com/forums/discussion/3315222/introducing-rovo-cli-beta",
+      "observedSessionKind": null
+    },
+    {
       "id": "openhands",
       "evidence": "captured headless startup",
       "initialize": {
