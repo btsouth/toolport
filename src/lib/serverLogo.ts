@@ -45,6 +45,7 @@ const NAME_LOGO: [RegExp, string][] = [
   [/dataforseo/i, "dataforseo"],
   [/deepwiki/i, "deepwiki"],
   [/firecrawl/i, "firecrawl"],
+  [/health[ -]?vietnam/i, "health-vietnam"],
   [/keenable/i, "keenable"],
   [/langfuse/i, "langfuse"],
   [/linode/i, "linode"],
