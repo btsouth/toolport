@@ -2692,9 +2692,27 @@ mod tests {
     }
 
     const READINESS_CHILD_ENV: &str = "TOOLPORT_TEST_READINESS_CHILD";
+    const READINESS_CHILD_PUBLISH_DIR: &str = "TOOLPORT_TEST_READINESS_CHILD_PUBLISH_DIR";
 
     #[test]
     fn readiness_timeout_child_process() {
+        if let Some(dir) = std::env::var_os(READINESS_CHILD_PUBLISH_DIR).map(PathBuf::from) {
+            let key = compat("1.0.0", &dir);
+            while !dir.join("publish-child-pointer").exists() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let descriptor = DaemonDescriptor::new(
+                listener.local_addr().unwrap().to_string(),
+                "readiness-child",
+                &key,
+            );
+            write_descriptor(&descriptor_path(&dir, &key), &descriptor).unwrap();
+            std::fs::write(dir.join("child-pointer-published"), b"ready").unwrap();
+            loop {
+                std::thread::park_timeout(Duration::from_secs(60));
+            }
+        }
         if std::env::var_os(READINESS_CHILD_ENV).is_some() {
             loop {
                 std::thread::park_timeout(Duration::from_secs(60));
@@ -2750,6 +2768,183 @@ mod tests {
         write_descriptor(&path, &unrelated).unwrap();
         reconcile_stopped_child_descriptor(&path, &key, child.pid, Some(&ready));
         assert_eq!(read_descriptor(&path), Some(unrelated));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn managed_startup_reconciles_successor_before_releasing_election() {
+        use std::io::{Read as _, Write as _};
+
+        let dir = temp_dir("managed-successor-race");
+        let key = compat("1.0.0", &dir);
+        let path = descriptor_path(&dir, &key);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let successor = DaemonDescriptor::new(
+            listener.local_addr().unwrap().to_string(),
+            "ready-successor",
+            &key,
+        );
+        let identity = serde_json::to_string(&DaemonIdentity {
+            compat: key.fingerprint(),
+            protocol: PROTOCOL_GENERATION,
+            pid: successor.pid,
+            gateway_version: "1.0.0".to_string(),
+            telemetry: None,
+        })
+        .unwrap();
+        let accepted_probes = Arc::new(AtomicUsize::new(2));
+        let (accepted_tx, accepted_rx) = std::sync::mpsc::channel();
+        let response_gate = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let stop_server = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let server = {
+            let accepted_probes = Arc::clone(&accepted_probes);
+            let response_gate = Arc::clone(&response_gate);
+            let stop_server = Arc::clone(&stop_server);
+            std::thread::spawn(move || {
+                while !stop_server.load(Ordering::SeqCst) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            let accepted_probes = Arc::clone(&accepted_probes);
+                            let response_gate = Arc::clone(&response_gate);
+                            let accepted_tx = accepted_tx.clone();
+                            let identity = identity.clone();
+                            std::thread::spawn(move || {
+                                let mut request = [0; 2048];
+                                let _ = stream.read(&mut request);
+                                let initial = loop {
+                                    let remaining = accepted_probes.load(Ordering::SeqCst);
+                                    if remaining == 0 {
+                                        break false;
+                                    }
+                                    if accepted_probes
+                                        .compare_exchange_weak(
+                                            remaining,
+                                            remaining - 1,
+                                            Ordering::SeqCst,
+                                            Ordering::SeqCst,
+                                        )
+                                        .is_ok()
+                                    {
+                                        break true;
+                                    }
+                                };
+                                if initial {
+                                    accepted_tx.send(()).unwrap();
+                                    let (gate, changed) = &*response_gate;
+                                    let mut released = gate.lock().unwrap();
+                                    while !*released {
+                                        released = changed.wait(released).unwrap();
+                                    }
+                                }
+                                let response = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{identity}",
+                                    identity.len()
+                                );
+                                let _ = stream.write_all(response.as_bytes());
+                            });
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            })
+        };
+
+        let (child_pid_tx, child_pid_rx) = std::sync::mpsc::channel();
+        let (startup_tx, startup_rx) = std::sync::mpsc::channel();
+        let startup_dir = dir.clone();
+        let startup_key = key.clone();
+        let startup = std::thread::spawn(move || {
+            let result = Rendezvous::new(&startup_dir, startup_key)
+                .with_ready_timeout(Duration::from_secs(5))
+                .ensure_managed(|| {
+                    let child = std::process::Command::new(std::env::current_exe().unwrap())
+                        .args([
+                            "--exact",
+                            "daemon::tests::readiness_timeout_child_process",
+                            "--nocapture",
+                        ])
+                        .env(READINESS_CHILD_ENV, "1")
+                        .env(READINESS_CHILD_PUBLISH_DIR, &startup_dir)
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .spawn()
+                        .map_err(|error| error.to_string())?;
+                    child_pid_tx.send(child.id()).unwrap();
+                    Ok(child)
+                });
+            startup_tx.send(result).unwrap();
+        });
+        let child_pid = child_pid_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        write_descriptor(&path, &successor).unwrap();
+
+        let (adopter_tx, adopter_rx) = std::sync::mpsc::channel();
+        let adopter_dir = dir.clone();
+        let adopter_key = key.clone();
+        let adopter = std::thread::spawn(move || {
+            let result = Rendezvous::new(adopter_dir, adopter_key)
+                .ensure(|| Err("must reuse the live successor".to_string()));
+            adopter_tx.send(result).unwrap();
+        });
+
+        accepted_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        accepted_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        std::fs::write(dir.join("publish-child-pointer"), b"publish").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !dir.join("child-pointer-published").exists() {
+            assert!(
+                Instant::now() < deadline,
+                "child did not publish its pointer"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let descriptor_lock = registry::lock_at_for(&path, DESCRIPTOR_LOCK_TIMEOUT).unwrap();
+        {
+            let (gate, changed) = &*response_gate;
+            *gate.lock().unwrap() = true;
+            changed.notify_all();
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while process_exists(child_pid) {
+            assert!(Instant::now() < deadline, "losing child was not stopped");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(
+            startup_rx.try_recv().is_err(),
+            "startup returned before descriptor reconciliation completed"
+        );
+        assert!(
+            adopter_rx.try_recv().is_err(),
+            "another adapter adopted the successor before startup cleanup released election"
+        );
+
+        drop(descriptor_lock);
+        assert_eq!(
+            startup_rx
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .unwrap(),
+            successor
+        );
+        assert_eq!(
+            adopter_rx
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .unwrap(),
+            successor
+        );
+        assert_eq!(read_descriptor(&path), Some(successor.clone()));
+        assert!(probe_identity(&successor).unwrap().is_compatible_with(&key));
+
+        startup.join().unwrap();
+        adopter.join().unwrap();
+        stop_server.store(true, Ordering::SeqCst);
+        server.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 
