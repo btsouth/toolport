@@ -1382,6 +1382,7 @@ impl<'a> RecoveryBudget<'a> {
                 Err(error) if error.starts_with("The registry is locked") => {}
                 Err(error) => return Err(error),
             }
+            std::thread::sleep(READY_POLL);
         }
     }
 }
@@ -1481,7 +1482,7 @@ impl Rendezvous {
             match self.probe_for_reuse_with_budget(&path, budget, known)? {
                 Probe::Live(descriptor) => {
                     if let Some(descriptor) =
-                        self.confirm_live_descriptor(&path, &descriptor, budget)?
+                        self.confirm_live_descriptor(&path, &descriptor, budget, known)?
                     {
                         return Ok(descriptor);
                     }
@@ -1513,7 +1514,7 @@ impl Rendezvous {
                 match self.probe_for_reuse_with_budget(&path, budget, known)? {
                     Probe::Live(descriptor) => {
                         if let Some(descriptor) =
-                            self.confirm_live_descriptor(&path, &descriptor, budget)?
+                            self.confirm_live_descriptor(&path, &descriptor, budget, known)?
                         {
                             return Ok(descriptor);
                         }
@@ -1536,7 +1537,7 @@ impl Rendezvous {
                     match self.probe_for_reuse_with_budget(&path, budget, known)? {
                         Probe::Live(descriptor) => {
                             if let Some(descriptor) =
-                                self.confirm_live_descriptor(&path, &descriptor, budget)?
+                                self.confirm_live_descriptor(&path, &descriptor, budget, known)?
                             {
                                 return Ok(descriptor);
                             }
@@ -1647,6 +1648,7 @@ impl Rendezvous {
         path: &Path,
         descriptor: &DaemonDescriptor,
         budget: Option<&RecoveryBudget<'_>>,
+        known: Option<&DaemonDescriptor>,
     ) -> Result<Option<DaemonDescriptor>, EnsureError> {
         let lock_base = election_lock_base(&self.data_dir, &self.compat);
         let _election = if let Some(budget) = budget {
@@ -1654,14 +1656,18 @@ impl Rendezvous {
         } else {
             registry::lock_at_for(&lock_base, ELECTION_TIMEOUT)?
         };
-        let same_owner = read_descriptor(path).is_some_and(|current| {
+        let Probe::Live(current) = self.probe_with_budget(path, budget, known, false)? else {
+            return Ok(None);
+        };
+        let same_owner = {
+            let current = &current;
             current.endpoint == descriptor.endpoint
                 && current.token == descriptor.token
                 && current.compat == descriptor.compat
                 && current.protocol == descriptor.protocol
                 && current.created_at_ms == descriptor.created_at_ms
-        });
-        Ok(same_owner.then(|| descriptor.clone()))
+        };
+        Ok(same_owner.then_some(current))
     }
 
     /// Read, claim-check, then prove with the authenticated handshake. A
@@ -1759,6 +1765,22 @@ fn reconcile_stopped_child_descriptor(
     stopped_pid: u32,
     ready: Option<&DaemonDescriptor>,
 ) {
+    reconcile_stopped_child_descriptor_with_writer(
+        path,
+        compat,
+        stopped_pid,
+        ready,
+        registry::atomic_write,
+    );
+}
+
+fn reconcile_stopped_child_descriptor_with_writer(
+    path: &Path,
+    compat: &CompatKey,
+    stopped_pid: u32,
+    ready: Option<&DaemonDescriptor>,
+    mut write: impl FnMut(&Path, &str) -> Result<(), String>,
+) {
     let Ok(_descriptor_lock) = registry::lock_at_for(path, DESCRIPTOR_LOCK_TIMEOUT) else {
         return;
     };
@@ -1771,11 +1793,19 @@ fn reconcile_stopped_child_descriptor(
     if let Some(ready) =
         ready.filter(|descriptor| descriptor.claims_compat(compat) && descriptor.pid != stopped_pid)
     {
-        if let Ok(raw) = serde_json::to_string(ready) {
-            if registry::atomic_write(path, &raw).is_ok() {
+        let raw =
+            serde_json::to_string(ready).expect("daemon descriptor serialization is infallible");
+        let mut retry_delay = Duration::from_millis(10);
+        loop {
+            if write(path, &raw).is_ok() {
                 let _ = restrict_to_owner(path);
                 return;
             }
+            // Election and descriptor locks remain held: releasing either with
+            // the stopped child's pointer still published could let another
+            // adapter spawn beside this authenticated live successor.
+            std::thread::sleep(retry_delay);
+            retry_delay = (retry_delay * 2).min(Duration::from_secs(1));
         }
     }
     clear_descriptor_locked(path);
@@ -2266,6 +2296,11 @@ mod tests {
                         .respond(tiny_http::Response::from_string(&identity))
                         .unwrap();
                 }
+                let confirmed_probe = next_probe();
+                assert_eq!(confirmed_probe.url(), IDENTITY_PATH);
+                confirmed_probe
+                    .respond(tiny_http::Response::from_string(&identity))
+                    .unwrap();
                 second.join().unwrap()
             };
             let mut responder = None;
@@ -2655,14 +2690,18 @@ mod tests {
         .unwrap();
         let (probed_tx, probed_rx) = std::sync::mpsc::channel();
         let probe_server = std::thread::spawn(move || {
-            let request = server
-                .recv_timeout(Duration::from_secs(5))
-                .unwrap()
-                .expect("the contender should probe the live descriptor");
-            request
-                .respond(tiny_http::Response::from_string(identity))
-                .unwrap();
-            probed_tx.send(()).unwrap();
+            for attempt in 0..2 {
+                let request = server
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap()
+                    .expect("the contender should probe the live descriptor");
+                request
+                    .respond(tiny_http::Response::from_string(&identity))
+                    .unwrap();
+                if attempt == 0 {
+                    probed_tx.send(()).unwrap();
+                }
+            }
         });
         let (result_tx, result_rx) = std::sync::mpsc::channel();
         let worker_dir = dir.clone();
@@ -2686,6 +2725,67 @@ mod tests {
                 .unwrap(),
             descriptor
         );
+        probe_server.join().unwrap();
+        worker.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn live_descriptor_is_reprobed_after_waiting_for_election() {
+        let dir = temp_dir("adoption-reprobe");
+        let key = compat("1.0.0", &dir);
+        let path = descriptor_path(&dir, &key);
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let descriptor = DaemonDescriptor::new(
+            server.server_addr().to_ip().unwrap().to_string(),
+            "adoption-reprobe",
+            &key,
+        );
+        write_descriptor(&path, &descriptor).unwrap();
+        let election =
+            registry::lock_at_for(&election_lock_base(&dir, &key), ELECTION_TIMEOUT).unwrap();
+        let identity = serde_json::to_string(&DaemonIdentity {
+            compat: key.fingerprint(),
+            protocol: PROTOCOL_GENERATION,
+            pid: descriptor.pid,
+            gateway_version: "1.0.0".to_string(),
+            telemetry: None,
+        })
+        .unwrap();
+        let (probed_tx, probed_rx) = std::sync::mpsc::channel();
+        let probe_server = std::thread::spawn(move || {
+            let request = server
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .expect("the contender should probe the live descriptor");
+            request
+                .respond(tiny_http::Response::from_string(identity))
+                .unwrap();
+            drop(server);
+            probed_tx.send(()).unwrap();
+        });
+        let (result_tx, result_rx) = std::sync::mpsc::channel();
+        let worker_dir = dir.clone();
+        let worker_key = key.clone();
+        let worker = std::thread::spawn(move || {
+            let result = Rendezvous::new(worker_dir, worker_key)
+                .ensure(|| Err("stale cached descriptor must not be adopted".to_string()));
+            result_tx.send(result).unwrap();
+        });
+
+        probed_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        drop(election);
+        let error = result_rx
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("stale cached descriptor must not be adopted"),
+            "a stopped daemon's cached probe was accepted: {error}"
+        );
+        assert_eq!(read_descriptor(&path), None);
         probe_server.join().unwrap();
         worker.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
@@ -2768,6 +2868,38 @@ mod tests {
         write_descriptor(&path, &unrelated).unwrap();
         reconcile_stopped_child_descriptor(&path, &key, child.pid, Some(&ready));
         assert_eq!(read_descriptor(&path), Some(unrelated));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stopped_child_cleanup_retries_a_failed_successor_restore() {
+        let dir = temp_dir("readiness-successor-retry");
+        let key = compat("1.0.0", &dir);
+        let path = descriptor_path(&dir, &key);
+        let mut child = DaemonDescriptor::new("127.0.0.1:1", "child", &key);
+        child.pid = 42;
+        let mut ready = DaemonDescriptor::new("127.0.0.1:2", "ready-successor", &key);
+        ready.pid = 43;
+        write_descriptor(&path, &child).unwrap();
+
+        let mut attempts = 0;
+        reconcile_stopped_child_descriptor_with_writer(
+            &path,
+            &key,
+            child.pid,
+            Some(&ready),
+            |path, raw| {
+                attempts += 1;
+                if attempts == 1 {
+                    Err("injected transient write failure".to_string())
+                } else {
+                    registry::atomic_write(path, raw)
+                }
+            },
+        );
+
+        assert_eq!(attempts, 2);
+        assert_eq!(read_descriptor(&path), Some(ready));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
