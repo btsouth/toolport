@@ -597,12 +597,16 @@ fn with_client_settings(
     }) else {
         return entry;
     };
+    copy_client_settings(&mut entry, prior, keys);
+    entry
+}
+
+fn copy_client_settings(entry: &mut ServerEntry, prior: &serde_json::Value, keys: &[&str]) {
     for key in keys {
         if let Some(value) = prior.get(*key) {
             entry.unknown_fields.insert(key.to_string(), value.clone());
         }
     }
-    entry
 }
 
 /// Codex, including a Codex home added as a location (`codex@<key>`).
@@ -6304,6 +6308,9 @@ pub(crate) fn validate_client_import(
     migration: bool,
 ) -> Result<(), String> {
     match client.id.split('@').next() {
+        Some("forgecode") if migration && !names.is_empty() => {
+            validate_forgecode_migration(Path::new(&client.config_path), names)?
+        }
         Some("dcode") => validate_deep_agents_code_import(Path::new(&client.config_path), names)?,
         Some("codewhale") => {
             codewhale::validate_import(Path::new(&client.config_path), names, migration)?
@@ -6320,6 +6327,30 @@ pub(crate) fn validate_client_import(
             picoclaw::validate_import(Path::new(&client.config_path), names, migration)?
         }
         _ => {}
+    }
+    Ok(())
+}
+
+fn validate_forgecode_migration(path: &Path, names: &[String]) -> Result<(), String> {
+    let root = parse_json_value(&read_config_file(path)?)?;
+    for name in names {
+        let changed = || {
+            crate::i18n::trf(
+                "ForgeCode server '{name}' changed since detection. Refresh the client list and retry.",
+                &[("name", name)],
+            )
+        };
+        let server = root["mcpServers"][name].as_object().ok_or_else(changed)?;
+        match server.get("disable") {
+            None | Some(serde_json::Value::Bool(false)) => {}
+            Some(serde_json::Value::Bool(true)) => {
+                return Err(crate::i18n::trf(
+                    "Cannot move disabled ForgeCode server '{name}'. Keep it in ForgeCode or turn it on first.",
+                    &[("name", name)],
+                ));
+            }
+            _ => return Err(changed()),
+        }
     }
     Ok(())
 }
@@ -10290,6 +10321,11 @@ fn repair_gateway_entry(
     let reclaim_main =
         main_location_identity_changed(id, location_launch_id(format, name, &text)?.as_deref());
     let mut entry = gateway_entry(None, id)?;
+    // During relocation the destination may have no gateway yet. Preserve
+    // only the client-owned settings from the entry we read at the source.
+    if matches!(format, Format::JsonMcpServers) {
+        copy_client_settings(&mut entry, prior, client_entry_settings(id));
+    }
     if !reclaim_main && !id.contains('@') {
         entry.env.retain(|env| env.key != crate::brand::CLIENT_ID);
     }
@@ -10780,7 +10816,7 @@ fn backfill_gateway_identity(
 /// Add Toolport's stdio gateway entry to a client's config (preserves existing servers).
 /// `profile` scopes the client to one profile via `TOOLPORT_PROFILE` (None = all).
 pub fn install_gateway(client_id: &str, profile: Option<&str>) -> Result<WriteOutcome, String> {
-    let entry = gateway_entry(profile, client_id)?;
+    let entry = relocate::connect_entry(profile, client_id)?;
     let mut outcome = install_or_remove(client_id, Some(&entry))?;
     // Older files the client may still read get the same entry; ones it no longer
     // reads lose the entry an older Toolport left there.
@@ -10790,6 +10826,20 @@ pub fn install_gateway(client_id: &str, profile: Option<&str>) -> Result<WriteOu
     Ok(outcome)
 }
 
+/// Retire the inactive ForgeCode home only after the registry write succeeds.
+/// A failed Connect can then roll back without losing the prior connection.
+pub(crate) fn finish_stdio_connect(
+    client_id: &str,
+    outcome: &mut WriteOutcome,
+    previous: Option<&ManagedEntry>,
+) {
+    if client_id == "forgecode" {
+        outcome
+            .warnings
+            .extend(relocate::clean(client_id, previous));
+    }
+}
+
 /// [`install_gateway`] for a rewrite that is not an explicit Connect or Reset (an
 /// access change): `keep` is the ownership record's handled Codex settings.
 pub fn install_gateway_for(
@@ -10797,7 +10847,7 @@ pub fn install_gateway_for(
     profile: Option<&str>,
     keep: Option<&[String]>,
 ) -> Result<WriteOutcome, String> {
-    let mut entry = gateway_entry(profile, client_id)?;
+    let mut entry = relocate::connect_entry(profile, client_id)?;
     let mut kept_pin = false;
     if let Some(handled) = keep {
         let def = find_def(client_id).ok_or("Unknown client")?;
@@ -10883,6 +10933,7 @@ fn uninstall_gateway_bounded(client_id: &str) -> Result<WriteOutcome, String> {
     if let Some(location) = &def.location {
         locations::remember(location)?;
     }
+    let previous = relocate::forgecode_previous(client_id)?;
     let mut outcome = mutation::run(client_id, &path, def.format, || {
         let mut outcome =
             revision_outcome(client_id, &path, || uninstall_gateway_inner(client_id))?;
@@ -10892,7 +10943,14 @@ fn uninstall_gateway_bounded(client_id: &str) -> Result<WriteOutcome, String> {
         Ok(outcome)
     })?;
     // Disconnect leaves no Toolport entry behind in a file the client used to read.
-    outcome.warnings.extend(relocate::clean(client_id, None));
+    outcome
+        .warnings
+        .extend(relocate::clean(client_id, previous.as_ref()));
+    if client_id == "forgecode" && forgecode_override(&client_path_env).is_some() {
+        outcome.warnings.push(crate::i18n::tr(
+            "Disconnect applies only to the current FORGE_CONFIG directory. To disconnect another directory, select it with FORGE_CONFIG and disconnect again.",
+        ));
+    }
     Ok(outcome)
 }
 
@@ -11061,7 +11119,7 @@ pub(crate) fn migrate_reviewed(
                 client_id,
                 def.format,
                 &path,
-                &gateway_entry(profile, client_id)?,
+                &relocate::connect_entry(profile, client_id)?,
             );
             edit_format(
                 def.format,
@@ -15046,6 +15104,52 @@ bad = "not-a-table"
             t3_code: Vec::new(),
             shared: None,
         }
+    }
+
+    #[test]
+    fn forgecode_migration_refuses_disabled_servers_without_changing_the_file() {
+        let path = temp_path("forgecode-disabled.json");
+        let mut client = detected("forgecode");
+        client.config_path = path.to_string_lossy().into_owned();
+        let text = r#"{"mcpServers":{
+            "on":{"command":"fixture","disable":false},
+            "local":{"command":"fixture","disable":true},
+            "remote":{"url":"https://example.org/mcp","disable":true}
+        }}"#;
+        std::fs::write(&path, text).unwrap();
+        client.servers = parse_client_content(Format::JsonMcpServers, text).unwrap();
+        let mut registry = crate::registry::Registry::default();
+        let result =
+            crate::registry_controller::import_client_servers_for_migration(&mut registry, &client);
+        assert!(result.is_err());
+        assert!(registry.servers.is_empty());
+        for name in ["local", "remote"] {
+            let names = ["on".into(), name.into()];
+            let error = validate_client_import(&client, &names, true).unwrap_err();
+            assert!(error.contains(name), "{error}");
+            validate_client_import(&client, &names, false).unwrap();
+        }
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn forgecode_migration_accepts_selected_enabled_and_default_servers() {
+        let path = temp_path("forgecode-enabled.json");
+        let mut client = detected("forgecode@work");
+        client.config_path = path.to_string_lossy().into_owned();
+        let text = r#"{"mcpServers":{
+            "on":{"url":"https://example.org/mcp","disable":false},
+            "default":{"command":"fixture"},
+            "off":{"command":"fixture","disable":true},
+            "invalid":{"command":"fixture","disable":"true"}
+        }}"#;
+        std::fs::write(&path, text).unwrap();
+        validate_client_import(&client, &["on".into(), "default".into()], true).unwrap();
+        for name in ["invalid", "missing"] {
+            assert!(validate_client_import(&client, &[name.into()], true).is_err());
+        }
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

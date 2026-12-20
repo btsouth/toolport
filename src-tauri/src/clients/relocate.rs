@@ -143,6 +143,38 @@ fn target_has_gateway(def: &ClientDef, target: &Path) -> Result<bool, String> {
     Ok(gateway_entry_for_client(def.id, &servers).is_some())
 }
 
+/// Legacy cleanup without a registry transaction must still respect a
+/// customized gateway in the previous home.
+pub(super) fn forgecode_previous(id: &str) -> Result<Option<ManagedEntry>, String> {
+    if id == "forgecode" && forgecode_override(&client_path_env).is_none() {
+        return Ok(crate::registry::load()?.client_managed_entries.remove(id));
+    }
+    Ok(None)
+}
+
+/// An explicit Connect may reach a new ForgeCode home before the startup
+/// relocation pass. Use the requested scope and preserve only local settings.
+/// A connection already in the destination keeps its own settings instead.
+pub(super) fn connect_entry(profile: Option<&str>, id: &str) -> Result<ServerEntry, String> {
+    let mut entry = gateway_entry(profile, id)?;
+    if id != "forgecode" || forgecode_override(&client_path_env).is_some() {
+        return Ok(entry);
+    }
+    let def = find_def(id).ok_or("Unknown client")?;
+    let target = resolved_definition_path(&def)?;
+    if target_has_gateway(&def, &target)? {
+        return Ok(entry);
+    }
+    let managed = forgecode_previous(id)?;
+    for (legacy, server) in stale_files(&def, &target, managed.as_ref())? {
+        if is_local_gateway(&server) {
+            let prior = repair_gateway_entry(def.format, &legacy, &server.name, id)?;
+            entry.unknown_fields.extend(prior.unknown_fields);
+        }
+    }
+    Ok(entry)
+}
+
 /// What one client's relocation did.
 #[derive(Default)]
 pub(super) struct Relocated {
@@ -395,6 +427,12 @@ pub(super) fn clean(client_id: &str, managed: Option<&ManagedEntry>) -> Vec<Stri
 /// every install of the client is connected. Only existing files are written, a
 /// hand-edited entry under Toolport's name is left alone, and failures are warnings.
 pub(super) fn after_connect(client_id: &str, entry: &ServerEntry) -> Vec<String> {
+    if client_id == "forgecode" {
+        return match forgecode_previous(client_id) {
+            Ok(previous) => clean(client_id, previous.as_ref()),
+            Err(error) => vec![error],
+        };
+    }
     let Some(def) = find_def(client_id).filter(|def| def.location.is_none()) else {
         return Vec::new();
     };

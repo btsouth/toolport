@@ -3377,7 +3377,13 @@ pub fn connect_client_stdio_with(
             .map_or(&[][..], |record| record.codex_settings.as_slice())
     });
     let outcome = clients::install_gateway_for(client_id, profile, keep)?;
-    finish_client_stdio_mutation(client_id, outcome, write_registry)
+    let mut result = finish_client_stdio_mutation(client_id, outcome, write_registry)?;
+    clients::finish_stdio_connect(
+        client_id,
+        &mut result.outcome,
+        current.client_managed_entries.get(client_id),
+    );
+    Ok(result)
 }
 
 pub fn disconnect_client_stdio_with(
@@ -4552,6 +4558,11 @@ fn migrate_client_reviewed_inputs_with(
                 },
             }
         })?;
+    clients::finish_stdio_connect(
+        client_id,
+        &mut result.outcome,
+        current.client_managed_entries.get(client_id),
+    );
     if !unsupported.is_empty() {
         result.outcome.warnings.push(format!(
             "Unsupported servers stayed in the client: {}",
@@ -13101,6 +13112,39 @@ API_KEY = "synthetic-first-origin"
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.root);
         }
+    }
+
+    #[test]
+    fn forgecode_reviewed_connect_moves_settings_without_importing_servers() {
+        let fixture = MoveFixture::new(&Registry::default());
+        let _home = clients::TestHome::set(&fixture.root);
+        let old = fixture.root.join(".forge").join(".mcp.json");
+        std::fs::create_dir_all(old.parent().unwrap()).unwrap();
+        std::fs::write(&old, r#"{"mcpServers":{"toolport":{"command":"toolport-gateway","args":[],"disable":true,"timeout":60}}}"#).unwrap();
+        let target = fixture.root.join("forge").join(".mcp.json");
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        std::fs::write(&target, r#"{"mcpServers":{"local":{"command":"fixture"}}}"#).unwrap();
+        let review = preview_client_setup("forgecode").unwrap();
+        migrate_client_reviewed_with(
+            "forgecode",
+            None,
+            false,
+            &[],
+            &review.revision,
+            |_, moved, _, _| {
+                assert!(moved.is_empty());
+                Ok(SetupVerification::default())
+            },
+        )
+        .unwrap();
+        let read = |p: &std::path::Path| {
+            serde_json::from_slice::<serde_json::Value>(&std::fs::read(p).unwrap()).unwrap()
+        };
+        let servers = &read(&target)["mcpServers"];
+        assert_eq!(servers["local"]["command"], "fixture");
+        assert_eq!(servers["toolport"]["disable"], true);
+        assert_eq!(servers["toolport"]["timeout"], 60);
+        assert!(!old.exists() || read(&old)["mcpServers"].get("toolport").is_none());
     }
 
     fn openhands_reviewed_move(layout: &str) {

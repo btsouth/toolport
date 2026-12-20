@@ -468,10 +468,15 @@ Toolport leaves the path unresolved if `~/forge` is a regular file.
 
 Set `FORGE_CONFIG` to an absolute directory for a custom location. A blank or
 relative value depends on ForgeCode's working directory, so Toolport leaves
-the configuration alone.
+the configuration alone. An absolute override selects one directory for both
+Connect and Disconnect. To disconnect a previous override, select that directory
+with `FORGE_CONFIG` and disconnect again.
 
 Connect writes a local command under `mcpServers`. Existing stdio and HTTP
-servers keep their settings. Project-level `.mcp.json` files are separate.
+servers keep their settings. If the configuration directory changes, Toolport
+keeps the gateway's `disable` and `timeout` settings when it moves the entry.
+Moving servers into Toolport stops if any selected server has `"disable": true`,
+so it stays disabled in ForgeCode. Project-level `.mcp.json` files are separate.
 
 ### AiderDesk
 
