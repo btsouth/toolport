@@ -167,7 +167,7 @@ fn prepare_stdio_adapter_inner() -> Result<(Rendezvous, DaemonDescriptor), Prepa
     let rendezvous = Rendezvous::new(&dir, compat);
     let mut spawn_failed = false;
     let descriptor = rendezvous
-        .ensure_managed(|| {
+        .ensure(|| {
             let result = spawn_daemon();
             spawn_failed = result.is_err();
             result
@@ -303,7 +303,7 @@ fn daemon_environment(
         .collect()
 }
 
-fn spawn_daemon() -> Result<std::process::Child, String> {
+fn spawn_daemon() -> Result<(), String> {
     let exe = std::env::current_exe()
         .map_err(|error| format!("could not locate this executable: {error}"))?;
     let parent: std::collections::BTreeMap<String, String> = std::env::vars_os()
@@ -340,7 +340,15 @@ fn spawn_daemon() -> Result<std::process::Child, String> {
     };
     #[cfg(not(windows))]
     let spawned = command.spawn();
-    spawned.map_err(|error| format!("could not start the host daemon: {error}"))
+    spawned
+        .map(|mut child| {
+            // Reap exited daemons while this adapter stays connected. Dropping
+            // Child alone leaves a zombie after a crash or version handover.
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+        })
+        .map_err(|error| format!("could not start the host daemon: {error}"))
 }
 
 /// Windows process creation flags for the shared daemon: no console, its own
@@ -1512,7 +1520,7 @@ impl Session {
             let found = {
                 // Retried with backoff for as long as the daemon stays away.
                 let _quiet = crate::startup_trace::quiet();
-                self.rendezvous.ensure_known_managed_with_budget(
+                self.rendezvous.ensure_known_with_budget(
                     spawn_daemon,
                     Some(&discovery),
                     Some(&known),
