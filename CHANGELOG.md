@@ -8,6 +8,8 @@ Entries before the rename below shipped under the project's former name, Conduit
 
 ### Added
 
+- Support for ForgeCode user MCP servers in `.mcp.json`, including the legacy
+  `~/forge` directory and absolute `FORGE_CONFIG` overrides (#1481).
 - Support for Atlassian Rovo Dev CLI and standalone Rovo CLI MCP files, including
   custom file paths and disabled servers in `config.yml`.
 - Read-only `toolport status [--json] [--check]` CLI command and authenticated

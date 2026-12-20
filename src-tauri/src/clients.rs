@@ -545,11 +545,10 @@ impl CodexValue {
     }
 }
 
-/// Keys a client itself saves into a server's entry, which it edits in place: Pi's
-/// `enabled` switch and how its tools are exposed and kept running, and the `disabled`
-/// switch Antigravity's `agy` writes. A rewrite of Toolport's entry keeps them, they
-/// never make the entry count as changed by hand, and Disconnect takes them out with
-/// the entry.
+/// Keys a client saves into a server's entry, such as Pi's tool settings,
+/// Antigravity's `disabled` switch and ForgeCode's `disable` and `timeout`.
+/// Rewrites keep these settings. They don't count as manual edits, and
+/// Disconnect removes them with the entry.
 fn client_entry_settings(client_id: &str) -> &'static [&'static str] {
     match client_id.split('@').next().unwrap_or(client_id) {
         "pi" => &[
@@ -560,6 +559,7 @@ fn client_entry_settings(client_id: &str) -> &'static [&'static str] {
             "idleTimeout",
         ],
         "antigravity" => &["disabled"],
+        "forgecode" => &["disable", "timeout"],
         _ => &[],
     }
 }
@@ -1189,6 +1189,7 @@ fn resolve_client_config_path(
         "workbuddy" => home.join(".workbuddy").join("mcp.json"),
         "workbuddy-ai" => home.join(".workbuddy-ai").join("mcp.json"),
         "codebuddy-code" => home.join(".codebuddy").join(".mcp.json"),
+        "forgecode" => home.join(".forge").join(".mcp.json"),
         "aiderdesk" => home.join(".aider-desk").join("mcp-servers.json"),
         "cortex-code" => home.join(".snowflake").join("cortex").join("mcp.json"),
         "nullclaw" => home.join(".nullclaw").join("config.json"),
@@ -1904,6 +1905,7 @@ fn resolve_client_config_path_linux_in(
         "workbuddy" => home.join(".workbuddy").join("mcp.json"),
         "workbuddy-ai" => home.join(".workbuddy-ai").join("mcp.json"),
         "codebuddy-code" => home.join(".codebuddy").join(".mcp.json"),
+        "forgecode" => home.join(".forge").join(".mcp.json"),
         "aiderdesk" => home.join(".aider-desk").join("mcp-servers.json"),
         "cortex-code" => home.join(".snowflake").join("cortex").join("mcp.json"),
         "nullclaw" => home.join(".nullclaw").join("config.json"),
@@ -2875,6 +2877,27 @@ fn resolve_codebuddy_path(
 
 fn codebuddy_path() -> Option<PathBuf> {
     Some(resolve_codebuddy_path(&home()?, &client_path_env))
+}
+
+/// ForgeCode's ConfigReader uses std::env::var, so non-Unicode means unset.
+fn forgecode_override(
+    env: &dyn Fn(&str) -> Option<std::ffi::OsString>,
+) -> Option<std::ffi::OsString> {
+    env("FORGE_CONFIG").filter(|raw| raw.to_str().is_some())
+}
+
+/// ForgeCode's ConfigReader chooses a directory before looking for .mcp.json.
+/// A relative or blank FORGE_CONFIG depends on the CLI's working directory.
+fn forgecode_path() -> Option<PathBuf> {
+    if let Some(raw) = forgecode_override(&client_path_env) {
+        return Some(absolute_env_dir(Some(raw))?.join(".mcp.json"));
+    }
+    let home = home()?;
+    let legacy = home.join("forge");
+    if legacy.exists() {
+        return legacy.is_dir().then(|| legacy.join(".mcp.json"));
+    }
+    Some(home.join(".forge").join(".mcp.json"))
 }
 
 /// Validate that a folder name is a non-empty, single normal directory name without traversal or path separators.
@@ -3949,6 +3972,19 @@ fn defs() -> Vec<ClientDef> {
             // first existing of `mcp.json` there and `~/.codebuddy.json`; `CODEBUDDY_CONFIG_DIR`
             // moves all three. Project `.mcp.json` files are left alone.
             path: codebuddy_path,
+            plugin_scan: None,
+        },
+        ClientDef {
+            location: None,
+            id: "forgecode",
+            discovery: discovery::capabilities("forgecode"),
+            tool_names: None,
+            name: "ForgeCode",
+            format: Format::JsonMcpServers,
+            uses_connectors: false,
+            // tailcallhq/forgecode: Environment::mcp_user_config joins .mcp.json
+            // to ConfigReader::base_path. Project files are a separate scope.
+            path: forgecode_path,
             plugin_scan: None,
         },
         ClientDef {
@@ -12314,6 +12350,7 @@ fn isolated_client_env(root: &Path) -> Vec<EnvRestore> {
         [
             "CODEWHALE_MCP_CONFIG",
             "DEEPSEEK_MCP_CONFIG",
+            "FORGE_CONFIG",
             "OPENHANDS_PERSISTENCE_DIR",
         ]
         .into_iter()
@@ -18401,6 +18438,7 @@ command = "npx"
             "workbuddy",
             "workbuddy-ai",
             "codebuddy-code",
+            "forgecode",
             "aiderdesk",
             "tabnine",
             "dcode",
@@ -20175,6 +20213,7 @@ rules:
             ("codebuddy-code", |home, _| {
                 home.join(".codebuddy").join(".mcp.json")
             }),
+            ("forgecode", |home, _| home.join(".forge").join(".mcp.json")),
             ("aiderdesk", |home, _| {
                 home.join(".aider-desk").join("mcp-servers.json")
             }),

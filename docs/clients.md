@@ -48,6 +48,7 @@ below for you, so you never have to edit these by hand.
 | WorkBuddy               | `~/.workbuddy/mcp.json`                                                                                                                                                      | JSON (`mcpServers`)                |
 | WorkBuddy AI            | `~/.workbuddy-ai/mcp.json`                                                                                                                                                   | JSON (`mcpServers`)                |
 | CodeBuddy Code          | `~/.codebuddy/.mcp.json` (or `~/.codebuddy/mcp.json`, `~/.codebuddy.json`, `CODEBUDDY_CONFIG_DIR`)                                                                           | JSONC (`mcpServers`)               |
+| ForgeCode               | `~/.forge/.mcp.json` (or `~/forge/.mcp.json`, `FORGE_CONFIG`)                                                                                                                | JSON (`mcpServers`)                |
 | AiderDesk               | `~/.aider-desk/mcp-servers.json` (or `AIDER_DESK_HOME_DIR`, `AIDER_DESK_DIR`)                                                                                                | JSON (`mcpServers`)                |
 | Snowflake Cortex Code   | `$SNOWFLAKE_HOME/cortex/mcp.json` (default `~/.snowflake/cortex/mcp.json`)                                                                                                   | JSON (`mcpServers`, `type`)        |
 | NullClaw                | `$NULLCLAW_HOME/config.json` (default `~/.nullclaw/config.json`)                                                                                                             | JSON (`mcp_servers`)               |
@@ -456,6 +457,21 @@ entry and keeps your comments, other servers and settings, including the
 per-project entries in `~/.codebuddy.json`; restart CodeBuddy afterward. When the
 file has not changed since Connect, Disconnect puts it back byte for byte.
 Project `.mcp.json` files are left alone.
+
+### ForgeCode
+
+[ForgeCode](https://forgecode.dev/docs/mcp/) (`forge`) reads its user MCP servers
+from `.mcp.json` in its configuration directory. With `FORGE_CONFIG` unset,
+ForgeCode prefers the legacy `~/forge` directory over `~/.forge`, even when the
+legacy directory has no MCP file yet. On Windows, `~` means `%USERPROFILE%`.
+Toolport leaves the path unresolved if `~/forge` is a regular file.
+
+Set `FORGE_CONFIG` to an absolute directory for a custom location. A blank or
+relative value depends on ForgeCode's working directory, so Toolport leaves
+the configuration alone.
+
+Connect writes a local command under `mcpServers`. Existing stdio and HTTP
+servers keep their settings. Project-level `.mcp.json` files are separate.
 
 ### AiderDesk
 

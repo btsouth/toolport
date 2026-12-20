@@ -161,6 +161,9 @@ const CLIENT_PATHS: &[(&str, &str, Expect)] = &[
     ("codebuddy-code", "JsonMcpServers", |h, _| {
         h.join(".codebuddy/.mcp.json")
     }),
+    ("forgecode", "JsonMcpServers", |h, _| {
+        h.join(".forge/.mcp.json")
+    }),
     ("aiderdesk", "JsonMcpServers", |h, _| {
         h.join(".aider-desk/mcp-servers.json")
     }),
@@ -2030,6 +2033,181 @@ fn codebuddy_code_disconnect_cleans_earlier_candidate_after_switch() {
     finish_uninstall("codebuddy-code", &outcome).unwrap();
     assert_eq!(std::fs::read_to_string(&primary).unwrap(), primary_original);
     assert_eq!(std::fs::read_to_string(&legacy).unwrap(), legacy_original);
+}
+
+#[test]
+fn forgecode_follows_the_base_directory_even_before_the_file_exists() {
+    let fixture = Fixture::new("forgecode-paths");
+    let def = find_def("forgecode").unwrap();
+    let default = fixture.home.join(".forge");
+    let legacy = fixture.home.join("forge");
+    let custom = fixture.data.dir.join("custom forge");
+    let check = |base: &Path, present| {
+        let row = read_client(&def);
+        assert_eq!(Path::new(&row.config_path), base.join(".mcp.json"));
+        assert_eq!(row.app_present, present);
+    };
+    check(&default, false);
+    assert!(!default.exists());
+    std::fs::create_dir_all(&default).unwrap();
+    std::fs::write(default.join(".mcp.json"), "{}").unwrap();
+    check(&default, true);
+    std::fs::create_dir_all(&legacy).unwrap();
+    check(&legacy, true);
+    assert!(!legacy.join(".mcp.json").exists());
+
+    let _env = EnvRestore::set("FORGE_CONFIG", &custom);
+    check(&custom, false);
+    std::fs::create_dir_all(&custom).unwrap();
+    check(&custom, true);
+    assert!(relocate::resolve_legacy_config_paths(
+        "forgecode",
+        &fixture.home,
+        Platform::current(),
+        &client_path_env
+    )
+    .is_empty());
+}
+
+#[test]
+fn forgecode_does_not_write_the_default_for_an_unusable_base() {
+    let fixture = Fixture::new("forgecode-unusable");
+    let def = find_def("forgecode").unwrap();
+    let default = fixture.home.join(".forge");
+    std::fs::create_dir_all(&default).unwrap();
+    let file = default.join(".mcp.json");
+    std::fs::write(&file, "{}").unwrap();
+    for value in ["", "relative/dir", "~/profile"] {
+        let _env = EnvRestore::set("FORGE_CONFIG", Path::new(value));
+        assert!((def.path)().is_none());
+        assert!(install_gateway("forgecode", None).is_err());
+    }
+    // ForgeCode checks existence before it tries to use ~/forge as a directory.
+    std::fs::write(fixture.home.join("forge"), "plain file").unwrap();
+    assert!((def.path)().is_none());
+    assert!(install_gateway("forgecode", None).is_err());
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "{}");
+}
+
+#[cfg(unix)]
+#[test]
+fn forgecode_ignores_a_non_unicode_override_like_the_cli() {
+    use std::os::unix::ffi::OsStringExt;
+
+    let fixture = Fixture::new("forgecode-non-unicode");
+    let dir = fixture.home.join(std::ffi::OsString::from_vec(vec![0xff]));
+    let _env = EnvRestore::set("FORGE_CONFIG", &dir);
+    let default = fixture.home.join(".forge/.mcp.json");
+    assert_eq!(forgecode_path().as_ref(), Some(&default));
+    let candidates = relocate::resolve_legacy_config_paths(
+        "forgecode",
+        &fixture.home,
+        Platform::current(),
+        &client_path_env,
+    );
+    assert!(candidates.contains(&default));
+    assert!(candidates.contains(&fixture.home.join("forge/.mcp.json")));
+}
+
+#[test]
+fn forgecode_reads_stdio_and_http_and_writes_a_plain_gateway_entry() {
+    let fixture = Fixture::new("forgecode-roundtrip");
+    let dir = fixture.home.join(".forge");
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join(".mcp.json");
+    let original = r#"{"mcpServers":{
+        "local":{"command":"node","args":["server.js"],"env":{"MODE":"test"},"timeout":60},
+        "remote":{"url":"https://example.org/mcp","headers":{"X-Mode":"test"},"disable":true}
+    }}"#;
+    std::fs::write(&file, original).unwrap();
+    let before = read(&file);
+    let def = find_def("forgecode").unwrap();
+    let row = read_client(&def);
+    let local = row.servers.iter().find(|s| s.name == "local").unwrap();
+    assert_eq!(local.transport, "stdio");
+    assert_eq!(local.command.as_deref(), Some("node"));
+    assert_eq!(local.args, ["server.js"]);
+    assert_eq!(local.env_keys, ["MODE"]);
+    let remote = row.servers.iter().find(|s| s.name == "remote").unwrap();
+    assert_eq!(remote.transport, "http");
+    assert_eq!(remote.url.as_deref(), Some("https://example.org/mcp"));
+    assert_eq!(remote.env_keys, ["X-Mode"]);
+
+    install_gateway("forgecode", None).unwrap();
+    // ForgeCode's MCP manager expects strict JSON with no extra root keys.
+    let mut connected: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    let gateway = connected["mcpServers"]
+        .as_object_mut()
+        .unwrap()
+        .remove("toolport")
+        .unwrap();
+    assert_eq!(connected, before);
+    assert!(gateway
+        .as_object()
+        .unwrap()
+        .keys()
+        .all(|k| matches!(k.as_str(), "command" | "args" | "env")));
+    assert!(gateway["command"]
+        .as_str()
+        .unwrap()
+        .contains("toolport-gateway"));
+    assert_eq!(gateway["env"]["TOOLPORT_CLIENT_ID"], "forgecode");
+    assert!(read_client(&def).gateway_installed);
+    let outcome = uninstall_gateway("forgecode").unwrap();
+    finish_uninstall("forgecode", &outcome).unwrap();
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), original);
+}
+
+#[test]
+fn forgecode_keeps_the_gateway_disable_flag_and_timeout_on_rewrite() {
+    let fixture = Fixture::new("forgecode-settings");
+    let dir = fixture.home.join(".forge");
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join(".mcp.json");
+    install_gateway("forgecode", None).unwrap();
+    let mut doc = read(&file);
+    doc["mcpServers"]["toolport"]["disable"] = json!(true);
+    doc["mcpServers"]["toolport"]["timeout"] = json!(45);
+    write(&file, &doc);
+    install_gateway_for("forgecode", Some("work"), None).unwrap();
+    let gateway = &read(&file)["mcpServers"]["toolport"];
+    assert_eq!(gateway["env"]["TOOLPORT_PROFILE"], "work");
+    assert_eq!(gateway["disable"], true);
+    assert_eq!(gateway["timeout"], 45);
+    let outcome = uninstall_gateway("forgecode").unwrap();
+    finish_uninstall("forgecode", &outcome).unwrap();
+    assert!(!file.exists() || read(&file)["mcpServers"].get("toolport").is_none());
+}
+
+#[test]
+fn forgecode_disconnect_and_reconnect_restore_the_old_file_after_a_directory_switch() {
+    let fixture = Fixture::new("forgecode-switch");
+    let dir = fixture.home.join(".forge");
+    std::fs::create_dir_all(&dir).unwrap();
+    let original = "{\"mcpServers\":{\"other\":{\"command\":\"node\"}}}\n";
+    let file = dir.join(".mcp.json");
+    std::fs::write(&file, original).unwrap();
+    install_gateway("forgecode", None).unwrap();
+    assert!(read(&file)["mcpServers"]["toolport"].is_object());
+
+    let legacy = fixture.home.join("forge");
+    std::fs::create_dir_all(&legacy).unwrap();
+    let outcome = uninstall_gateway("forgecode").unwrap();
+    finish_uninstall("forgecode", &outcome).unwrap();
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), original);
+    assert!(!legacy.join(".mcp.json").exists());
+
+    std::fs::remove_dir(&legacy).unwrap();
+    install_gateway("forgecode", None).unwrap();
+    std::fs::create_dir_all(&legacy).unwrap();
+    install_gateway("forgecode", None).unwrap();
+    let active = legacy.join(".mcp.json");
+    assert!(read(&active)["mcpServers"]["toolport"].is_object());
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), original);
+    let outcome = uninstall_gateway("forgecode").unwrap();
+    finish_uninstall("forgecode", &outcome).unwrap();
+    assert!(!active.exists() || read(&active)["mcpServers"].get("toolport").is_none());
 }
 
 #[test]

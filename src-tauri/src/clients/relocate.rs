@@ -66,6 +66,10 @@ pub(super) fn resolve_legacy_config_paths(
             reasonix_legacy_configs(home, platform, env)
         }
         ("codebuddy-code", _) => codebuddy_candidates(home, env).into_iter().collect(),
+        ("forgecode", _) if forgecode_override(env).is_none() => vec![
+            home.join("forge").join(".mcp.json"),
+            home.join(".forge").join(".mcp.json"),
+        ],
         _ => Vec::new(),
     }
 }
@@ -487,6 +491,7 @@ pub(super) fn resolve_old_file_status(
         ("codebuddy-code", _) => {
             OldFile::Unread("CodeBuddy Code reads only the first existing candidate file")
         }
+        ("forgecode", _) => OldFile::Unread("ForgeCode reads only its active user directory"),
         // LM Studio's home pointer is written by lmstudio-js (the CLI and SDK);
         // the closed-source app may predate it and read ~/.lmstudio. Reasonix
         // reads only its home config.toml once it exists, but a rollback to a

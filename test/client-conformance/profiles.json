@@ -2499,6 +2499,18 @@
       }
     },
     {
+      "id": "forgecode",
+      "evidence": "documentation only",
+      "initialize": null,
+      "initialMethods": [],
+      "listChanged": {
+        "supported": null,
+        "detail": "unverified"
+      },
+      "source": "https://github.com/tailcallhq/forgecode/blob/a22b49288856d5b3f3ca57e8532683d54a662c8c/crates/forge_domain/src/mcp.rs",
+      "observedSessionKind": null
+    },
+    {
       "id": "aiderdesk",
       "evidence": "documentation only",
       "initialize": null,
