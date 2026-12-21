@@ -165,6 +165,13 @@ on Windows. Set `QODER_CONFIG_DIR` to an absolute directory to use a different
 location. Connect and Disconnect edit only the Toolport entry in
 [`mcpServers`](https://docs.qoder.com/cli/mcp-reference). Project settings stay untouched.
 
+Disconnect before changing `QODER_CONFIG_DIR`. If the directory has already
+changed, restore the previous value (or unset it for the default), restart
+Toolport and disconnect. This keeps the original connection available for cleanup.
+
+Connect migrates an old `conduit` gateway. If an unrelated server uses that
+name, Connect leaves the file unchanged until the server is renamed.
+
 ### DeepSeek Harness setup
 
 DeepSeek Harness (`dsh`) reads MCP servers from Cordis patch files. Toolport

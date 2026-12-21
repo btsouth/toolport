@@ -538,6 +538,8 @@
   "Prove it works in {value0}": "Prove it works in {value0}",
   "Pseudonymize PII": "Pseudonymize PII",
   "Qwen skills": "Qwen skills",
+  "Qoder CLI is connected in another directory. Restore the original QODER_CONFIG_DIR and disconnect there before switching directories.": "Qoder CLI is connected in another directory. Restore the original QODER_CONFIG_DIR and disconnect there before switching directories.",
+  "Qoder CLI has a server named conduit that is not a Toolport gateway. Rename that server before connecting. Settings unchanged.": "Qoder CLI has a server named conduit that is not a Toolport gateway. Rename that server before connecting. Settings unchanged.",
   "Re-approve all {count} blocked tools?": "Re-approve all {count} blocked tools?",
   "Re-approve {value1}?": "Re-approve {value1}?",
   "Reached by {paths}": "Reached by {paths}",
