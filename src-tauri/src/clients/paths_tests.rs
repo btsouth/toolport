@@ -115,6 +115,9 @@ const CLIENT_PATHS: &[(&str, &str, Expect)] = &[
     ("auggie", "JsonAuggieMcpServers", |h, _| {
         h.join(".augment/settings.json")
     }),
+    ("qoder-cli", "JsonAuggieMcpServers", |h, _| {
+        h.join(".qoder/settings.json")
+    }),
     ("kimi-code", "JsonKimiMcpServers", |h, _| {
         h.join(".kimi-code/mcp.json")
     }),

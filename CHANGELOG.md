@@ -8,6 +8,8 @@ Entries before the rename below shipped under the project's former name, Conduit
 
 ### Added
 
+- Support for Qoder CLI MCP servers in `~/.qoder/settings.json`, including the
+  `QODER_CONFIG_DIR` override.
 - Support for Atlassian Rovo Dev CLI and standalone Rovo CLI MCP files, including
   custom file paths and disabled servers in `config.yml`.
 - Read-only `toolport status [--json] [--check]` CLI command and authenticated

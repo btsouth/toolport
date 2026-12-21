@@ -1798,6 +1798,18 @@
       }
     },
     {
+      "id": "qoder-cli",
+      "evidence": "documentation only",
+      "initialize": null,
+      "initialMethods": [],
+      "listChanged": {
+        "supported": null,
+        "detail": "unverified"
+      },
+      "source": "https://docs.qoder.com/cli/mcp-reference",
+      "observedSessionKind": null
+    },
+    {
       "id": "auggie",
       "evidence": "documentation only",
       "initialize": null,
