@@ -469,6 +469,26 @@
       }
     },
     {
+      "id": "copilot-xcode",
+      "evidence": "documentation only",
+      "initialize": null,
+      "initialMethods": [],
+      "listChanged": {
+        "supported": null,
+        "detail": "unverified"
+      },
+      "source": "https://github.com/github/CopilotForXcode/blob/main/Core/Sources/HostApp/ToolsSettings/MCPConfigConstants.swift",
+      "observedSessionKind": null,
+      "evidenceLevel": "documentation only",
+      "features": {
+        "roots": { "status": "unverified" },
+        "sampling": { "status": "unverified" },
+        "elicitation": { "status": "unverified" },
+        "resources": { "status": "unverified" },
+        "prompts": { "status": "unverified" }
+      }
+    },
+    {
       "id": "amp",
       "evidence": "documentation only",
       "initialize": null,

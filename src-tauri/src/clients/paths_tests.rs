@@ -56,6 +56,9 @@ const CLIENT_PATHS: &[(&str, &str, Expect)] = &[
             .join("mcp.json")
     }),
     ("visual-studio", "JsonServers", |h, _| h.join(".mcp.json")),
+    ("copilot-xcode", "JsonServers", |h, _| {
+        h.join(".config/github-copilot/xcode/mcp.json")
+    }),
     ("amp", "JsonAmpMcpServers", |h, _| {
         h.join(".config/amp/settings.json")
     }),
