@@ -6285,7 +6285,25 @@ pub(crate) fn import_definition(
             .map(|definition| picoclaw::normalized_server(name, &definition))
             .transpose();
     }
-    Ok(definition)
+    Ok(definition.map(lift_request_init_headers))
+}
+
+/// Copy `requestInit.headers` (Tabnine, Copilot for Xcode) into `headers`, where
+/// import looks for credential values.
+fn lift_request_init_headers(mut definition: serde_json::Value) -> serde_json::Value {
+    if let Some(nested) = definition.pointer("/requestInit/headers").cloned() {
+        if let (Some(definition), Some(nested)) = (definition.as_object_mut(), nested.as_object()) {
+            let headers = definition
+                .entry("headers")
+                .or_insert_with(|| serde_json::json!({}));
+            if let Some(headers) = headers.as_object_mut() {
+                for (key, value) in nested {
+                    headers.entry(key).or_insert_with(|| value.clone());
+                }
+            }
+        }
+    }
+    definition
 }
 
 pub(crate) fn validate_client_import(
@@ -19013,6 +19031,32 @@ command = "npx"
         let servers = root["mcpServers"].as_object().unwrap();
         assert!(!servers.contains_key(GATEWAY_ENTRY_NAME));
         assert_eq!(servers["remote-api"]["url"], "https://api.example.com/mcp");
+    }
+
+    #[test]
+    fn import_reads_credentials_saved_under_request_init_headers() {
+        let fixture = paths_tests::Fixture::new("request-init-import");
+        let path = client_config_path("tabnine").unwrap();
+        assert!(path.starts_with(&fixture.home));
+        paths_tests::write(
+            &path,
+            &serde_json::json!({"mcpServers":{
+                "bearer":{"url":"https://api.example.com/mcp",
+                    "requestInit":{"headers":{"Authorization":"Bearer secret"}}},
+                "custom":{"url":"https://api.example.com/mcp",
+                    "requestInit":{"headers":{"X-Api-Key":"secret"}}}
+            }}),
+        );
+        let client = detect_client("tabnine").unwrap();
+        let definition = import_definition(&client, "bearer").unwrap().unwrap();
+        assert_eq!(definition["headers"]["Authorization"], "Bearer secret");
+        let custom = client.servers.iter().find(|s| s.name == "custom").unwrap();
+        let definition = import_definition(&client, "custom").unwrap();
+        let import = crate::import_credentials::Import::prepare(
+            crate::registry_controller::server_from_detected(custom, "tabnine"),
+            definition.as_ref(),
+        );
+        assert!(import.err().unwrap().contains("custom HTTP headers"));
     }
 
     #[test]
