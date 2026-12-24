@@ -6,6 +6,12 @@ Entries before the rename below shipped under the project's former name, Conduit
 
 ## [Unreleased]
 
+### Fixed
+
+- Add server no longer reports "Servers changed during import" when a client
+  points at an access set that was deleted. That client still gets no
+  servers (#1556).
+
 ### Added
 
 - Support for ForgeCode user MCP servers in `.mcp.json`, including the legacy

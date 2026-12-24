@@ -1061,6 +1061,19 @@ pub fn sha256_hex(s: &str) -> String {
     format!("{:x}", h.finalize())
 }
 
+/// Whether `profile_ref` is a marker `normalize_profile_references` already wrote
+/// for a reference that names no access set.
+fn is_invalid_profile_marker(profile_ref: &str) -> bool {
+    profile_ref
+        .strip_prefix(INVALID_PROFILE_REF_PREFIX)
+        .is_some_and(|hash| {
+            hash.len() == 64
+                && hash
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        })
+}
+
 /// Constant-time byte equality, so a token-hash comparison can't leak the stored
 /// hash prefix through early-exit timing (consistent with the gateway's other token
 /// checks). A length mismatch short-circuits; length isn't secret for a fixed-width hash.
@@ -2197,10 +2210,13 @@ impl Registry {
                 return String::new();
             }
             resolve(profile_ref).unwrap_or_else(|| {
-                format!(
-                    "{INVALID_PROFILE_REF_PREFIX}{}",
-                    sha256_hex(profile_ref.trim())
-                )
+                let profile_ref = profile_ref.trim();
+                // Hashing a marker again would give the same registry a different
+                // value on every pass, so comparing two copies of it would fail.
+                if is_invalid_profile_marker(profile_ref) {
+                    return profile_ref.to_string();
+                }
+                format!("{INVALID_PROFILE_REF_PREFIX}{}", sha256_hex(profile_ref))
             })
         };
         if let Some(active) = self.active_profile_id.clone() {
@@ -9185,6 +9201,23 @@ pub(crate) mod tests {
                 .starts_with(INVALID_PROFILE_REF_PREFIX),
             "unknown names stay dangling instead of widening to the active profile"
         );
+    }
+
+    #[test]
+    fn normalize_keeps_an_unresolved_reference_stable_across_passes() {
+        let mut registry = Registry::default();
+        for (client, scope) in [
+            ("cursor", "deleted-access-set".to_string()),
+            // Not a marker Toolport writes, so it is hashed like any other name.
+            ("zed", format!("{INVALID_PROFILE_REF_PREFIX}short")),
+        ] {
+            registry.client_scopes.insert(client.into(), scope);
+        }
+        registry.normalize_profile_references();
+        let once = registry.client_scopes.clone();
+        assert!(once.values().all(|scope| is_invalid_profile_marker(scope)));
+        registry.normalize_profile_references();
+        assert_eq!(registry.client_scopes, once);
     }
 
     #[test]

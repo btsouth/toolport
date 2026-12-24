@@ -11094,6 +11094,67 @@ API_KEY = "synthetic-first-origin"
         add_server_from_dialog(entry)
     }
 
+    /// A registry whose Cursor scope names an access set that no longer exists.
+    fn save_stale_scope(scope: &str) {
+        let mut registry = Registry::default();
+        registry.client_scopes.insert("cursor".into(), scope.into());
+        let path = registry::registry_path().unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, serde_json::to_vec(&registry).unwrap()).unwrap();
+    }
+
+    fn remote_entry() -> ServerEntry {
+        serde_json::from_value(serde_json::json!({
+            "id": "", "enabled": false, "name": "Test MCP", "transport": "http",
+            "command": null, "args": [], "env": [], "url": "https://example.test/mcp",
+            "source": "manual", "cwd": null
+        }))
+        .unwrap()
+    }
+
+    /// Issue #1556: a client scope that names a deleted access set, as first
+    /// saved or as the marker a later load writes, must not read as a change.
+    #[test]
+    fn add_server_works_with_a_client_on_a_deleted_access_set() {
+        crate::secrets::tests::with_isolated_vault(|| {
+            save_stale_scope("deleted-test-access-set");
+            add_react(remote_entry()).unwrap();
+            let saved = registry::load().unwrap();
+            assert!(saved.servers.iter().any(|s| s.name == "Test MCP"));
+            let marker = saved.client_scopes["cursor"].clone();
+            assert!(
+                !saved.profiles.iter().any(|p| p.id == marker),
+                "the client must stay without an access set"
+            );
+
+            save_stale_scope(&marker);
+            add_react(remote_entry()).unwrap();
+            let saved = registry::load().unwrap();
+            assert!(saved.servers.iter().any(|s| s.name == "Test MCP"));
+            assert_eq!(saved.client_scopes["cursor"], marker);
+        });
+    }
+
+    #[test]
+    fn import_with_a_deleted_access_set_still_refuses_a_real_change() {
+        crate::secrets::tests::with_isolated_vault(|| {
+            save_stale_scope("deleted-test-access-set");
+            let reviewed = read_registry_exact().unwrap();
+            let mut prepared = reviewed.clone();
+            prepared.add_server(remote_entry());
+            registry::update(|registry| {
+                registry.add_server(server("concurrent"));
+                Ok(())
+            })
+            .unwrap();
+            let error = commit_imports(&reviewed, prepared).unwrap_err();
+            assert!(error.contains("Servers changed during import"), "{error}");
+            let saved = registry::load().unwrap();
+            assert!(saved.servers.iter().any(|s| s.name == "concurrent"));
+            assert!(!saved.servers.iter().any(|s| s.name == "Test MCP"));
+        });
+    }
+
     /// The entry React's catalog dialog sends for a curated preset, with each
     /// row's typed value from `fill` and each launch input's from `input`.
     fn preset_entry(
