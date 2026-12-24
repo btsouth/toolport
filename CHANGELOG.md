@@ -11,6 +11,9 @@ Entries before the rename below shipped under the project's former name, Conduit
 - Add server no longer reports "Servers changed during import" when a client
   points at an access set that was deleted. That client still gets no
   servers (#1556).
+- Approvals work in Antigravity CLI's terminal. It cannot answer the approval
+  form Toolport sends, so its approvals now open in the Toolport app, which has
+  to be running. The Antigravity app and `agy --hub` still ask in place (#1557).
 
 ### Added
 

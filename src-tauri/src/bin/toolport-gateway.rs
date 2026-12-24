@@ -204,6 +204,29 @@ fn active_client_label() -> Option<String> {
     ACTIVE_REQUEST_CONTEXT.with(|cell| cell.borrow().client_label.clone())
 }
 
+/// Whether this request comes from Antigravity CLI's terminal interface, which
+/// declares form elicitation but cannot answer a form. It returns an accepted form
+/// with no content, so its own SDK rejects the answer and the call can never be
+/// approved. Relaxing the form would be unsafe: in its "always-proceed" mode it
+/// accepts without asking anyone. Remove this once it is fixed:
+/// https://github.com/google-antigravity/antigravity-cli/issues/2791
+///
+/// The Antigravity app and `agy --hub` send the same client name and do show the
+/// form, so they keep it. They declare Antigravity's UI extension, and the app uses
+/// another data folder. A client that fakes this only gets the desktop prompt.
+fn antigravity_terminal(client_meta: Option<&Value>) -> bool {
+    let Some(meta) = client_meta else {
+        return false;
+    };
+    meta[approval::MODERN_CLIENT_INFO_META]["name"] == "antigravity-client"
+        && meta["io.modelcontextprotocol/clientCapabilities"]["extensions"]
+            .get("com.google.antigravity/ui")
+            .is_none()
+        && meta["antigravity.google/artifacts_dir"]
+            .as_str()
+            .is_some_and(|dir| dir.split(['/', '\\']).any(|part| part == "antigravity-cli"))
+}
+
 type DispatchScopeCheck = dyn Fn(&Router, DispatchTarget<'_>) -> bool + Send + Sync;
 
 /// A daemon adapter's view of the live router, for checks that run after its
@@ -5921,7 +5944,10 @@ fn execute_call(
                 pii_release: None,
             };
             let mut approval_reason = reason;
-            let (decision, held_ms, approved_fp, audit_approval) = if modern_direct_call {
+            // An answer to a prompt already sent to the client is still read here.
+            let ask_in_client =
+                modern_direct_call && (resuming_modern_hitl || !antigravity_terminal(client_meta));
+            let (decision, held_ms, approved_fp, audit_approval) = if ask_in_client {
                 let incoming = mrtr.cloned().unwrap_or_default();
                 let state = incoming.request_state.as_ref().and_then(Value::as_str);
                 let polled = state.map(|token| {
@@ -53131,6 +53157,84 @@ done"#;
             panic!("accepted approval should resume")
         };
         assert_eq!(start_wait, Duration::from_millis(2500));
+    }
+
+    /// Issue #1557: Antigravity CLI's terminal cannot answer a form, so it must not be
+    /// sent one. With no desktop app to ask, its call is refused. Everything else,
+    /// the Antigravity app and `agy --hub` included, keeps its own prompt.
+    #[test]
+    fn only_the_antigravity_terminal_is_moved_to_the_desktop_prompt() {
+        let _env = DataDirTestEnv::new("antigravity-terminal-approval");
+        session_tables().hitl().clear();
+        let state = stdio_state();
+        state
+            .registry
+            .lock()
+            .unwrap()
+            .set_safety_level(registry::SafetyLevel::Ask);
+        let router = routed_router("s", "delete");
+        *state.cached_tools.lock().unwrap() =
+            Arc::new(CatalogSnapshot::new(router.aggregated_tools()));
+        swap_router(&state, router);
+        let call = |name: &str, folder: Option<&str>, ui: bool| {
+            let mut meta = json!({
+                "io.modelcontextprotocol/protocolVersion": MODERN_PROTOCOL_VERSION,
+                "io.modelcontextprotocol/clientCapabilities": {
+                    "elicitation": { "form": {}, "url": {} }
+                },
+                "io.modelcontextprotocol/clientInfo": { "name": name, "version": "v1.0.0" }
+            });
+            if let Some(folder) = folder {
+                meta["antigravity.google/artifacts_dir"] = json!(folder);
+            }
+            if ui {
+                meta["io.modelcontextprotocol/clientCapabilities"]["extensions"] =
+                    json!({ "com.google.antigravity/ui": {} });
+            }
+            let req = json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": { "name": "s__delete", "arguments": { "id": 1 }, "_meta": meta }
+            });
+            process_request(
+                &state,
+                &req,
+                &SearchGuard::default(),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                DiscoveryMode::Full,
+            )
+            .unwrap()
+        };
+        let cli = "/home/kt/.gemini/antigravity-cli/brain/1";
+        for folder in [cli, r"C:\Users\kt\.gemini\antigravity-cli\brain\1"] {
+            let reply = call("antigravity-client", Some(folder), false);
+            let result = &reply["result"];
+            assert!(result.get("inputRequests").is_none(), "{reply}");
+            assert_eq!(result["isError"], true, "{reply}");
+            assert_eq!(
+                result["structuredContent"]["toolportDecision"], "unreachable",
+                "{reply}"
+            );
+        }
+        assert_eq!(session_tables().hitl().len(), 0);
+        let app = "/home/kt/.gemini/antigravity/brain/1";
+        let ide = "/home/kt/.gemini/antigravity-ide/brain/1";
+        for (name, folder, ui) in [
+            ("antigravity-client", Some(app), true),
+            ("antigravity-client", Some(cli), true),
+            ("antigravity-client", Some(ide), false),
+            ("antigravity-client", None, false),
+            ("claude-code", None, false),
+            ("codex-mcp-client", Some(cli), false),
+        ] {
+            let reply = call(name, folder, ui);
+            assert_eq!(reply["result"]["resultType"], "input_required", "{reply}");
+        }
+        session_tables().hitl().clear();
     }
 
     #[test]
