@@ -34,6 +34,7 @@ below for you, so you never have to edit these by hand.
 | Amazon Q                | `~/.aws/amazonq/mcp.json`, or `agents/default.json` once `useLegacyMcpJson` is off                                                                                           | JSON (`mcpServers`)                |
 | Kiro                    | `~/.kiro/settings/mcp.json`                                                                                                                                                  | JSON (`mcpServers`)                |
 | Auggie CLI              | `~/.augment/settings.json`                                                                                                                                                   | JSON (`mcpServers`)                |
+| Qoder CLI               | `~/.qoder/settings.json` (or `$QODER_CONFIG_DIR/settings.json`)                                                                                                              | JSON (`mcpServers`)                |
 | Kimi Code               | `$KIMI_CODE_HOME/mcp.json` (default `~/.kimi-code/mcp.json`)                                                                                                                 | JSON (`mcpServers`)                |
 | DeepSeek Harness        | `$DSH_HOME/cordis.patch.yml` (default `~/.dsh/cordis.patch.yml`)                                                                                                             | YAML (patch rows)                  |
 | Reasonix                | `$REASONIX_HOME/config.toml` (default `~/.reasonix/config.toml`)                                                                                                             | TOML (`[[plugins]]`)               |
@@ -157,6 +158,21 @@ Auggie's shell, theme, tool permissions, and other settings, so Toolport
 rewrites only the `mcpServers` key and leaves comments and the rest of the file
 as they are. Project (`<workspace>/.augment/settings.json`) and managed
 settings files are left alone.
+
+### Qoder CLI setup
+
+Toolport reads and updates [Qoder CLI user settings](https://docs.qoder.com/cli/settings)
+at `~/.qoder/settings.json` on macOS and Linux or `%USERPROFILE%\.qoder\settings.json`
+on Windows. Set `QODER_CONFIG_DIR` to an absolute directory to use a different
+location. Connect and Disconnect edit only the Toolport entry in
+[`mcpServers`](https://docs.qoder.com/cli/mcp-reference). Project settings stay untouched.
+
+Disconnect before changing `QODER_CONFIG_DIR`. If the directory has already
+changed, restore the previous value (or unset it for the default), restart
+Toolport and disconnect. This keeps the original connection available for cleanup.
+
+Connect migrates an old `conduit` gateway. If an unrelated server uses that
+name, Connect leaves the file unchanged until the server is renamed.
 
 ### DeepSeek Harness setup
 

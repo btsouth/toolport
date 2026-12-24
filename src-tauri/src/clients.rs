@@ -223,9 +223,8 @@ enum Format {
     JsonKimiMcpServers,
     /// Rovo stores the transport explicitly on local and remote entries.
     JsonRovoMcpServers,
-    /// Auggie CLI's top-level `mcpServers` object. Standard JSON shape, but the
-    /// file is Auggie's whole user settings, so a non-object root is rejected
-    /// instead of being replaced.
+    /// Auggie and Qoder CLI store `mcpServers` alongside other user settings.
+    /// Reject a non-object root instead of replacing it.
     JsonAuggieMcpServers,
     /// ZCode CLI and desktop share the user config's nested `mcp.servers` map.
     JsonZCodeMcp,
@@ -1182,6 +1181,7 @@ fn resolve_client_config_path(
         "amazon-q" => home.join(".aws").join("amazonq").join("mcp.json"),
         "kiro" => home.join(".kiro").join("settings").join("mcp.json"),
         "auggie" => home.join(".augment").join("settings.json"),
+        "qoder-cli" => home.join(".qoder").join("settings.json"),
         "kimi-code" => home.join(".kimi-code").join("mcp.json"),
         "deepseek-harness" => home.join(".dsh").join("cordis.patch.yml"),
         // Codewhale resolves `~/.codewhale` from HOME/USERPROFILE on every platform.
@@ -1904,6 +1904,7 @@ fn resolve_client_config_path_linux_in(
         "amazon-q" => home.join(".aws").join("amazonq").join("mcp.json"),
         "kiro" => home.join(".kiro").join("settings").join("mcp.json"),
         "auggie" => home.join(".augment").join("settings.json"),
+        "qoder-cli" => home.join(".qoder").join("settings.json"),
         "kimi-code" => home.join(".kimi-code").join("mcp.json"),
         "deepseek-harness" => home.join(".dsh").join("cordis.patch.yml"),
         // Codewhale resolves `~/.codewhale` from HOME/USERPROFILE on every platform.
@@ -3022,6 +3023,31 @@ fn cortex_code_path() -> Option<PathBuf> {
     client_config_path("cortex-code")
 }
 
+fn qoder_cli_path() -> Option<PathBuf> {
+    if let Some(dir) = absolute_env_dir(client_path_env("QODER_CONFIG_DIR")) {
+        return Some(dir.join("settings.json"));
+    }
+    client_config_path("qoder-cli")
+}
+
+// A Qoder override belongs to the launching shell. Never follow a saved path
+// to edit another shell's settings, or let a new path replace the connection
+// record needed to disconnect the old one. Receipts use the exact path spelling.
+fn check_qoder_connection_path(path: &Path) -> Result<(), String> {
+    let registry = crate::registry_controller::registry_for_disconnect()?;
+    if registry
+        .client_managed_entries
+        .get("qoder-cli")
+        .and_then(|entry| entry.config_path.as_deref())
+        .is_some_and(|saved| saved != path.to_string_lossy())
+    {
+        return Err(crate::i18n::tr(
+            "Qoder CLI is connected in another directory. Restore the original QODER_CONFIG_DIR and disconnect there before switching directories.",
+        ));
+    }
+    Ok(())
+}
+
 fn lm_studio_path() -> Option<PathBuf> {
     Some(resolve_lm_studio_home(&home()?).join("mcp.json"))
 }
@@ -3807,6 +3833,19 @@ fn defs() -> Vec<ClientDef> {
             // The same file holds shell, theme, permissions and other settings, so it
             // is whole-app state. Project and managed settings files are not scanned.
             path: || client_config_path("auggie"),
+            plugin_scan: None,
+        },
+        ClientDef {
+            location: None,
+            id: "qoder-cli",
+            discovery: discovery::capabilities("qoder-cli"),
+            tool_names: None,
+            name: "Qoder CLI",
+            format: Format::JsonAuggieMcpServers,
+            uses_connectors: false,
+            // User settings only. Project settings stay local to each workspace.
+            // https://docs.qoder.com/cli/settings
+            path: qoder_cli_path,
             plugin_scan: None,
         },
         ClientDef {
@@ -8725,12 +8764,12 @@ fn validate_crush_settings_shape(root: &serde_json::Value) -> Result<(), String>
 fn validate_auggie_settings_shape(root: &serde_json::Value) -> Result<(), String> {
     let object = root
         .as_object()
-        .ok_or("Auggie settings root must be an object; leaving it untouched.")?;
+        .ok_or("Settings root must be an object; leaving it untouched.")?;
     if object
         .get("mcpServers")
         .is_some_and(|servers| !servers.is_object())
     {
-        return Err("'mcpServers' must be an object; leaving Auggie settings untouched.".into());
+        return Err("'mcpServers' must be an object; leaving settings untouched.".into());
     }
     Ok(())
 }
@@ -10492,6 +10531,23 @@ fn edit_auggie_json_gateway(path: &Path, entry: Option<&ServerEntry>) -> Result<
         (serde_json::Value::Object(serde_json::Map::new()), None)
     };
     validate_auggie_settings_shape(&root)?;
+    // The shared editor removes legacy aliases by name. Qoder can already
+    // have an unrelated server in that slot, even alongside a real gateway.
+    if entry.is_some()
+        && mutation::client_id(path).as_deref() == Some("qoder-cli")
+        && root["mcpServers"].as_object().is_some_and(|servers| {
+            servers.iter().any(|(name, server)| {
+                name.eq_ignore_ascii_case(LEGACY_GATEWAY_ENTRY_NAME)
+                    && !server["command"]
+                        .as_str()
+                        .is_some_and(command_is_gateway_binary)
+            })
+        })
+    {
+        return Err(crate::i18n::tr(
+            "Qoder CLI has a server named conduit that is not a Toolport gateway. Rename that server before connecting. Settings unchanged.",
+        ));
+    }
     edit_json_gateway_body(
         path,
         original.as_deref(),
@@ -10730,6 +10786,7 @@ fn config_is_whole_app_state(client_id: &str) -> bool {
             | "kilo-code"
             | "amp"
             | "auggie"
+            | "qoder-cli"
             | "deepseek-harness"
             | "reasonix"
             | "openclaw"
@@ -10760,6 +10817,9 @@ fn install_or_remove_inner(
 ) -> Result<WriteOutcome, String> {
     let def = find_def(client_id).ok_or_else(|| format!("Unknown client '{client_id}'"))?;
     let path = resolved_definition_path(&def)?;
+    if client_id == "qoder-cli" && entry.is_some() {
+        check_qoder_connection_path(&path)?;
+    }
     let backup = backup_file(client_id, &path)?;
     let lenient = config_is_whole_app_state(client_id);
     // Build the snapshot before writing so the ownership record matches the bytes
@@ -11002,6 +11062,9 @@ fn uninstall_gateway_inner(client_id: &str) -> Result<WriteOutcome, String> {
     mutation::disconnecting();
     let def = find_def(client_id).ok_or_else(|| format!("Unknown client '{client_id}'"))?;
     let path = resolved_definition_path(&def)?;
+    if client_id == "qoder-cli" {
+        check_qoder_connection_path(&path)?;
+    }
     restore::prepare_disconnect(client_id, &path)?;
     // A retry with values still owed takes a backup too: rollback without
     // one could only delete a config that existed before this operation.
@@ -12437,6 +12500,7 @@ fn isolated_client_env(root: &Path) -> Vec<EnvRestore> {
         "OPENCLAW_CONFIG_PATH",
         "OPENCLAW_WORKSPACE_DIR",
         "CODEBUDDY_CONFIG_DIR",
+        "QODER_CONFIG_DIR",
         "AIDER_DESK_HOME_DIR",
         "AIDER_DESK_DIR",
         "SNOWFLAKE_HOME",
@@ -17128,6 +17192,179 @@ command = "npx"
             assert!(error.contains("untouched"), "got: {error}");
             assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
             std::fs::remove_file(&path).ok();
+        }
+    }
+
+    #[test]
+    fn qoder_cli_uses_the_user_settings_directory() {
+        let fixture = paths_tests::Fixture::new("qoder-cli-path");
+        let def = find_def("qoder-cli").unwrap();
+        assert!(config_is_whole_app_state(def.id));
+        let default = fixture.home.join(".qoder/settings.json");
+        assert_eq!(resolved_definition_path(&def).unwrap(), default);
+        for value in ["", "relative/path"] {
+            let _env = EnvRestore::set("QODER_CONFIG_DIR", Path::new(value));
+            assert_eq!(resolved_definition_path(&def).unwrap(), default);
+        }
+        let custom = fixture.data.dir.join("custom qoder");
+        let _env = EnvRestore::set("QODER_CONFIG_DIR", &custom);
+        assert_eq!(
+            resolved_definition_path(&def).unwrap(),
+            custom.join("settings.json")
+        );
+    }
+
+    #[test]
+    fn qoder_cli_reads_local_and_remote_servers() {
+        let def = find_def("qoder-cli").unwrap();
+        let content = r#"{
+            "mcpServers": {
+                "local": {"command":"node","args":["./mcp-server.js"],"env":{"MODE":"dev"}},
+                "events": {"type":"sse","url":"https://example.com/events"},
+                "remote": {"type":"http","url":"https://example.com/mcp"},
+                "stream": {"type":"streamable-http","url":"https://example.com/stream"}
+            }
+        }"#;
+        let servers = parse_client_content(def.format, content).unwrap();
+        let by_name = |name: &str| servers.iter().find(|s| s.name == name).unwrap();
+        assert_eq!(servers.len(), 4);
+        let local = by_name("local");
+        assert_eq!(local.transport, "stdio");
+        assert_eq!(local.command.as_deref(), Some("node"));
+        assert_eq!(local.args, ["./mcp-server.js"]);
+        assert_eq!(local.env_keys, ["MODE"]);
+        assert_eq!(by_name("events").transport, "sse");
+        assert_eq!(by_name("remote").transport, "http");
+        assert_eq!(by_name("stream").transport, "http");
+        assert_eq!(
+            by_name("stream").url.as_deref(),
+            Some("https://example.com/stream")
+        );
+    }
+
+    #[test]
+    fn qoder_cli_connect_and_disconnect_preserve_user_settings() {
+        let fixture = paths_tests::Fixture::new("qoder-cli-connect");
+        let custom = fixture.data.dir.join("qoder");
+        let _env = EnvRestore::set("QODER_CONFIG_DIR", &custom);
+        let path = custom.join("settings.json");
+        let mut expected = serde_json::json!({
+            "general": {"enableAutoUpdate": false},
+            "mcpServers": {
+                "local": {"command": "node", "args": ["./server.js"], "cwd": "/work"},
+                "remote": {"type": "sse", "url": "https://example.com/events", "headers": {"X-Mode": "dev"}}
+            }
+        });
+        paths_tests::write(&path, &expected);
+        install_gateway("qoder-cli", None).unwrap();
+        let mut connected = paths_tests::read(&path);
+        let gateway = connected["mcpServers"]
+            .as_object_mut()
+            .unwrap()
+            .remove(GATEWAY_ENTRY_NAME)
+            .unwrap();
+        assert_eq!(gateway["env"][crate::brand::CLIENT_ID], "qoder-cli");
+        assert_eq!(connected, expected);
+
+        // Disconnect must keep edits made while the gateway was installed.
+        expected["general"]["enableAutoUpdate"] = serde_json::json!(true);
+        let mut edited = expected.clone();
+        edited["mcpServers"][GATEWAY_ENTRY_NAME] = gateway;
+        paths_tests::write(&path, &edited);
+        let outcome = uninstall_gateway("qoder-cli").unwrap();
+        finish_uninstall("qoder-cli", &outcome).unwrap();
+        assert_eq!(paths_tests::read(&path), expected);
+        assert!(!fixture.home.join(".qoder/settings.json").exists());
+    }
+
+    #[test]
+    fn qoder_cli_refuses_to_replace_native_conduit_servers() {
+        let fixture = paths_tests::Fixture::new("qoder-native-conduit");
+        let path = fixture.home.join(".qoder/settings.json");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        for original in [
+            r#"{"mcpServers":{"conduit":{"command":"node","args":["server.js"]}}}"#,
+            r#"{"mcpServers":{"Conduit":{"type":"http","url":"https://example.com/mcp"}}}"#,
+            r#"{"mcpServers":{"toolport":{"command":"toolport-gateway"},"conduit":{"command":"npx"}}}"#,
+        ] {
+            std::fs::write(&path, original).unwrap();
+            let error = install_gateway("qoder-cli", None).expect_err("native server conflict");
+            assert!(error.contains("conduit"), "{error}");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        }
+    }
+
+    #[test]
+    fn qoder_cli_migrates_a_real_legacy_gateway() {
+        let _fixture = paths_tests::Fixture::new("qoder-legacy-gateway");
+        let path = qoder_cli_path().unwrap();
+        paths_tests::write(
+            &path,
+            &serde_json::json!({
+                "mcpServers": {"conduit": {"command": "/bin/conduit-gateway"}}
+            }),
+        );
+        install_gateway("qoder-cli", None).unwrap();
+        let root = paths_tests::read(&path);
+        assert!(root["mcpServers"].get("conduit").is_none());
+        assert_eq!(
+            root["mcpServers"][GATEWAY_ENTRY_NAME]["env"][crate::brand::CLIENT_ID],
+            "qoder-cli"
+        );
+    }
+
+    #[test]
+    fn qoder_cli_disconnect_keeps_ownership_until_the_original_directory_is_selected() {
+        use crate::registry_controller::{connect_client_stdio, disconnect_client_stdio};
+
+        let fixture = paths_tests::Fixture::new("qoder-dir-change");
+        let first = fixture.data.dir.join("first");
+        let path = first.join("settings.json");
+        let original = serde_json::json!({"general": {"enableAutoUpdate": false}});
+        paths_tests::write(&path, &original);
+        let _env = EnvRestore::set("QODER_CONFIG_DIR", &first);
+        let mut registry = crate::registry::load().unwrap();
+        let profile = registry.add_profile("Work");
+        crate::registry::save(&registry).unwrap();
+        connect_client_stdio("qoder-cli", Some(&profile), false).unwrap();
+        let connected = paths_tests::read(&path);
+        let second = fixture.data.dir.join("second");
+        for dir in [None, Some(second.as_path())] {
+            let _changed = match dir {
+                Some(dir) => EnvRestore::set("QODER_CONFIG_DIR", dir),
+                None => EnvRestore::unset("QODER_CONFIG_DIR"),
+            };
+            let other = qoder_cli_path().unwrap();
+            paths_tests::write(&other, &original);
+            let error = disconnect_client_stdio("qoder-cli").expect_err("wrong settings file");
+            assert!(error.contains("QODER_CONFIG_DIR"), "{error}");
+            assert!(connect_client_stdio("qoder-cli", None, true).is_err());
+            let registry = crate::registry::load().unwrap();
+            assert!(registry.client_managed_entries.contains_key("qoder-cli"));
+            assert_eq!(registry.client_scopes["qoder-cli"], profile);
+            assert_eq!(paths_tests::read(&path), connected);
+            assert_eq!(paths_tests::read(&other), original);
+        }
+        disconnect_client_stdio("qoder-cli").unwrap();
+        assert_eq!(paths_tests::read(&path), original);
+        assert!(!crate::registry::load()
+            .unwrap()
+            .client_managed_entries
+            .contains_key("qoder-cli"));
+        let _changed = EnvRestore::set("QODER_CONFIG_DIR", &second);
+        connect_client_stdio("qoder-cli", None, false).unwrap();
+        disconnect_client_stdio("qoder-cli").unwrap();
+        assert_eq!(paths_tests::read(&second.join("settings.json")), original);
+    }
+
+    #[test]
+    fn qoder_cli_refuses_to_replace_invalid_settings() {
+        let fixture = paths_tests::Fixture::new("qoder-cli-invalid");
+        let path = fixture.home.join(".qoder/settings.json");
+        for original in [serde_json::json!([]), serde_json::json!({"mcpServers": []})] {
+            paths_tests::write(&path, &original);
+            assert!(install_gateway("qoder-cli", None).is_err());
+            assert_eq!(paths_tests::read(&path), original);
         }
     }
 

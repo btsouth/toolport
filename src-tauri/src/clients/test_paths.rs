@@ -69,6 +69,7 @@ pub(super) fn is_client_path_key(key: &str) -> bool {
             | "PI_PROFILE"
             | "CODEBUDDY_CONFIG_DIR"
             | "FORGE_CONFIG"
+            | "QODER_CONFIG_DIR"
             | "AIDER_DESK_HOME_DIR"
             | "AIDER_DESK_DIR"
             | "SNOWFLAKE_HOME"
