@@ -66,6 +66,10 @@ pub(super) fn resolve_legacy_config_paths(
             reasonix_legacy_configs(home, platform, env)
         }
         ("codebuddy-code", _) => codebuddy_candidates(home, env).into_iter().collect(),
+        ("forgecode", _) if forgecode_override(env).is_none() => vec![
+            home.join("forge").join(".mcp.json"),
+            home.join(".forge").join(".mcp.json"),
+        ],
         _ => Vec::new(),
     }
 }
@@ -137,6 +141,38 @@ fn target_has_gateway(def: &ClientDef, target: &Path) -> Result<bool, String> {
     }
     let servers = parse_client_content(def.format, &text)?;
     Ok(gateway_entry_for_client(def.id, &servers).is_some())
+}
+
+/// Legacy cleanup without a registry transaction must still respect a
+/// customized gateway in the previous home.
+pub(super) fn forgecode_previous(id: &str) -> Result<Option<ManagedEntry>, String> {
+    if id == "forgecode" && forgecode_override(&client_path_env).is_none() {
+        return Ok(crate::registry::load()?.client_managed_entries.remove(id));
+    }
+    Ok(None)
+}
+
+/// An explicit Connect may reach a new ForgeCode home before the startup
+/// relocation pass. Use the requested scope and preserve only local settings.
+/// A connection already in the destination keeps its own settings instead.
+pub(super) fn connect_entry(profile: Option<&str>, id: &str) -> Result<ServerEntry, String> {
+    let mut entry = gateway_entry(profile, id)?;
+    if id != "forgecode" || forgecode_override(&client_path_env).is_some() {
+        return Ok(entry);
+    }
+    let def = find_def(id).ok_or("Unknown client")?;
+    let target = resolved_definition_path(&def)?;
+    if target_has_gateway(&def, &target)? {
+        return Ok(entry);
+    }
+    let managed = forgecode_previous(id)?;
+    for (legacy, server) in stale_files(&def, &target, managed.as_ref())? {
+        if is_local_gateway(&server) {
+            let prior = repair_gateway_entry(def.format, &legacy, &server.name, id)?;
+            entry.unknown_fields.extend(prior.unknown_fields);
+        }
+    }
+    Ok(entry)
 }
 
 /// What one client's relocation did.
@@ -391,6 +427,12 @@ pub(super) fn clean(client_id: &str, managed: Option<&ManagedEntry>) -> Vec<Stri
 /// every install of the client is connected. Only existing files are written, a
 /// hand-edited entry under Toolport's name is left alone, and failures are warnings.
 pub(super) fn after_connect(client_id: &str, entry: &ServerEntry) -> Vec<String> {
+    if client_id == "forgecode" {
+        return match forgecode_previous(client_id) {
+            Ok(previous) => clean(client_id, previous.as_ref()),
+            Err(error) => vec![error],
+        };
+    }
     let Some(def) = find_def(client_id).filter(|def| def.location.is_none()) else {
         return Vec::new();
     };
@@ -487,6 +529,7 @@ pub(super) fn resolve_old_file_status(
         ("codebuddy-code", _) => {
             OldFile::Unread("CodeBuddy Code reads only the first existing candidate file")
         }
+        ("forgecode", _) => OldFile::Unread("ForgeCode reads only its active user directory"),
         // LM Studio's home pointer is written by lmstudio-js (the CLI and SDK);
         // the closed-source app may predate it and read ~/.lmstudio. Reasonix
         // reads only its home config.toml once it exists, but a rollback to a
