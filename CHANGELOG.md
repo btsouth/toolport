@@ -30,6 +30,8 @@ Entries before the rename below shipped under the project's former name, Conduit
 - Support for Visual Studio 2022 (17.14+) and Visual Studio 2026 on Windows,
   managing `%USERPROFILE%\.mcp.json` when a `17.*` or `18.*` install folder is
   present under `%LOCALAPPDATA%\Microsoft\VisualStudio` (#1478).
+- Support for GitHub Copilot for Xcode on macOS, managing
+  `~/.config/github-copilot/xcode/mcp.json` (#1482).
 
 ## [2.4.8] - 2026-12-10
 

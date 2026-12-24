@@ -321,6 +321,7 @@ impl ClientDef {
 fn supported_on(id: &str, platform: Platform) -> bool {
     match id {
         "visual-studio" => matches!(platform, Platform::Windows),
+        "copilot-xcode" => matches!(platform, Platform::MacOs),
         _ => true,
     }
 }
@@ -1134,6 +1135,15 @@ fn resolve_client_config_path(
             Platform::Windows => home.join(".mcp.json"),
             Platform::MacOs | Platform::Linux => return None,
         },
+        "copilot-xcode" => match platform {
+            // Hardcoded in the app; `XDG_CONFIG_HOME` does not move it.
+            Platform::MacOs => home
+                .join(".config")
+                .join("github-copilot")
+                .join("xcode")
+                .join("mcp.json"),
+            Platform::Windows | Platform::Linux => return None,
+        },
         "amp" => home.join(".config").join("amp").join("settings.json"),
         // Devin Desktop (formerly Windsurf) and the Devin CLI read one shared file.
         // `~/.codeium/windsurf/mcp_config.json` only feeds Cascade's optional
@@ -1859,6 +1869,8 @@ fn resolve_client_config_path_linux_in(
         "vscode-insiders" => config.join("Code - Insiders").join("User").join("mcp.json"),
         // Visual Studio is Windows-only.
         "visual-studio" => return None,
+        // Xcode is macOS-only.
+        "copilot-xcode" => return None,
         // Amp documents this literal home-relative location on Linux.
         "amp" => home.join(".config").join("amp").join("settings.json"),
         "windsurf" | "devin-cli" => config.join("devin").join("mcp_config.json"),
@@ -3535,6 +3547,20 @@ fn defs() -> Vec<ClientDef> {
             format: Format::JsonServers,
             uses_connectors: false,
             path: || client_config_path("visual-studio"),
+            plugin_scan: None,
+        },
+        // GitHub Copilot for Xcode keeps a `servers` object in
+        // `~/.config/github-copilot/xcode/mcp.json` (macOS only;
+        // https://github.com/github/CopilotForXcode/blob/main/Core/Sources/HostApp/ToolsSettings/MCPConfigConstants.swift).
+        ClientDef {
+            location: None,
+            id: "copilot-xcode",
+            discovery: discovery::capabilities("copilot-xcode"),
+            tool_names: None,
+            name: "GitHub Copilot for Xcode",
+            format: Format::JsonServers,
+            uses_connectors: false,
+            path: || client_config_path("copilot-xcode"),
             plugin_scan: None,
         },
         ClientDef {
@@ -6299,7 +6325,25 @@ pub(crate) fn import_definition(
             .map(|definition| picoclaw::normalized_server(name, &definition))
             .transpose();
     }
-    Ok(definition)
+    Ok(definition.map(lift_request_init_headers))
+}
+
+/// Copy `requestInit.headers` (Tabnine, Copilot for Xcode) into `headers`, where
+/// import looks for credential values.
+fn lift_request_init_headers(mut definition: serde_json::Value) -> serde_json::Value {
+    if let Some(nested) = definition.pointer("/requestInit/headers").cloned() {
+        if let (Some(definition), Some(nested)) = (definition.as_object_mut(), nested.as_object()) {
+            let headers = definition
+                .entry("headers")
+                .or_insert_with(|| serde_json::json!({}));
+            if let Some(headers) = headers.as_object_mut() {
+                for (key, value) in nested {
+                    headers.entry(key).or_insert_with(|| value.clone());
+                }
+            }
+        }
+    }
+    definition
 }
 
 pub(crate) fn validate_client_import(
@@ -19129,6 +19173,71 @@ command = "npx"
         let servers = root["mcpServers"].as_object().unwrap();
         assert!(!servers.contains_key(GATEWAY_ENTRY_NAME));
         assert_eq!(servers["remote-api"]["url"], "https://api.example.com/mcp");
+    }
+
+    #[test]
+    fn import_reads_credentials_saved_under_request_init_headers() {
+        let fixture = paths_tests::Fixture::new("request-init-import");
+        let path = client_config_path("tabnine").unwrap();
+        assert!(path.starts_with(&fixture.home));
+        paths_tests::write(
+            &path,
+            &serde_json::json!({"mcpServers":{
+                "bearer":{"url":"https://api.example.com/mcp",
+                    "requestInit":{"headers":{"Authorization":"Bearer secret"}}},
+                "custom":{"url":"https://api.example.com/mcp",
+                    "requestInit":{"headers":{"X-Api-Key":"secret"}}}
+            }}),
+        );
+        let client = detect_client("tabnine").unwrap();
+        let definition = import_definition(&client, "bearer").unwrap().unwrap();
+        assert_eq!(definition["headers"]["Authorization"], "Bearer secret");
+        let custom = client.servers.iter().find(|s| s.name == "custom").unwrap();
+        let definition = import_definition(&client, "custom").unwrap();
+        let import = crate::import_credentials::Import::prepare(
+            crate::registry_controller::server_from_detected(custom, "tabnine"),
+            definition.as_ref(),
+        );
+        assert!(import.err().unwrap().contains("custom HTTP headers"));
+    }
+
+    #[test]
+    fn copilot_xcode_connect_and_disconnect_keep_other_servers() {
+        // The local and remote entries MCPRegistryInstallation.swift writes.
+        let path = temp_path("copilot-xcode-mcp");
+        let original: serde_json::Value = serde_json::json!({"servers": {
+            "local-tools": {
+                "type": "stdio", "command": "npx", "args": ["-y", "server@1.0.0"], "env": {"API_KEY": "secret"}
+            },
+            "remote-docs": {
+                "type": "http", "url": "https://api.example.com/mcp",
+                "requestInit": {"headers": {"Authorization": "Bearer secret"}}
+            }
+        }});
+        std::fs::write(&path, original.to_string()).unwrap();
+        let def = find_def("copilot-xcode").unwrap();
+        let lenient = config_is_whole_app_state("copilot-xcode");
+        let read = || std::fs::read_to_string(&path).unwrap();
+
+        let servers = parse_client_content(def.format, &read()).unwrap();
+        let by_name = |name: &str| servers.iter().find(|s| s.name == name).unwrap();
+        assert_eq!(by_name("local-tools").transport, "stdio");
+        assert_eq!(by_name("local-tools").env_keys, ["API_KEY"]);
+        assert_eq!(by_name("remote-docs").transport, "http");
+        assert_eq!(by_name("remote-docs").env_keys, ["Authorization"]);
+
+        let entry = sample_gateway(None, "copilot-xcode");
+        edit_format(def.format, &path, Some(&entry), lenient).unwrap();
+        let root: serde_json::Value = serde_json::from_str(&read()).unwrap();
+        assert_eq!(root["servers"][GATEWAY_ENTRY_NAME]["type"], "stdio");
+        for name in ["local-tools", "remote-docs"] {
+            assert_eq!(root["servers"][name], original["servers"][name]);
+        }
+
+        edit_format(def.format, &path, None, lenient).unwrap();
+        let root: serde_json::Value = serde_json::from_str(&read()).unwrap();
+        std::fs::remove_file(&path).ok();
+        assert_eq!(root, original);
     }
 
     #[test]
