@@ -51,6 +51,11 @@ struct OAuthState {
     /// to. Optional for back-compat with states vaulted before this existed.
     #[serde(default)]
     resource: Option<String>,
+    /// The resource the token was last issued under, when the server's metadata
+    /// names a parent of `resource`. A renewal reuses it if that metadata cannot
+    /// be read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    token_resource: Option<String>,
     /// Scope set requested for the current authorization. Optional for vaulted
     /// states written before Toolport supported runtime scope step-up.
     #[serde(default)]
@@ -127,6 +132,7 @@ pub fn store_oauth_state(
         client_id,
         refresh_token,
         resource,
+        None,
         scope,
         issued_at,
         expires_at,
@@ -141,16 +147,21 @@ fn serialize_oauth_state(
     client_id: &str,
     refresh_token: Option<String>,
     resource: Option<String>,
+    token_resource: Option<&str>,
     scope: Option<String>,
     issued_at: u64,
     expires_at: Option<u64>,
 ) -> Result<String, String> {
+    let token_resource = token_resource
+        .zip(resource.as_deref())
+        .and_then(|(requested, resource)| parent_token_resource(requested, resource));
     let state = OAuthState {
         issuer,
         token_endpoint: token_endpoint.to_string(),
         client_id: client_id.to_string(),
         refresh_token,
         resource,
+        token_resource,
         scope,
         issued_at: Some(issued_at),
         expires_at,
@@ -223,6 +234,7 @@ pub(crate) fn store_oauth_credentials(
     client_id: &str,
     refresh_token: Option<String>,
     resource: Option<String>,
+    token_resource: Option<&str>,
     scope: Option<String>,
     issued_at: u64,
     expires_at: Option<u64>,
@@ -234,6 +246,7 @@ pub(crate) fn store_oauth_credentials(
         client_id,
         refresh_token,
         resource,
+        token_resource,
         scope,
         issued_at,
         expires_at,
@@ -332,6 +345,11 @@ fn load_cc_state(server_id: &str) -> Result<Option<ClientCredentialsState>, Stri
     )
 }
 
+/// What to save as `token_resource`: nothing when it is the server's own URL.
+fn parent_token_resource(requested: &str, resource: &str) -> Option<String> {
+    (requested != resource).then(|| requested.to_string())
+}
+
 fn issuer_bound_token_endpoint<'a>(
     expected_issuer: &str,
     endpoints: &'a oauth::Endpoints,
@@ -386,6 +404,9 @@ struct ClientCredentialsState {
     scope: Option<String>,
     /// RFC 8707 resource indicator (the MCP server URL).
     resource: String,
+    /// See [`OAuthState::token_resource`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    token_resource: Option<String>,
     #[serde(default)]
     expires_at: Option<u64>,
 }
@@ -432,13 +453,14 @@ fn acquire_client_credentials(
     let block_private = oauth::host_of_url(&endpoints.token_endpoint)
         .map(|h| !oauth::host_is_definitely_private(&h))
         .unwrap_or(true);
+    let token_resource = endpoints.token_resource(None, resource).to_string();
     let tokens = oauth::client_credentials_token(
         &endpoints.token_endpoint,
         &config.client_id,
         &secret,
         method,
         scope.as_deref(),
-        Some(endpoints.token_resource(resource)),
+        Some(&token_resource),
         block_private,
     )?;
 
@@ -452,6 +474,7 @@ fn acquire_client_credentials(
         method: method.as_str().to_string(),
         scope,
         resource: resource.to_string(),
+        token_resource: parent_token_resource(&token_resource, resource),
         expires_at: tokens.expires_at,
     };
     let json = serde_json::to_string(&state).map_err(|e| e.to_string())?;
@@ -491,18 +514,22 @@ fn reacquire_client_credentials(server_id: &str) -> Result<RefreshedToken, Strin
     let block_private = oauth::host_of_url(token_endpoint)
         .map(|h| !oauth::host_is_definitely_private(&h))
         .unwrap_or(true);
+    let token_resource = endpoints
+        .token_resource(state.token_resource.as_deref(), &state.resource)
+        .to_string();
     let tokens = oauth::client_credentials_token(
         token_endpoint,
         &state.client_id,
         &secret,
         method,
         state.scope.as_deref(),
-        Some(endpoints.token_resource(&state.resource)),
+        Some(&token_resource),
         block_private,
     )?;
 
     let next = ClientCredentialsState {
         token_endpoint: token_endpoint.to_string(),
+        token_resource: parent_token_resource(&token_resource, &state.resource),
         expires_at: tokens.expires_at,
         ..state
     };
@@ -1011,15 +1038,20 @@ fn refresh_token_under_lock(
     // What the vault held when this exchange started. A Sign out, browser Sign in
     // or pasted token in the meantime replaces or clears it, and must win.
     let source_vaulted_state = credentials.vaulted_state.clone();
+    let granted = state.token_resource.as_deref();
+    let token_resource = state.resource.as_deref().map(|resource| {
+        refreshed_endpoints
+            .as_ref()
+            .map_or(granted.unwrap_or(resource), |endpoints| {
+                endpoints.token_resource(granted, resource)
+            })
+            .to_string()
+    });
     let tokens = oauth::refresh(
         token_endpoint,
         &state.client_id,
         rt,
-        state.resource.as_deref().map(|resource| {
-            refreshed_endpoints
-                .as_ref()
-                .map_or(resource, |endpoints| endpoints.token_resource(resource))
-        }),
+        token_resource.as_deref(),
         block_private,
     )?;
     // Those writers hold the auth lock, so check and save under it too. If it
@@ -1049,12 +1081,16 @@ fn refresh_token_under_lock(
         .refresh_token
         .as_ref()
         .is_some_and(|rt| Some(rt) != state.refresh_token.as_ref());
+    let token_resource = token_resource
+        .zip(state.resource.as_deref())
+        .and_then(|(requested, resource)| parent_token_resource(&requested, resource));
     let new_state = OAuthState {
         issuer: state.issuer,
         token_endpoint: token_endpoint.to_string(),
         client_id: state.client_id,
         refresh_token: tokens.refresh_token.or(state.refresh_token),
         resource: state.resource,
+        token_resource,
         scope: state.scope,
         issued_at: Some(tokens.issued_at),
         expires_at: tokens.expires_at,
@@ -1161,6 +1197,7 @@ fn reauthorize_for_scope(
         &result.client_id,
         result.refresh_token,
         Some(resource.to_string()),
+        Some(&result.token_resource),
         result.scope,
         result.issued_at,
         result.expires_at,
@@ -2778,6 +2815,7 @@ mod tests {
             client_id: "client".into(),
             refresh_token: Some("rt-1".into()),
             resource: Some("https://mcp.example.com".into()),
+            token_resource: None,
             scope: None,
             issued_at: Some(1_000),
             expires_at,
@@ -3031,6 +3069,7 @@ mod tests {
                 client_id: "client".into(),
                 refresh_token: Some("rt-0".into()),
                 resource: None,
+                token_resource: None,
                 scope: None,
                 issued_at: Some(1),
                 expires_at: Some(2),
@@ -4241,6 +4280,7 @@ mod tests {
             client_id: "client".into(),
             refresh_token: refresh_token.map(str::to_string),
             resource: Some("https://mcp.example.com".into()),
+            token_resource: None,
             scope: Some("files:read".into()),
             issued_at: Some(1_000),
             expires_at,
@@ -4514,6 +4554,7 @@ mod tests {
             method: "client_secret_basic".into(),
             scope: Some("mcp:read".into()),
             resource: "https://mcp.example.com/mcp".into(),
+            token_resource: None,
             expires_at: Some(1_700_000_000),
         };
         let json = serde_json::to_string(&state).unwrap();
@@ -4655,6 +4696,7 @@ mod tests {
                 method: "client_secret_basic".into(),
                 scope: None,
                 resource: resource.into(),
+                token_resource: None,
                 expires_at: Some(9_999_999_999),
             };
             secrets::set_secret(
@@ -4677,7 +4719,8 @@ mod tests {
     }
 
     /// A server that names itself by its origin gets its tokens under that name
-    /// on renewal too, not only at sign-in (#1563). The vault keeps the URL.
+    /// on renewal too, not only at sign-in (#1563), and still does while its
+    /// metadata is unavailable. The vault keeps the URL.
     #[test]
     fn renewals_ask_under_the_resource_the_server_declares() {
         let vault = VaultFixture::new("declared-resource");
@@ -4687,7 +4730,8 @@ mod tests {
         let issuer = origin.clone();
         let handle = std::thread::spawn(move || {
             let mut forms = Vec::new();
-            while forms.len() < 2 {
+            while forms.len() < 4 {
+                let metadata_down = forms.len() >= 2;
                 let mut request = server
                     .recv_timeout(Duration::from_secs(5))
                     .unwrap()
@@ -4695,6 +4739,10 @@ mod tests {
                 let body = match request.url() {
                     "/mcp" => {
                         request.respond(tiny_http::Response::empty(405)).unwrap();
+                        continue;
+                    }
+                    path if metadata_down && path.contains("oauth-protected-resource") => {
+                        request.respond(tiny_http::Response::empty(503)).unwrap();
                         continue;
                     }
                     "/.well-known/oauth-protected-resource/mcp" => serde_json::json!({
@@ -4727,6 +4775,7 @@ mod tests {
             client_id: "client".into(),
             refresh_token: Some("rt".into()),
             resource: Some(mcp_url.clone()),
+            token_resource: None,
             scope: None,
             issued_at: Some(1),
             expires_at: Some(2),
@@ -4742,9 +4791,13 @@ mod tests {
         secrets::set_secret("headless", CC_STATE_KEY, &cc_state).unwrap();
         secrets::set_secret("headless", secrets::CLIENT_SECRET_KEY, "client-secret").unwrap();
         reacquire_client_credentials("headless").expect("reacquire");
+        refresh_token("browser", None).expect("refresh without metadata");
+        reacquire_client_credentials("headless").expect("reacquire without metadata");
 
         let declared = format!("resource={}", urlencoding::encode(&format!("{origin}/")));
-        for form in handle.join().unwrap() {
+        let forms = handle.join().unwrap();
+        assert_eq!(forms.len(), 4);
+        for form in forms {
             assert!(form.split('&').any(|field| field == declared), "{form}");
         }
         assert_eq!(
@@ -5304,6 +5357,7 @@ mod auth_rollback_tests {
                     Some("rt-new".into()),
                     Some("https://new.example/mcp".into()),
                     None,
+                    None,
                     100,
                     Some(200),
                     "new-access",
@@ -5336,6 +5390,7 @@ mod auth_rollback_tests {
                     "new-client",
                     Some("rt-new".into()),
                     Some("https://new.example/mcp".into()),
+                    None,
                     Some("read".into()),
                     100,
                     Some(200),
@@ -5367,6 +5422,7 @@ mod auth_rollback_tests {
                     "https://new.example/token",
                     "new-client",
                     Some("rt-new".into()),
+                    None,
                     None,
                     None,
                     100,

@@ -426,6 +426,7 @@ pub(crate) fn authenticate_with(
                 &result.client_id,
                 result.refresh_token,
                 Some(url.to_string()),
+                Some(&result.token_resource),
                 result.scope,
                 result.issued_at,
                 result.expires_at,

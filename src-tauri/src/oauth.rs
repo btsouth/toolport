@@ -87,6 +87,8 @@ pub struct AuthResult {
     pub client_id: String,
     /// Validated authorization-server issuer that minted the client credentials.
     pub issuer: String,
+    /// The RFC 8707 `resource` the tokens were issued under.
+    pub(crate) token_resource: String,
     /// Scope set requested for this authorization. Persisted so a later runtime
     /// challenge can add to it without dropping previously granted access.
     pub scope: Option<String>,
@@ -104,16 +106,25 @@ pub struct Endpoints {
     /// RFC 8414 `token_endpoint_auth_methods_supported`. `None` when the server
     /// omits it, which per RFC 8414 means `client_secret_basic` only.
     pub token_endpoint_auth_methods_supported: Option<Vec<String>>,
-    /// The identifier the server's RFC 9728 metadata gives itself, when that is a
-    /// parent of the configured URL rather than the URL itself.
+    /// The identifier the server's RFC 9728 metadata gives itself: the configured
+    /// URL or a parent of it. `None` when no such metadata could be read.
     pub(crate) declared_resource: Option<String>,
 }
 
 impl Endpoints {
     /// The RFC 8707 `resource` to ask for a token with. Authorization servers
-    /// know a server by the identifier it publishes, so that one wins.
-    pub fn token_resource<'a>(&'a self, mcp_url: &'a str) -> &'a str {
-        self.declared_resource.as_deref().unwrap_or(mcp_url)
+    /// know a server by the identifier it publishes, so that one wins. `granted`
+    /// is the one the last token was issued under, for a renewal that finds the
+    /// metadata unavailable.
+    pub(crate) fn token_resource<'a>(
+        &'a self,
+        granted: Option<&'a str>,
+        mcp_url: &'a str,
+    ) -> &'a str {
+        self.declared_resource
+            .as_deref()
+            .or(granted)
+            .unwrap_or(mcp_url)
     }
 }
 
@@ -659,8 +670,8 @@ fn protected_resource_metadata_candidates(resource: &str) -> Vec<String> {
 /// describe the configured server.
 #[derive(Debug)]
 struct ValidatedResource {
-    /// Set only when the server names itself by a parent of the configured URL.
-    declared_resource: Option<String>,
+    /// The configured URL, or the parent of it the server names itself by.
+    declared_resource: String,
     issuer: String,
     scope: Option<String>,
 }
@@ -679,26 +690,37 @@ fn is_parent_resource(declared: &str, configured: &str) -> bool {
         && declared.password().is_none()
         && declared.query().is_none()
         && declared.fragment().is_none();
-    let with_slash = |url: &url::Url| format!("{}/", url.path().trim_end_matches('/'));
+    // One trailing slash is optional; a second would be an empty segment.
+    let with_slash = |url: &url::Url| {
+        let path = url.path();
+        format!("{}/", path.strip_suffix('/').unwrap_or(path))
+    };
     plain
         && matches!(declared.scheme(), "http" | "https")
         && declared.origin() == configured.origin()
         && with_slash(&configured).starts_with(&with_slash(&declared))
 }
 
-/// A resource URL for an error message: no credentials or query, which can carry
-/// keys, and a bounded length, since the server chose the text.
-fn shown_resource(resource: &str) -> String {
-    let Ok(mut url) = url::Url::parse(resource) else {
+/// A URL for a discovery error: no credentials, query or key-like path segment,
+/// and a bounded length, since the server can choose the text.
+fn shown_url(url: &str) -> String {
+    let Ok(mut url) = url::Url::parse(url) else {
         return "an invalid URL".to_string();
     };
-    let _ = url.set_username("");
-    let _ = url.set_password(None);
-    url.set_fragment(None);
     let query = if url.query().is_some() { "?..." } else { "" };
     url.set_query(None);
-    let shown: String = url.as_str().chars().take(200).collect();
+    let _ = url.set_username("");
+    let _ = url.set_password(None);
+    let shown = crate::secret_redact::redact_config_url(url.as_str());
+    let shown: String = shown.chars().take(200).collect();
     format!("{shown}{query}")
+}
+
+fn rejected_metadata(url: &str, error: &str) -> String {
+    format!(
+        "protected-resource metadata rejected at {}: {error}",
+        shown_url(url)
+    )
 }
 
 fn validated_protected_resource(
@@ -709,17 +731,13 @@ fn validated_protected_resource(
         "protected-resource metadata has no resource identifier; refusing OAuth discovery"
             .to_string()
     })?;
-    let declared_resource = if resource == expected_resource {
-        None
-    } else if is_parent_resource(&resource, expected_resource) {
-        Some(resource)
-    } else {
+    if resource != expected_resource && !is_parent_resource(&resource, expected_resource) {
         return Err(format!(
             "the server says it is {}, but it is set up here as {}; refusing OAuth discovery",
-            shown_resource(&resource),
-            shown_resource(expected_resource)
+            shown_url(&resource),
+            shown_url(expected_resource)
         ));
-    };
+    }
     let issuer = metadata
         .authorization_servers
         .and_then(|servers| {
@@ -733,7 +751,7 @@ fn validated_protected_resource(
                 .to_string()
         })?;
     Ok(ValidatedResource {
-        declared_resource,
+        declared_resource: resource,
         issuer,
         scope: metadata.scopes_supported.and_then(normalized_scope),
     })
@@ -1157,7 +1175,7 @@ pub fn discover(mcp_url: &str) -> Result<Endpoints, String> {
             Ok(Some(metadata)) => {
                 protected_resource = Some(
                     validated_protected_resource(mcp_url, metadata).map_err(|e| {
-                        format!("protected-resource metadata rejected at {url}: {e}")
+                        rejected_metadata(url, &e)
                     })?,
                 );
             }
@@ -1165,9 +1183,7 @@ pub fn discover(mcp_url: &str) -> Result<Endpoints, String> {
                 "protected-resource metadata advertised at {url} was unavailable; trying well-known discovery"
             )),
             Err(e) => {
-                return Err(format!(
-                    "protected-resource metadata rejected at {url}: {e}"
-                ))
+                return Err(rejected_metadata(url, &e))
             }
         }
     }
@@ -1182,18 +1198,10 @@ pub fn discover(mcp_url: &str) -> Result<Endpoints, String> {
                     // A document was found and parsed, so rejecting its security
                     // binding must fail closed. Falling back to origin-level AS
                     // discovery here would silently bypass RFC 9728 validation.
-                    Err(e) => {
-                        return Err(format!(
-                            "protected-resource metadata rejected at {url}: {e}"
-                        ))
-                    }
+                    Err(e) => return Err(rejected_metadata(&url, &e)),
                 },
                 Ok(None) => {}
-                Err(e) => {
-                    return Err(format!(
-                        "protected-resource metadata rejected at {url}: {e}"
-                    ))
-                }
+                Err(e) => return Err(rejected_metadata(&url, &e)),
             }
         }
     }
@@ -1202,7 +1210,11 @@ pub fn discover(mcp_url: &str) -> Result<Endpoints, String> {
     // expected to take the validated protected-resource path above.
     let protected_resource_found = protected_resource.is_some();
     let (declared_resource, issuer, resource_scope) = match protected_resource {
-        Some(resource) => (resource.declared_resource, resource.issuer, resource.scope),
+        Some(resource) => (
+            Some(resource.declared_resource),
+            resource.issuer,
+            resource.scope,
+        ),
         None => (None, origin.clone(), None),
     };
 
@@ -1944,13 +1956,14 @@ pub(crate) fn authenticate_cancellable(
     // forcing offline_access otherwise gets the authorization rejected with
     // invalid_scope (e.g. Stripe).
     let scope = requested_scope(scope);
+    let token_resource = endpoints.token_resource(None, mcp_url).to_string();
     let auth_url = build_authorize_url(
         &endpoints.authorization_endpoint,
         &client_id,
         &redirect_uri,
         &challenge,
         &state,
-        endpoints.token_resource(mcp_url),
+        &token_resource,
         scope.as_deref(),
     );
     debug_log(&format!(
@@ -1978,7 +1991,7 @@ pub(crate) fn authenticate_cancellable(
         &redirect_uri,
         &code,
         &verifier,
-        endpoints.token_resource(mcp_url),
+        &token_resource,
         block_private,
     ) {
         Ok(t) => {
@@ -1999,6 +2012,7 @@ pub(crate) fn authenticate_cancellable(
         token_endpoint: endpoints.token_endpoint,
         client_id,
         issuer: endpoints.issuer,
+        token_resource,
         scope,
     })
 }
@@ -2847,6 +2861,8 @@ mod tests {
             "https://mcp.example.com/te",
             "https://mcp.example.com/other",
             "https://mcp.example.com/Team",
+            "https://mcp.example.com//",
+            "https://mcp.example.com/team//",
             "https://mcp.example.com/team/mcp/admin",
             "https://mcp.example.com/team/../other",
             "https://mcp.example.com/?tenant=other",
@@ -2878,6 +2894,17 @@ mod tests {
         for secret in ["typed-pass", "typed-key", "server-side-value"] {
             assert!(!error.contains(secret), "{error}");
         }
+        let shown = rejected_metadata(
+            "https://mcp.example.com/.well-known/oauth-protected-resource/sk4Jq9ZxW2mT7vLp?key=typed-key",
+            "why",
+        );
+        assert!(
+            shown.contains("https://mcp.example.com/.well-known/oauth-protected-resource/"),
+            "{shown}"
+        );
+        assert!(shown.ends_with("?...: why"), "{shown}");
+        assert!(!shown.contains("sk4Jq9ZxW2mT7vLp"), "{shown}");
+        assert!(!shown.contains("typed-key"), "{shown}");
     }
 
     #[test]
@@ -3076,7 +3103,7 @@ mod tests {
         let endpoints = discover(&mcp_url).expect("a parent resource should be accepted");
         handle.join().unwrap();
         assert_eq!(endpoints.issuer, origin);
-        assert_eq!(endpoints.token_resource(&mcp_url), declared);
+        assert_eq!(endpoints.token_resource(None, &mcp_url), declared);
     }
 
     #[test]
