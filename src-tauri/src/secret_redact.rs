@@ -2503,6 +2503,8 @@ static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::
 /// How many distinct values this process has learned. It moves when a value is
 /// registered that the redactor did not know, so text screened before it moved
 /// (a downstream's cached lists, a built `tools/list`) may need screening again.
+/// Toolport's own keys are redacted but not counted: no server ever holds one, and
+/// the first alias loads one in the middle of a screening.
 pub fn generation() -> u64 {
     GENERATION.load(Ordering::Acquire)
 }
@@ -2857,7 +2859,10 @@ fn add(scope: &Scope, id: &str, name: &str, value: &str) -> bool {
             cover(scope, index);
             // After the cover, so a reader that sees the new generation also
             // redacts the new value.
-            GENERATION.fetch_add(1, Ordering::AcqRel);
+            let owner = id.split_once('/').map_or(id, |(owner, _)| owner);
+            if owner != crate::secrets::INTERNAL_SERVER_ID {
+                GENERATION.fetch_add(1, Ordering::AcqRel);
+            }
             wake_builder();
             true
         }

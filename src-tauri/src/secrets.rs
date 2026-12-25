@@ -8,7 +8,7 @@ const SERVICE: &str = "conduit-mcp";
 #[path = "purge_keyring.rs"]
 pub(crate) mod purge;
 
-const INTERNAL_SERVER_ID: &str = "__toolport_internal__";
+pub(crate) const INTERNAL_SERVER_ID: &str = "__toolport_internal__";
 
 /// Every client-config backup's vault account starts with this.
 pub(crate) const BACKUP_ACCOUNT_PREFIX: &str = "client-backup-";

@@ -49525,6 +49525,13 @@ done"#;
         drain_session(&fixture.state, "folder-client");
         let notices = drain_session(&fixture.state, "other-client");
         assert_eq!(notices.len(), 1, "its refetch worked: {notices:?}");
+        // Naming the first alias loads Toolport's own key where a key store
+        // works. That is not a new secret to look for in any list.
+        conduit_lib::secret_redact::register(
+            "__toolport_internal__",
+            "task_key",
+            "own-key-4Tq9Zx7Lm2",
+        );
 
         failing.store(false, Ordering::SeqCst);
         for _ in 0..29 {
