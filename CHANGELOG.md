@@ -11,12 +11,12 @@ Entries before the rename below shipped under the project's former name, Conduit
 - Add server no longer reports "Servers changed during import" when a client
   points at an access set that was deleted. That client still gets no
   servers (#1556).
-- Approvals work in Antigravity CLI's terminal. It cannot answer the approval
-  form Toolport sends, so its approvals now open in the Toolport app, which has
-  to be running. The Antigravity app and `agy --hub` still ask in place (#1557).
 - When a server that runs per project folder fails to answer the refresh after a
   new secret is saved, Toolport tries again after 30 seconds. Before, it could
   wait for the next request and leave tool names that did not work.
+- Approvals work in Antigravity CLI's terminal. It cannot answer the approval
+  form Toolport sends, so its approvals now open in the Toolport app, which has
+  to be running. The Antigravity app and `agy --hub` still ask in place (#1557).
 
 ### Added
 

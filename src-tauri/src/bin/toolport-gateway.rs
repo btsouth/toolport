@@ -49356,24 +49356,21 @@ done"#;
                 .router_for_root(base, &self.reg, Some(&self.root), None)
         }
 
-        fn assert_only_launches_remain(&self) {
+        /// How many folder views and launches the pool holds.
+        fn views_and_launches(&self) -> (usize, usize) {
             let pool = self.state.root_launch_pool.lock().unwrap();
-            assert!(pool.views.is_empty(), "the premise: no folder views");
-            assert_eq!(pool.launches.len(), 1, "the premise: the launch is kept");
+            (pool.views.len(), pool.launches.len())
         }
 
-        /// The secret tool name is listed as an alias that routes.
-        fn assert_rescreened(&self, secret: &str) {
-            let refreshed = self.view();
-            let tools = refreshed.aggregated_tools();
-            assert!(
-                !serde_json::to_string(&tools).unwrap().contains(secret),
-                "{tools:?}"
-            );
-            let name = tools[0]["name"].as_str().unwrap().to_string();
-            assert!(name.starts_with("folder___secret_LATE_"), "{name}");
-            let (server, _) = refreshed.route_of(&name).expect("the alias routes");
-            assert_eq!(server, "folder");
+        /// The folder's tool list as its next request sees it, and the server
+        /// its first tool routes to.
+        fn listed(&self) -> (String, Option<String>) {
+            let view = self.view();
+            let tools = view.aggregated_tools();
+            let server = view
+                .route_of(tools[0]["name"].as_str().unwrap())
+                .map(|(server, _)| server.to_string());
+            (serde_json::to_string(&tools).unwrap(), server)
         }
     }
 
@@ -49393,11 +49390,18 @@ done"#;
         fixture.tick();
         // A host refresh retires the views; the launch keeps running.
         fixture.state.host.invalidate_root_views();
-        fixture.assert_only_launches_remain();
+        assert_eq!(
+            fixture.views_and_launches(),
+            (0, 1),
+            "the premise: the views are gone and the launch is kept"
+        );
 
         conduit_lib::secret_redact::register("folder", "LATE", secret);
         fixture.tick();
-        fixture.assert_rescreened(secret);
+        let (tools, server) = fixture.listed();
+        assert!(!tools.contains(secret), "{tools}");
+        assert!(tools.contains("\"folder___secret_LATE_"), "{tools}");
+        assert_eq!(server.as_deref(), Some("folder"), "the alias routes");
     }
 
     /// Failure mode: the 30 second retry of a failed refetch was read from the
@@ -49429,7 +49433,11 @@ done"#;
             calls_after_boot + 1,
             "the forced refetch"
         );
-        fixture.assert_only_launches_remain();
+        assert_eq!(
+            fixture.views_and_launches(),
+            (0, 1),
+            "the premise: the views are gone and the launch is kept"
+        );
 
         failing.store(false, Ordering::SeqCst);
         for _ in 0..29 {
@@ -49450,7 +49458,10 @@ done"#;
             calls_after_boot + 2,
             "one retry, and none once the list is clean"
         );
-        fixture.assert_rescreened(secret);
+        let (tools, server) = fixture.listed();
+        assert!(!tools.contains(secret), "{tools}");
+        assert!(tools.contains("\"folder___secret_LATE_"), "{tools}");
+        assert_eq!(server.as_deref(), Some("folder"), "the alias routes");
     }
 
     /// `/openapi.json` reads the catalog directly, past the MCP surface and the
