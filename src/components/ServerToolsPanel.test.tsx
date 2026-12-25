@@ -239,6 +239,17 @@ describe("server Tools panel", () => {
     );
     const fallback = screen.getByText(/"own": 7/).textContent ?? "";
     expect(fallback).not.toContain("provenance");
+
+    // A server's own `__proto__` field is data like any other.
+    api.callTool.mockResolvedValue({
+      _meta: labelled,
+      ...JSON.parse('{"structuredContent":{"__proto__":{"odd":8}}}'),
+      content: [],
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Call tool" }));
+    const kept = (await screen.findByText(/"odd": 8/)).textContent ?? "";
+    expect(kept).toContain('"__proto__"');
+    expect(kept).not.toContain("provenance");
   });
 
   it("refreshes quarantine state when the default access changes", async () => {
