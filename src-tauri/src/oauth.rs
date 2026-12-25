@@ -104,6 +104,17 @@ pub struct Endpoints {
     /// RFC 8414 `token_endpoint_auth_methods_supported`. `None` when the server
     /// omits it, which per RFC 8414 means `client_secret_basic` only.
     pub token_endpoint_auth_methods_supported: Option<Vec<String>>,
+    /// The identifier the server's RFC 9728 metadata gives itself, when that is a
+    /// parent of the configured URL rather than the URL itself.
+    pub(crate) declared_resource: Option<String>,
+}
+
+impl Endpoints {
+    /// The RFC 8707 `resource` to ask for a token with. Authorization servers
+    /// know a server by the identifier it publishes, so that one wins.
+    pub fn token_resource<'a>(&'a self, mcp_url: &'a str) -> &'a str {
+        self.declared_resource.as_deref().unwrap_or(mcp_url)
+    }
 }
 
 /// How the client authenticates itself to the token endpoint.
@@ -644,20 +655,71 @@ fn protected_resource_metadata_candidates(resource: &str) -> Vec<String> {
     }
 }
 
+/// What a server's protected-resource metadata says, once it is known to
+/// describe the configured server.
+#[derive(Debug)]
+struct ValidatedResource {
+    /// Set only when the server names itself by a parent of the configured URL.
+    declared_resource: Option<String>,
+    issuer: String,
+    scope: Option<String>,
+}
+
+/// Whether `declared` is a same-origin parent of `configured`, so a server at
+/// `/mcp` may describe itself as its whole origin. RFC 9728 section 3.3 asks for
+/// an exact match, but the MCP TypeScript SDK accepts this and servers rely on it.
+/// Paths match on whole segments and only upwards: a sibling, a deeper path or
+/// another origin is a different resource.
+fn is_parent_resource(declared: &str, configured: &str) -> bool {
+    let (Ok(declared), Ok(configured)) = (url::Url::parse(declared), url::Url::parse(configured))
+    else {
+        return false;
+    };
+    let plain = declared.username().is_empty()
+        && declared.password().is_none()
+        && declared.query().is_none()
+        && declared.fragment().is_none();
+    let with_slash = |url: &url::Url| format!("{}/", url.path().trim_end_matches('/'));
+    plain
+        && matches!(declared.scheme(), "http" | "https")
+        && declared.origin() == configured.origin()
+        && with_slash(&configured).starts_with(&with_slash(&declared))
+}
+
+/// A resource URL for an error message: no credentials or query, which can carry
+/// keys, and a bounded length, since the server chose the text.
+fn shown_resource(resource: &str) -> String {
+    let Ok(mut url) = url::Url::parse(resource) else {
+        return "an invalid URL".to_string();
+    };
+    let _ = url.set_username("");
+    let _ = url.set_password(None);
+    url.set_fragment(None);
+    let query = if url.query().is_some() { "?..." } else { "" };
+    url.set_query(None);
+    let shown: String = url.as_str().chars().take(200).collect();
+    format!("{shown}{query}")
+}
+
 fn validated_protected_resource(
     expected_resource: &str,
     metadata: ProtectedResource,
-) -> Result<(String, Option<String>), String> {
+) -> Result<ValidatedResource, String> {
     let resource = metadata.resource.ok_or_else(|| {
         "protected-resource metadata has no resource identifier; refusing OAuth discovery"
             .to_string()
     })?;
-    if resource != expected_resource {
-        return Err(
-            "protected-resource metadata describes a different resource; refusing OAuth discovery"
-                .to_string(),
-        );
-    }
+    let declared_resource = if resource == expected_resource {
+        None
+    } else if is_parent_resource(&resource, expected_resource) {
+        Some(resource)
+    } else {
+        return Err(format!(
+            "the server says it is {}, but it is set up here as {}; refusing OAuth discovery",
+            shown_resource(&resource),
+            shown_resource(expected_resource)
+        ));
+    };
     let issuer = metadata
         .authorization_servers
         .and_then(|servers| {
@@ -670,8 +732,11 @@ fn validated_protected_resource(
             "protected-resource metadata has no authorization server; refusing OAuth discovery"
                 .to_string()
         })?;
-    let scope = metadata.scopes_supported.and_then(normalized_scope);
-    Ok((issuer, scope))
+    Ok(ValidatedResource {
+        declared_resource,
+        issuer,
+        scope: metadata.scopes_supported.and_then(normalized_scope),
+    })
 }
 
 fn normalized_scope(scopes: Vec<String>) -> Option<String> {
@@ -1083,22 +1148,18 @@ pub fn discover(mcp_url: &str) -> Result<Endpoints, String> {
     let challenge_scope = challenge
         .as_ref()
         .and_then(|challenge| challenge.scope.clone());
-    let mut protected_resource_found = false;
-    let mut resource_scope = None;
-    let mut discovered_issuer = None;
+    let mut protected_resource = None;
     let challenge_metadata = challenge.and_then(|challenge| challenge.resource_metadata);
     if let Some(url) = challenge_metadata.as_ref() {
         require_https(url, "protected-resource metadata")?;
         guard_endpoint(url, server_local, "protected-resource metadata")?;
         match get_optional_discovery_json::<ProtectedResource>(url, block_private) {
             Ok(Some(metadata)) => {
-                let (issuer, scope) =
+                protected_resource = Some(
                     validated_protected_resource(mcp_url, metadata).map_err(|e| {
                         format!("protected-resource metadata rejected at {url}: {e}")
-                    })?;
-                protected_resource_found = true;
-                discovered_issuer = Some(issuer);
-                resource_scope = scope;
+                    })?,
+                );
             }
             Ok(None) => debug_log(&format!(
                 "protected-resource metadata advertised at {url} was unavailable; trying well-known discovery"
@@ -1110,14 +1171,12 @@ pub fn discover(mcp_url: &str) -> Result<Endpoints, String> {
             }
         }
     }
-    if discovered_issuer.is_none() {
+    if protected_resource.is_none() {
         for url in protected_resource_metadata_candidates(mcp_url) {
             match get_optional_discovery_json::<ProtectedResource>(&url, block_private) {
                 Ok(Some(metadata)) => match validated_protected_resource(mcp_url, metadata) {
-                    Ok((issuer, scope)) => {
-                        protected_resource_found = true;
-                        discovered_issuer = Some(issuer);
-                        resource_scope = scope;
+                    Ok(resource) => {
+                        protected_resource = Some(resource);
                         break;
                     }
                     // A document was found and parsed, so rejecting its security
@@ -1141,7 +1200,11 @@ pub fn discover(mcp_url: &str) -> Result<Endpoints, String> {
     // Preserve compatibility with pre-RFC 9728 servers that publish only
     // authorization-server metadata at the MCP origin. Current MCP servers are
     // expected to take the validated protected-resource path above.
-    let issuer = discovered_issuer.unwrap_or_else(|| origin.clone());
+    let protected_resource_found = protected_resource.is_some();
+    let (declared_resource, issuer, resource_scope) = match protected_resource {
+        Some(resource) => (resource.declared_resource, resource.issuer, resource.scope),
+        None => (None, origin.clone(), None),
+    };
 
     // The issuer can come from the protected-resource document, so guard the
     // metadata fetch too, not just the final endpoints. Requiring TLS here
@@ -1194,6 +1257,7 @@ pub fn discover(mcp_url: &str) -> Result<Endpoints, String> {
                     .authorization_response_iss_parameter_supported,
                 client_id_metadata_document_supported: meta.client_id_metadata_document_supported,
                 token_endpoint_auth_methods_supported: meta.token_endpoint_auth_methods_supported,
+                declared_resource,
             });
         }
     }
@@ -1886,7 +1950,7 @@ pub(crate) fn authenticate_cancellable(
         &redirect_uri,
         &challenge,
         &state,
-        mcp_url,
+        endpoints.token_resource(mcp_url),
         scope.as_deref(),
     );
     debug_log(&format!(
@@ -1914,7 +1978,7 @@ pub(crate) fn authenticate_cancellable(
         &redirect_uri,
         &code,
         &verifier,
-        mcp_url,
+        endpoints.token_resource(mcp_url),
         block_private,
     ) {
         Ok(t) => {
@@ -2683,7 +2747,7 @@ mod tests {
             authorization_servers: Some(vec!["https://auth.example.com".into()]),
             scopes_supported: Some(vec!["files:read".into(), "files:write".into()]),
         };
-        let (issuer, scope) =
+        let ValidatedResource { issuer, scope, .. } =
             validated_protected_resource("https://mcp.example.com/mcp", metadata).unwrap();
         assert_eq!(issuer, "https://auth.example.com");
         assert_eq!(scope.as_deref(), Some("files:read files:write"));
@@ -2701,7 +2765,7 @@ mod tests {
                 "files:write".into(),
             ]),
         };
-        let (issuer, scope) =
+        let ValidatedResource { issuer, scope, .. } =
             validated_protected_resource("https://mcp.example.com/mcp", metadata).unwrap();
         assert_eq!(issuer, "https://auth.example.com");
         assert_eq!(scope.as_deref(), Some("files:read files:write"));
@@ -2739,8 +2803,12 @@ mod tests {
             authorization_servers: Some(vec!["https://auth.example.com".into()]),
             scopes_supported: None,
         };
+        let error = validated_protected_resource("https://mcp.example.com/mcp", wrong_resource)
+            .unwrap_err();
         assert!(
-            validated_protected_resource("https://mcp.example.com/mcp", wrong_resource).is_err()
+            error.contains("https://other.example.com/mcp")
+                && error.contains("https://mcp.example.com/mcp"),
+            "both addresses are shown: {error}"
         );
 
         let no_issuer = ProtectedResource {
@@ -2749,6 +2817,67 @@ mod tests {
             scopes_supported: None,
         };
         assert!(validated_protected_resource("https://mcp.example.com/mcp", no_issuer).is_err());
+    }
+
+    /// Namecheap's server at `/mcp` describes itself as its origin (#1563).
+    #[test]
+    fn a_same_origin_parent_resource_is_accepted_and_nothing_wider() {
+        let configured = "https://mcp.example.com/team/mcp";
+        for parent in [
+            "https://mcp.example.com",
+            "https://mcp.example.com/",
+            "https://mcp.example.com:443/",
+            "https://mcp.example.com/team",
+            "https://mcp.example.com/team/",
+            "https://mcp.example.com/team/mcp/",
+        ] {
+            assert!(is_parent_resource(parent, configured), "{parent}");
+        }
+        assert!(is_parent_resource(
+            "https://mcp.example.com/mcp",
+            "https://mcp.example.com/mcp?tenant=acme"
+        ));
+        for other in [
+            "http://mcp.example.com/",
+            "https://mcp.example.com:8443/",
+            "https://example.com/",
+            "https://mcp.example.com.evil.test/",
+            "https://mcp.example.com@evil.test/",
+            "https://user@mcp.example.com/",
+            "https://mcp.example.com/te",
+            "https://mcp.example.com/other",
+            "https://mcp.example.com/Team",
+            "https://mcp.example.com/team/mcp/admin",
+            "https://mcp.example.com/team/../other",
+            "https://mcp.example.com/?tenant=other",
+            "https://mcp.example.com/#other",
+            "urn:example:mcp",
+            "",
+        ] {
+            assert!(!is_parent_resource(other, configured), "{other}");
+        }
+    }
+
+    #[test]
+    fn a_mismatched_resource_error_hides_credentials_and_queries() {
+        let metadata = ProtectedResource {
+            resource: Some("https://mcp.example.com/other?key=server-side-value".into()),
+            authorization_servers: Some(vec!["https://auth.example.com".into()]),
+            scopes_supported: None,
+        };
+        let error = validated_protected_resource(
+            "https://user:typed-pass@mcp.example.com/mcp?api_key=typed-key",
+            metadata,
+        )
+        .unwrap_err();
+        assert!(
+            error.contains("https://mcp.example.com/other?..."),
+            "{error}"
+        );
+        assert!(error.contains("https://mcp.example.com/mcp?..."), "{error}");
+        for secret in ["typed-pass", "typed-key", "server-side-value"] {
+            assert!(!error.contains(secret), "{error}");
+        }
     }
 
     #[test]
@@ -2905,6 +3034,49 @@ mod tests {
         handle.join().unwrap();
         assert_eq!(endpoints.issuer, origin);
         assert_eq!(endpoints.scope.as_deref(), Some("files:read"));
+    }
+
+    /// A server at `/mcp` that names itself by its origin (#1563): discovery
+    /// succeeds and tokens are asked for under the name the server gave.
+    #[test]
+    fn discovery_accepts_an_origin_resource_and_asks_for_tokens_under_it() {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", server.server_addr());
+        let mcp_url = format!("{origin}/mcp");
+        let declared = format!("{origin}/");
+        let (issuer, resource) = (origin.clone(), declared.clone());
+        let handle = std::thread::spawn(move || {
+            for _ in 0..3 {
+                let request = server
+                    .recv_timeout(std::time::Duration::from_secs(2))
+                    .unwrap()
+                    .expect("OAuth discovery request");
+                let body = match request.url() {
+                    "/mcp" => {
+                        request.respond(tiny_http::Response::empty(405)).unwrap();
+                        continue;
+                    }
+                    "/.well-known/oauth-protected-resource/mcp" => serde_json::json!({
+                        "resource": resource,
+                        "authorization_servers": [issuer]
+                    }),
+                    "/.well-known/oauth-authorization-server" => serde_json::json!({
+                        "issuer": issuer,
+                        "authorization_endpoint": format!("{issuer}/authorize"),
+                        "token_endpoint": format!("{issuer}/token")
+                    }),
+                    path => panic!("unexpected OAuth discovery path: {path}"),
+                };
+                request
+                    .respond(tiny_http::Response::from_string(body.to_string()))
+                    .unwrap();
+            }
+        });
+
+        let endpoints = discover(&mcp_url).expect("a parent resource should be accepted");
+        handle.join().unwrap();
+        assert_eq!(endpoints.issuer, origin);
+        assert_eq!(endpoints.token_resource(&mcp_url), declared);
     }
 
     #[test]
@@ -3151,6 +3323,7 @@ mod tests {
             authorization_response_iss_parameter_supported: false,
             client_id_metadata_document_supported: cimd,
             token_endpoint_auth_methods_supported: None,
+            declared_resource: None,
         };
 
         assert!(matches!(

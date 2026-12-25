@@ -438,7 +438,7 @@ fn acquire_client_credentials(
         &secret,
         method,
         scope.as_deref(),
-        Some(resource),
+        Some(endpoints.token_resource(resource)),
         block_private,
     )?;
 
@@ -497,7 +497,7 @@ fn reacquire_client_credentials(server_id: &str) -> Result<RefreshedToken, Strin
         &secret,
         method,
         state.scope.as_deref(),
-        Some(&state.resource),
+        Some(endpoints.token_resource(&state.resource)),
         block_private,
     )?;
 
@@ -1015,7 +1015,11 @@ fn refresh_token_under_lock(
         token_endpoint,
         &state.client_id,
         rt,
-        state.resource.as_deref(),
+        state.resource.as_deref().map(|resource| {
+            refreshed_endpoints
+                .as_ref()
+                .map_or(resource, |endpoints| endpoints.token_resource(resource))
+        }),
         block_private,
     )?;
     // Those writers hold the auth lock, so check and save under it too. If it
@@ -4296,6 +4300,7 @@ mod tests {
             authorization_response_iss_parameter_supported: false,
             client_id_metadata_document_supported: false,
             token_endpoint_auth_methods_supported: None,
+            declared_resource: None,
         };
 
         let rotated = endpoints(
@@ -4669,6 +4674,87 @@ mod tests {
             }
             let _ = std::fs::remove_dir_all(&self.dir);
         }
+    }
+
+    /// A server that names itself by its origin gets its tokens under that name
+    /// on renewal too, not only at sign-in (#1563). The vault keeps the URL.
+    #[test]
+    fn renewals_ask_under_the_resource_the_server_declares() {
+        let vault = VaultFixture::new("declared-resource");
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", server.server_addr());
+        let mcp_url = format!("{origin}/mcp");
+        let issuer = origin.clone();
+        let handle = std::thread::spawn(move || {
+            let mut forms = Vec::new();
+            while forms.len() < 2 {
+                let mut request = server
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap()
+                    .expect("an OAuth request");
+                let body = match request.url() {
+                    "/mcp" => {
+                        request.respond(tiny_http::Response::empty(405)).unwrap();
+                        continue;
+                    }
+                    "/.well-known/oauth-protected-resource/mcp" => serde_json::json!({
+                        "resource": format!("{issuer}/"),
+                        "authorization_servers": [issuer]
+                    }),
+                    "/.well-known/oauth-authorization-server" => serde_json::json!({
+                        "issuer": issuer,
+                        "authorization_endpoint": format!("{issuer}/authorize"),
+                        "token_endpoint": format!("{issuer}/token")
+                    }),
+                    "/token" => {
+                        let mut form = String::new();
+                        request.as_reader().read_to_string(&mut form).unwrap();
+                        forms.push(form);
+                        serde_json::json!({"access_token": "new", "token_type": "Bearer"})
+                    }
+                    path => panic!("unexpected path: {path}"),
+                };
+                request
+                    .respond(tiny_http::Response::from_string(body.to_string()))
+                    .unwrap();
+            }
+            forms
+        });
+
+        let state = OAuthState {
+            issuer: Some(origin.clone()),
+            token_endpoint: format!("{origin}/token"),
+            client_id: "client".into(),
+            refresh_token: Some("rt".into()),
+            resource: Some(mcp_url.clone()),
+            scope: None,
+            issued_at: Some(1),
+            expires_at: Some(2),
+        };
+        let state = serde_json::to_string(&state).unwrap();
+        secrets::set_secret("browser", STATE_KEY, &state).unwrap();
+        refresh_token("browser", None).expect("refresh");
+
+        vault.vault_state("headless", &mcp_url);
+        let mut cc_state = load_cc_state("headless").unwrap().unwrap();
+        cc_state.issuer = origin.clone();
+        let cc_state = serde_json::to_string(&cc_state).unwrap();
+        secrets::set_secret("headless", CC_STATE_KEY, &cc_state).unwrap();
+        secrets::set_secret("headless", secrets::CLIENT_SECRET_KEY, "client-secret").unwrap();
+        reacquire_client_credentials("headless").expect("reacquire");
+
+        let declared = format!("resource={}", urlencoding::encode(&format!("{origin}/")));
+        for form in handle.join().unwrap() {
+            assert!(form.split('&').any(|field| field == declared), "{form}");
+        }
+        assert_eq!(
+            load_state("browser").unwrap().unwrap().resource,
+            Some(mcp_url.clone())
+        );
+        assert_eq!(
+            load_cc_state("headless").unwrap().unwrap().resource,
+            mcp_url
+        );
     }
 
     /// End to end over the real vault: state pinned to `/MCP`, entry edited to
