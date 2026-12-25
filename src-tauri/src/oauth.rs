@@ -2894,17 +2894,6 @@ mod tests {
         for secret in ["typed-pass", "typed-key", "server-side-value"] {
             assert!(!error.contains(secret), "{error}");
         }
-        let shown = rejected_metadata(
-            "https://mcp.example.com/.well-known/oauth-protected-resource/sk4Jq9ZxW2mT7vLp?key=typed-key",
-            "why",
-        );
-        assert!(
-            shown.contains("https://mcp.example.com/.well-known/oauth-protected-resource/"),
-            "{shown}"
-        );
-        assert!(shown.ends_with("?...: why"), "{shown}");
-        assert!(!shown.contains("sk4Jq9ZxW2mT7vLp"), "{shown}");
-        assert!(!shown.contains("typed-key"), "{shown}");
     }
 
     #[test]
@@ -3104,6 +3093,61 @@ mod tests {
         handle.join().unwrap();
         assert_eq!(endpoints.issuer, origin);
         assert_eq!(endpoints.token_resource(None, &mcp_url), declared);
+    }
+
+    /// Both ways discovery finds the metadata name its URL in the error, and
+    /// that URL can carry a key in its query or path.
+    #[test]
+    fn a_mismatch_found_by_discovery_hides_keys_in_every_url() {
+        for challenged in [true, false] {
+            let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+            let origin = format!("http://{}", server.server_addr());
+            let mcp_url = format!("{origin}/mcp/sk4Jq9ZxW2mT7vLp?key=typed-key");
+            let challenge = format!(
+                "Bearer resource_metadata=\"{origin}/metadata/sk4Jq9ZxW2mT7vLp?key=typed-key\""
+            );
+            let resource = format!("{origin}/other?key=typed-key");
+            let handle = std::thread::spawn(move || {
+                for _ in 0..2 {
+                    let request = server
+                        .recv_timeout(std::time::Duration::from_secs(2))
+                        .unwrap()
+                        .expect("OAuth discovery request");
+                    let response = if request.url().starts_with("/mcp/") {
+                        let response = tiny_http::Response::from_string("").with_status_code(401);
+                        if challenged {
+                            response.with_header(
+                                tiny_http::Header::from_bytes("WWW-Authenticate", &challenge[..])
+                                    .unwrap(),
+                            )
+                        } else {
+                            response
+                        }
+                    } else {
+                        let metadata = serde_json::json!({
+                            "resource": resource,
+                            "authorization_servers": ["https://auth.example.com"]
+                        });
+                        tiny_http::Response::from_string(metadata.to_string())
+                    };
+                    request.respond(response).unwrap();
+                }
+            });
+
+            let error = discover(&mcp_url).unwrap_err();
+            handle.join().unwrap();
+            let found_at = if challenged {
+                "/metadata/"
+            } else {
+                "/.well-known/oauth-protected-resource/mcp/"
+            };
+            for shown in [found_at, "/other?...", "/mcp/"] {
+                assert!(error.contains(&format!("{origin}{shown}")), "{error}");
+            }
+            for secret in ["sk4Jq9ZxW2mT7vLp", "typed-key"] {
+                assert!(!error.contains(secret), "{error}");
+            }
+        }
     }
 
     #[test]
