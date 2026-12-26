@@ -3186,7 +3186,10 @@ pub(crate) fn with_backup_batch<T>(f: impl FnOnce() -> T) -> T {
 }
 impl std::fmt::Display for BackupSecretError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Saved credential recovery: {self:?}")
+        match self {
+            Self::Locked => f.write_str("The keychain is locked. Unlock it, then try again."),
+            other => write!(f, "Saved credential recovery: {other:?}"),
+        }
     }
 }
 impl std::error::Error for BackupSecretError {}
@@ -4872,6 +4875,14 @@ pub(crate) mod tests {
         }
     }
     #[cfg(target_os = "macos")]
+    #[test]
+    fn a_locked_keychain_says_to_unlock_it() {
+        assert_eq!(
+            BackupSecretError::Locked.to_string(),
+            "The keychain is locked. Unlock it, then try again."
+        );
+    }
+
     #[test]
     fn macos_backup_recovery_maps_locked_authentication_and_cancelled_statuses() {
         assert_eq!(BackupSecretError::macos(-25308), BackupSecretError::Locked);

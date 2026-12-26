@@ -1095,9 +1095,8 @@ pub fn render(report: &ScanReport, style: &Style, all: bool) -> String {
             out.push_str(&format!(
                 "  {}\n",
                 style.hint(&format!(
-                    "{} doesn't edit project files: replace each value with an env var reference ({} writes a secret-free toolport.toml), and rotate the key if the file was ever committed",
-                    style.cmd("toolport fix"),
-                    style.cmd("toolport init")
+                    "{} replaces env values and Bearer tokens in .mcp.json and .vscode/mcp.json with env var references. Replace any others by hand, and rotate the key if the file was ever committed",
+                    style.cmd("toolport fix --only project-secrets")
                 ))
             ));
         }
@@ -1497,9 +1496,9 @@ pub(crate) mod tests {
             assert!(!out.contains("lin_api"), "{out}");
         }
         assert!(json.contains(r#""source":"project""#));
-        // The hint names what helps; fix never edits project files.
-        assert!(text.contains("toolport fix doesn't edit project files"));
-        assert!(text.contains("toolport init"));
+        // The hint names the opt-in command that rewrites project files.
+        assert!(text
+            .contains("toolport fix --only project-secrets replaces env values and Bearer tokens"));
         assert!(text.contains("rotate the key"));
         assert!(!text.contains("moves them into your OS keychain"));
         assert!(!report
@@ -1662,7 +1661,7 @@ pub(crate) mod tests {
         report.next_steps = next_steps(&report);
         let text = render(&report, &Style::plain(), false);
         assert!(text.contains("moves them into your OS keychain"));
-        assert!(!text.contains("doesn't edit project files"));
+        assert!(!text.contains("--only project-secrets"));
 
         // Agent servers that Toolport's import refuses (custom headers, non-bearer
         // Authorization, or env_http_headers) are still reported as plaintext secrets,

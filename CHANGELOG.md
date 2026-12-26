@@ -34,7 +34,7 @@ server and approval problems.
   `.mcp.json` and `.vscode/mcp.json` with environment variable references. It
   shows the changes first and keeps an encrypted backup that
   `toolport fix --restore-project` puts back. Plain `toolport fix` never edits
-  project files (#1547).
+  project files, and `toolport scan` points to the new option (#1547).
 
 ### Changed
 
