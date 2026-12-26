@@ -2077,6 +2077,18 @@
       }
     },
     {
+      "id": "mistral-vibe",
+      "evidence": "documentation only",
+      "initialize": null,
+      "initialMethods": [],
+      "listChanged": {
+        "supported": null,
+        "detail": "unverified"
+      },
+      "source": "https://github.com/mistralai/mistral-vibe/blob/41cad90b80efbb33d2f6f6d23acca4cdef74d737/vibe/core/config/models.py",
+      "observedSessionKind": null
+    },
+    {
       "id": "codewhale",
       "evidence": "captured mcp tools command",
       "initialize": {

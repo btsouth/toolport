@@ -284,7 +284,9 @@ fn yaml_spans(text: &str) -> Result<Vec<Span>, String> {
 }
 fn spans(format: Format, text: &str) -> Result<Vec<Span>, String> {
     match format {
-        Format::TomlMcpServers | Format::TomlReasonixPlugins => toml_spans(text),
+        Format::TomlMcpServers | Format::TomlReasonixPlugins | Format::TomlVibeMcpServers => {
+            toml_spans(text)
+        }
         Format::YamlExtensions
         | Format::YamlMcpServers
         | Format::YamlMcpServersList
@@ -453,7 +455,10 @@ pub(super) fn patch(
         }
         let mut replacement = if span.comment {
             value
-        } else if matches!(format, Format::TomlMcpServers | Format::TomlReasonixPlugins) {
+        } else if matches!(
+            format,
+            Format::TomlMcpServers | Format::TomlReasonixPlugins | Format::TomlVibeMcpServers
+        ) {
             toml_edit::Value::from(value).to_string()
         } else {
             serde_json::to_string(&value).map_err(|e| diagnostics::json(&e))?

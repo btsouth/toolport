@@ -38,6 +38,7 @@ below for you, so you never have to edit these by hand.
 | Kimi Code               | `$KIMI_CODE_HOME/mcp.json` (default `~/.kimi-code/mcp.json`)                                                                                                                 | JSON (`mcpServers`)                |
 | DeepSeek Harness        | `$DSH_HOME/cordis.patch.yml` (default `~/.dsh/cordis.patch.yml`)                                                                                                             | YAML (patch rows)                  |
 | Reasonix                | `$REASONIX_HOME/config.toml` (default `~/.reasonix/config.toml`)                                                                                                             | TOML (`[[plugins]]`)               |
+| Mistral Vibe            | `$VIBE_HOME/config.toml` (default `~/.vibe/config.toml`)                                                                                                                     | TOML (`[[mcp_servers]]`)           |
 | Codewhale               | `~/.codewhale/mcp.json` (or `CODEWHALE_MCP_CONFIG`, `mcp_config_path`)                                                                                                       | JSON (`servers`)                   |
 | OpenClaw                | `~/.openclaw/openclaw.json` (or `OPENCLAW_CONFIG_PATH`, `OPENCLAW_STATE_DIR`, `OPENCLAW_PROFILE`)                                                                            | JSON5 (`mcp.servers`)              |
 | Rovo Dev CLI            | `~/.rovodev/mcp.json` (or `mcp.mcpConfigPath`)                                                                                                                               | JSON (`mcpServers`)                |
@@ -235,6 +236,28 @@ names and empty name fields are read-only.
 Unicode names, complex YAML and other uncertain identifiers stay visible with
 a read-only reason; use Reasonix to switch those skills. Other skills and
 clients remain independently switchable.
+
+### Mistral Vibe setup
+
+Mistral Vibe keeps MCP servers as `[[mcp_servers]]` tables in its user config,
+`config.toml` in the Vibe home: `~/.vibe` on every platform, or `VIBE_HOME`
+(a leading `~` is expanded; a relative path depends on Vibe's launch directory
+and falls back to `~/.vibe` here). Connect adds one `stdio` table named
+`toolport`; Disconnect removes just that table. Vibe splits a `command` string
+like a shell line, so the gateway path goes in as a one-item `command` list,
+which Vibe runs as is. Comments, other settings and your own servers stay as
+they are, including their `[mcp_servers.auth]` tables, and a changed server is
+edited in place. Vibe's read-only `config.d/` fragments and project
+`.vibe/config.toml` files are not changed. Start a new Vibe session after
+connecting.
+
+Toolport writes a remote server with the `streamable-http` transport, the one
+`vibe mcp add` uses by default, and its headers in a static `auth` table. Vibe
+has no SSE transport, so an SSE server is not written to its config. Vibe also
+refuses a config with two servers of one name: you can connect the gateway
+while those tables stay intact, but resolve the name before moving or replacing
+that server. Tables in the `[mcp_servers.<name>]` form and inline lists
+(`mcp_servers = [{ ... }]`) are left untouched.
 
 ### Codewhale setup
 

@@ -53,6 +53,7 @@ pub(super) fn is_client_path_key(key: &str) -> bool {
             | "COPILOT_HOME"
             | "GROK_HOME"
             | "QWEN_HOME"
+            | "VIBE_HOME"
             | "KIMI_CODE_HOME"
             | "HERMES_HOME"
             | "HERMES_DATA_DIR_SUFFIX"
