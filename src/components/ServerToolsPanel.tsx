@@ -235,7 +235,9 @@ const PROVENANCE_KEY = "app.toolport/provenance";
 function withoutProvenance(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(withoutProvenance);
   if (value === null || typeof value !== "object") return value;
-  const out: Record<string, unknown> = {};
+  // Not a plain `{}`: assigning a server's own `__proto__` key there would set
+  // the prototype and drop the field.
+  const out: Record<string, unknown> = Object.create(null);
   for (const [key, item] of Object.entries(value)) {
     if (
       key === "_meta" &&

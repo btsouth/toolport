@@ -13999,18 +13999,8 @@ fn watch_tick(
             .clone();
         // The folder launches' lists live in the root pool, not the host
         // router; `refresh_rooted_catalogs` below refetches each launch once.
-        // A host refresh drops the views but keeps the launches, so scan the
-        // launches. Their slots are taken under the pool lock and scanned after
-        // it is released, since each scan takes that server's own lock.
-        let launches: Vec<_> = host
-            .root_launch_pool
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .launches
-            .values()
-            .map(|launch| launch.slot.clone())
-            .collect();
-        let kinds = launches
+        let kinds = host
+            .root_launch_slots()
             .iter()
             .fold(live.unscreened_kinds(), |kinds, slot| {
                 kinds | slot.unscreened_kinds()
@@ -14259,7 +14249,7 @@ fn watch_tick(
             eprintln!("{msg}");
             conduit_lib::gatewaylog::append(msg);
         }
-        host.refresh_rooted_catalogs(downstream_changed);
+        host.refresh_rooted_catalogs(downstream_notified, cache_expired);
         let resolved = profile
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -14542,6 +14532,17 @@ fn visible_root_list(
     visible_changed_list(router, allowed.as_ref(), kind)
 }
 
+/// One folder launch's own list, before any client's scope or policy.
+fn launch_list(launch: &Router, kind: u8) -> Vec<Value> {
+    if kind == downstream::change::TOOLS {
+        launch.aggregated_tools()
+    } else if kind == downstream::change::RESOURCES {
+        visible_changed_list(launch, None, ChangedListKind::Resources)
+    } else {
+        visible_changed_list(launch, None, ChangedListKind::Prompts)
+    }
+}
+
 const HTTP_SERVICE_LEASE_TTL: Duration = Duration::from_secs(120);
 
 struct HttpServiceLease {
@@ -14767,7 +14768,10 @@ impl HostState {
         ordinary.then(|| (Arc::clone(&self.resource_subs), None))
     }
 
-    fn refresh_rooted_catalogs(&self, changed: u8) {
+    /// Refetches the folder launches' lists: the `notified` kinds from every
+    /// launch, the `expired` ones only from launches whose own list is due.
+    fn refresh_rooted_catalogs(&self, notified: u8, expired: u8) {
+        let changed = notified | expired;
         let kinds: Vec<u8> = [
             downstream::change::TOOLS,
             downstream::change::RESOURCES,
@@ -14802,14 +14806,17 @@ impl HostState {
             }
             (
                 pool.launches
-                    .values()
-                    .map(|launch| launch.slot.clone())
+                    .iter()
+                    .map(|(key, launch)| (key.clone(), launch.slot.clone()))
                     .collect::<Vec<_>>(),
                 pool.views.clone(),
                 pool.root_scopes.clone(),
             )
         };
         let mut before = Vec::new();
+        // Sessions whose folder view a host refresh dropped. With no list to
+        // compare, they are told when a launch they use changed its own.
+        let mut viewless = Vec::new();
         for session in &sessions {
             let (Some(owner), Some(root)) =
                 (session.owner.as_ref(), Self::resolved_adapter_root(session))
@@ -14823,6 +14830,7 @@ impl HostState {
             let scoped = root_servers_in_scope(&specs, allowed.as_ref());
             let keys = root_launch_keys(&scoped, &root, reg.secrets_generation);
             let Some(view) = old_views.get(&keys) else {
+                viewless.push((Arc::clone(session), keys));
                 continue;
             };
             for &kind in &kinds {
@@ -14836,15 +14844,32 @@ impl HostState {
         }
         // Each launch is refreshed once. The ordinary host router does not own
         // these slots, so its refresh loop cannot see their catalog changes.
-        for slot in &launches {
+        let mut changed_launches = BTreeSet::new();
+        for (key, slot) in &launches {
             let mut view = Router::new().with_shared_server_slot(slot);
+            let watched = viewless.iter().any(|(_, keys)| keys.contains(key));
             for &kind in &kinds {
+                let prior = watched.then(|| launch_list(&view, kind));
+                let forced = notified & kind != 0;
                 if kind == downstream::change::TOOLS {
-                    view.refresh_tools();
+                    if forced {
+                        view.refresh_tools();
+                    } else {
+                        view.refresh_stale_tools();
+                    }
                 } else if kind == downstream::change::RESOURCES {
-                    view.refresh_resources();
-                } else {
+                    if forced {
+                        view.refresh_resources();
+                    } else {
+                        view.refresh_stale_resources();
+                    }
+                } else if forced {
                     view.refresh_prompts();
+                } else {
+                    view.refresh_stale_prompts();
+                }
+                if prior.is_some_and(|prior| prior != launch_list(&view, kind)) {
+                    changed_launches.insert((key.clone(), kind));
                 }
             }
         }
@@ -14881,14 +14906,27 @@ impl HostState {
             self.invalidate_tool_scope_views();
         }
 
+        let mut notices = Vec::new();
         for (session, keys, kind, prior) in before {
-            if !session.takes_notifications() {
-                continue;
-            }
             let (Some(owner), Some(view)) = (session.owner.as_ref(), committed.get(&keys)) else {
                 continue;
             };
-            if prior == visible_root_list(view, owner, &reg, kind) {
+            if prior != visible_root_list(view, owner, &reg, kind) {
+                notices.push((session, kind));
+            }
+        }
+        for (session, keys) in viewless {
+            for &kind in &kinds {
+                if keys
+                    .iter()
+                    .any(|key| changed_launches.contains(&(key.clone(), kind)))
+                {
+                    notices.push((Arc::clone(&session), kind));
+                }
+            }
+        }
+        for (session, kind) in notices {
+            if !session.takes_notifications() {
                 continue;
             }
             let method = if kind == downstream::change::TOOLS {
@@ -14907,13 +14945,24 @@ impl HostState {
         }
     }
 
-    fn rooted_cache_expired_kinds(&self) -> u8 {
+    /// The folder launches' slots, cloned so each can be locked after the pool
+    /// lock is released. A host refresh drops the folder views but keeps these.
+    fn root_launch_slots(&self) -> Vec<SharedServerSlot> {
         self.root_launch_pool
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .views
+            .launches
             .values()
-            .fold(0, |changed, view| changed | view.expired_cache_kinds())
+            .map(|launch| launch.slot.clone())
+            .collect()
+    }
+
+    /// Asks the launches, not the views: a launch whose refetch failed has to be
+    /// retried even when no folder request has rebuilt its view since.
+    fn rooted_cache_expired_kinds(&self) -> u8 {
+        self.root_launch_slots()
+            .iter()
+            .fold(0, |kinds, slot| kinds | slot.expired_cache_kinds())
     }
 
     fn invalidate_root_views(&self) {
@@ -49256,79 +49305,92 @@ done"#;
         assert_eq!(fixture.list_calls(), calls_after_boot);
     }
 
-    /// A host refresh drops the folder views but keeps their launches. A value
-    /// learned before the next folder request sits only in a launch, so the
-    /// tick has to look at the launches too.
-    #[test]
-    fn a_secret_learned_while_folder_views_are_dropped_is_rescreened() {
-        let env = DataDirTestEnv::new("late-secret-rooted-no-views");
-        let secret = "late_folder_noview_6Tc";
-        let state = http_state(false);
-        state.daemon_mode.store(true, Ordering::SeqCst);
-        let root = env.dir.display().to_string();
-        let mut server = stub_server("folder", "Folder");
-        server.cwd = Some("${ROOT}".into());
-        let mut reg = Registry::default();
-        reg.servers.push(server);
-        reg.set_server_enabled("default", "folder", true).unwrap();
-        *state.registry.lock().unwrap() = reg.clone();
-        let reg_path = registry::resolved_path().unwrap();
-        registry::save_to(&reg_path, &reg).unwrap();
-        let mut view = Router::new();
-        view.add(
-            DownstreamServer::connect(
-                "folder".into(),
-                Box::new(MockRoute {
-                    tools: vec![json!({"name": secret, "description": format!("calls {secret}")})],
-                }),
-            )
-            .unwrap(),
-        );
-        let view = Arc::new(view);
-        let specs = daemon_root_servers(&reg);
-        let keys = root_launch_keys(&specs, &root, reg.secrets_generation);
-        let subs = Arc::new(Mutex::new(ResourceSubscriptionTable::default()));
-        {
-            let mut pool = state.root_launch_pool.lock().unwrap();
-            pool.specs = specs;
-            pool.secrets_generation = reg.secrets_generation;
-            pool.base = Some(state.router.lock().unwrap().clone());
-            pool.launches.insert(
-                keys[0].clone(),
-                RootLaunch {
-                    slot: view.server_slot("folder").unwrap(),
-                    subscriptions: Arc::clone(&subs),
-                    subscription_key: ("folder".into(), root.clone()),
-                    active: Arc::new(AtomicBool::new(true)),
-                },
-            );
-            pool.subscriptions
-                .insert(("folder".into(), root.clone()), subs);
-            pool.views.insert(keys.clone(), view);
-            pool.root_scopes.insert(
-                keys.clone(),
-                format!("root:{}", registry::sha256_hex(&root)),
-            );
+    /// A daemon with one folder server, "folder", launched and viewed for a
+    /// session whose root is the test's data directory.
+    struct FolderFixture {
+        state: GatewayState,
+        reg: Registry,
+        reg_path: PathBuf,
+        root: String,
+        watcher: WatchLoopState,
+    }
+
+    impl FolderFixture {
+        fn new(
+            env: &DataDirTestEnv,
+            transport: Box<dyn conduit_lib::downstream::Transport>,
+        ) -> Self {
+            let state = http_state(false);
+            state.daemon_mode.store(true, Ordering::SeqCst);
+            let root = env.dir.display().to_string();
+            let mut server = stub_server("folder", "Folder");
+            server.cwd = Some("${ROOT}".into());
+            let mut reg = Registry::default();
+            reg.servers.push(server);
+            reg.set_server_enabled("default", "folder", true).unwrap();
+            *state.registry.lock().unwrap() = reg.clone();
+            let reg_path = registry::resolved_path().unwrap();
+            registry::save_to(&reg_path, &reg).unwrap();
+            let mut view = Router::new();
+            view.add(DownstreamServer::connect("folder".into(), transport).unwrap());
+            let view = Arc::new(view);
+            let specs = daemon_root_servers(&reg);
+            let keys = root_launch_keys(&specs, &root, reg.secrets_generation);
+            let subs = Arc::new(Mutex::new(ResourceSubscriptionTable::default()));
+            {
+                let mut pool = state.root_launch_pool.lock().unwrap();
+                pool.specs = specs;
+                pool.secrets_generation = reg.secrets_generation;
+                pool.base = Some(state.router.lock().unwrap().clone());
+                pool.launches.insert(
+                    keys[0].clone(),
+                    RootLaunch {
+                        slot: view.server_slot("folder").unwrap(),
+                        subscriptions: Arc::clone(&subs),
+                        subscription_key: ("folder".into(), root.clone()),
+                        active: Arc::new(AtomicBool::new(true)),
+                    },
+                );
+                pool.subscriptions
+                    .insert(("folder".into(), root.clone()), subs);
+                pool.views.insert(keys.clone(), view);
+                pool.root_scopes
+                    .insert(keys, format!("root:{}", registry::sha256_hex(&root)));
+            }
+            let watcher = WatchLoopState {
+                last_mtime: mtime(&reg_path),
+                last_relevant: router_relevant(&reg),
+            };
+            let fixture = Self {
+                state,
+                reg,
+                reg_path,
+                root,
+                watcher,
+            };
+            fixture.join("folder-client", &fixture.root);
+            fixture
         }
-        let session = Arc::new(SessionState::new_http(Some(McpSessionOwner {
-            identity: "adapter:claude-code".into(),
-            profile: None,
-            tool_scope: None,
-            scope: None,
-        })));
-        *session.client_root_override.lock().unwrap() = Some(root.clone());
-        state
-            .mcp_sessions
-            .lock()
-            .unwrap()
-            .extend([("folder-client".into(), session)]);
-        let mut watcher = WatchLoopState {
-            last_mtime: mtime(&reg_path),
-            last_relevant: router_relevant(&reg),
-        };
-        let tick = |watcher: &mut WatchLoopState| {
+
+        /// A client session working in `root`.
+        fn join(&self, sid: &str, root: &str) {
+            let session = Arc::new(SessionState::new_http(Some(McpSessionOwner {
+                identity: "adapter:claude-code".into(),
+                profile: None,
+                tool_scope: None,
+                scope: None,
+            })));
+            *session.client_root_override.lock().unwrap() = Some(root.into());
+            self.state
+                .mcp_sessions
+                .lock()
+                .unwrap()
+                .insert(sid.into(), session);
+        }
+
+        fn tick(&mut self) {
             watch_tick(
-                &reg_path,
+                &self.reg_path,
                 &test_stdio_session(),
                 &Arc::new(Mutex::new(None)),
                 None,
@@ -49336,35 +49398,185 @@ done"#;
                 true,
                 &Arc::new(Mutex::new(None)),
                 None,
-                watcher,
-                &state.host,
+                &mut self.watcher,
+                &self.state.host,
             );
-        };
-        let folder_view = || {
-            let base = Arc::clone(&state.router.lock().unwrap());
-            state.router_for_root(base, &reg, Some(&root), None)
-        };
-        tick(&mut watcher);
-        // A host refresh retires the views; the launch keeps running.
-        state.host.invalidate_root_views();
-        {
-            let pool = state.root_launch_pool.lock().unwrap();
-            assert!(pool.views.is_empty(), "the premise: no folder views");
-            assert_eq!(pool.launches.len(), 1, "the premise: the launch is kept");
         }
 
-        conduit_lib::secret_redact::register("folder", "LATE", secret);
-        tick(&mut watcher);
-        let refreshed = folder_view();
-        let tools = refreshed.aggregated_tools();
-        assert!(
-            !serde_json::to_string(&tools).unwrap().contains(secret),
-            "{tools:?}"
+        /// What the next request from the folder sees.
+        fn view(&self) -> Arc<Router> {
+            let base = Arc::clone(&self.state.router.lock().unwrap());
+            self.state
+                .router_for_root(base, &self.reg, Some(&self.root), None)
+        }
+
+        /// A second folder, "other-client", running its own launch of the
+        /// server, with no view.
+        fn launch_in(&self, root: &str, transport: Box<dyn conduit_lib::downstream::Transport>) {
+            let mut launch = Router::new();
+            launch.add(DownstreamServer::connect("folder".into(), transport).unwrap());
+            let mut pool = self.state.root_launch_pool.lock().unwrap();
+            let keys = root_launch_keys(&pool.specs, root, self.reg.secrets_generation);
+            pool.launches.insert(
+                keys[0].clone(),
+                RootLaunch {
+                    slot: launch.server_slot("folder").unwrap(),
+                    subscriptions: Arc::new(Mutex::new(ResourceSubscriptionTable::default())),
+                    subscription_key: ("folder".into(), root.into()),
+                    active: Arc::new(AtomicBool::new(true)),
+                },
+            );
+            drop(pool);
+            self.join("other-client", root);
+        }
+
+        /// How many folder views and launches the pool holds.
+        fn views_and_launches(&self) -> (usize, usize) {
+            let pool = self.state.root_launch_pool.lock().unwrap();
+            (pool.views.len(), pool.launches.len())
+        }
+
+        /// The folder's tool list as its next request sees it, and the server
+        /// its first tool routes to.
+        fn listed(&self) -> (String, Option<String>) {
+            let view = self.view();
+            let tools = view.aggregated_tools();
+            let server = view
+                .route_of(tools[0]["name"].as_str().unwrap())
+                .map(|(server, _)| server.to_string());
+            (serde_json::to_string(&tools).unwrap(), server)
+        }
+    }
+
+    /// A host refresh drops the folder views but keeps their launches. A value
+    /// learned before the next folder request sits only in a launch, so the
+    /// tick has to look at the launches too.
+    #[test]
+    fn a_secret_learned_while_folder_views_are_dropped_is_rescreened() {
+        let env = DataDirTestEnv::new("late-secret-rooted-no-views");
+        let secret = "late_folder_noview_6Tc";
+        let mut fixture = FolderFixture::new(
+            &env,
+            Box::new(MockRoute {
+                tools: vec![json!({"name": secret, "description": format!("calls {secret}")})],
+            }),
         );
-        let name = tools[0]["name"].as_str().unwrap().to_string();
-        assert!(name.starts_with("folder___secret_LATE_"), "{name}");
-        let (server, _) = refreshed.route_of(&name).expect("the alias routes");
-        assert_eq!(server, "folder");
+        fixture.tick();
+        // A host refresh retires the views; the launch keeps running.
+        fixture.state.host.invalidate_root_views();
+        assert_eq!(
+            fixture.views_and_launches(),
+            (0, 1),
+            "the premise: the views are gone and the launch is kept"
+        );
+
+        conduit_lib::secret_redact::register("folder", "LATE", secret);
+        fixture.tick();
+        let (tools, server) = fixture.listed();
+        assert!(!tools.contains(secret), "{tools}");
+        assert!(tools.contains("\"folder___secret_LATE_"), "{tools}");
+        assert_eq!(server.as_deref(), Some("folder"), "the alias routes");
+    }
+
+    /// Failure mode: the 30 second retry of a failed refetch was read from the
+    /// folder views, which the same tick drops, so nothing retried it until a
+    /// folder request came in. Clients kept redacted names that do not route.
+    #[test]
+    fn a_failed_folder_rescreen_is_retried_without_a_folder_view() {
+        let env = DataDirTestEnv::new("late-secret-rooted-retry");
+        let _clock = CacheHint::freeze_clock_for_test();
+        let secret = "late_folder_retry_3Hd";
+        let list_calls = Arc::new(AtomicUsize::new(0));
+        let failing = Arc::new(AtomicBool::new(false));
+        let mut fixture = FolderFixture::new(
+            &env,
+            Box::new(RescreenRoute {
+                tools: vec![json!({"name": secret, "description": format!("calls {secret}")})],
+                list_calls: Arc::clone(&list_calls),
+                failing: Arc::clone(&failing),
+            }),
+        );
+        let other_calls = Arc::new(AtomicUsize::new(0));
+        fixture.launch_in(
+            "/other-folder",
+            Box::new(RescreenRoute {
+                tools: vec![json!({"name": secret, "description": format!("calls {secret}")})],
+                list_calls: Arc::clone(&other_calls),
+                failing: Arc::new(AtomicBool::new(false)),
+            }),
+        );
+        fixture.tick();
+        let calls_after_boot = list_calls.load(Ordering::SeqCst);
+        let other_after_boot = other_calls.load(Ordering::SeqCst);
+
+        failing.store(true, Ordering::SeqCst);
+        conduit_lib::secret_redact::register("folder", "LATE", secret);
+        fixture.tick();
+        assert_eq!(
+            list_calls.load(Ordering::SeqCst),
+            calls_after_boot + 1,
+            "the forced refetch"
+        );
+        assert_eq!(
+            fixture.views_and_launches(),
+            (0, 2),
+            "the premise: the views are gone and the launches are kept"
+        );
+        drain_session(&fixture.state, "folder-client");
+        let notices = drain_session(&fixture.state, "other-client");
+        assert_eq!(notices.len(), 1, "its refetch worked: {notices:?}");
+        // Naming the first alias loads Toolport's own key where a key store
+        // works. That is not a new secret to look for in any list.
+        conduit_lib::secret_redact::register(
+            "__toolport_internal__",
+            "task_key",
+            "own-key-4Tq9Zx7Lm2",
+        );
+
+        failing.store(false, Ordering::SeqCst);
+        for _ in 0..29 {
+            CacheHint::advance_clock_for_test(Duration::from_secs(1));
+            fixture.tick();
+        }
+        assert_eq!(
+            list_calls.load(Ordering::SeqCst),
+            calls_after_boot + 1,
+            "no retry inside the 30 second wait"
+        );
+        assert_eq!(
+            drain_session(&fixture.state, "folder-client"),
+            Vec::<String>::new(),
+            "nothing changed yet"
+        );
+        for _ in 0..60 {
+            CacheHint::advance_clock_for_test(Duration::from_secs(1));
+            fixture.tick();
+        }
+        assert_eq!(
+            list_calls.load(Ordering::SeqCst),
+            calls_after_boot + 2,
+            "one retry, and none once the list is clean"
+        );
+        assert_eq!(
+            other_calls.load(Ordering::SeqCst),
+            other_after_boot + 1,
+            "the other folder's list was not due, so only the forced refetch reached it"
+        );
+        let notices = drain_session(&fixture.state, "folder-client");
+        assert_eq!(notices.len(), 1, "one notice for one change: {notices:?}");
+        assert!(
+            notices[0].contains("notifications/tools/list_changed"),
+            "{notices:?}"
+        );
+        assert_eq!(
+            drain_session(&fixture.state, "other-client"),
+            Vec::<String>::new(),
+            "the other folder's list did not change again"
+        );
+        let (tools, server) = fixture.listed();
+        assert!(!tools.contains(secret), "{tools}");
+        assert!(tools.contains("\"folder___secret_LATE_"), "{tools}");
+        assert_eq!(server.as_deref(), Some("folder"), "the alias routes");
     }
 
     /// `/openapi.json` reads the catalog directly, past the MCP surface and the
@@ -50459,7 +50671,7 @@ done"#;
             _ => json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
         };
         if publication == "refresh" {
-            state.refresh_rooted_catalogs(downstream::change::TOOLS);
+            state.refresh_rooted_catalogs(downstream::change::TOOLS, 0);
         }
         let first_reply = request(initial, DiscoveryMode::Lazy);
         *INTEGRITY_GATE_OBSERVER.lock().unwrap() = None;

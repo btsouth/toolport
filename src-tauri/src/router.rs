@@ -1067,6 +1067,38 @@ impl ServerSlot {
         })
     }
 
+    /// Which of this server's own lists are due a refresh, as `change` bits. See
+    /// [`Router::expired_cache_kinds`].
+    fn expired_cache_kinds(&self) -> u8 {
+        if !self.takes_refresh() {
+            return 0;
+        }
+        let server = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut kinds = 0;
+        if server.tool_cache_hint().needs_refresh() {
+            kinds |= crate::downstream::change::TOOLS;
+        }
+        if server
+            .resource_cache_hint()
+            .is_some_and(|hint| hint.needs_refresh())
+            || server
+                .resource_template_cache_hint()
+                .is_some_and(|hint| hint.needs_refresh())
+        {
+            kinds |= crate::downstream::change::RESOURCES;
+        }
+        if server
+            .prompt_cache_hint()
+            .is_some_and(|hint| hint.needs_refresh())
+        {
+            kinds |= crate::downstream::change::PROMPTS;
+        }
+        kinds
+    }
+
     /// Which of this server's own lists still hold a registered secret value,
     /// as `change` bits. Only servers the refresh passes re-query count: a
     /// server that is not `Ready` cannot be cleaned by a refresh, and its next
@@ -1553,6 +1585,11 @@ fn locked_server(server: &mut dyn ServerDispatch) -> Result<&mut DownstreamServe
 pub struct SharedServerSlot(Arc<ServerSlot>);
 
 impl SharedServerSlot {
+    /// See [`Router::expired_cache_kinds`].
+    pub fn expired_cache_kinds(&self) -> u8 {
+        self.0.expired_cache_kinds()
+    }
+
     /// See [`Router::unscreened_kinds`].
     pub fn unscreened_kinds(&self) -> u8 {
         self.0.unscreened_kinds()
@@ -4139,35 +4176,9 @@ impl Router {
     /// catalog (issue #1437, tens of thousands of rebuilds a day). Once it is
     /// `Ready` again an expired hint is refreshed as before.
     pub fn expired_cache_kinds(&self) -> u8 {
-        let mut kinds = 0;
-        for slot in &self.servers {
-            if !slot.takes_refresh() {
-                continue;
-            }
-            let server = slot
-                .inner
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if server.tool_cache_hint().needs_refresh() {
-                kinds |= crate::downstream::change::TOOLS;
-            }
-            if server
-                .resource_cache_hint()
-                .is_some_and(|hint| hint.needs_refresh())
-                || server
-                    .resource_template_cache_hint()
-                    .is_some_and(|hint| hint.needs_refresh())
-            {
-                kinds |= crate::downstream::change::RESOURCES;
-            }
-            if server
-                .prompt_cache_hint()
-                .is_some_and(|hint| hint.needs_refresh())
-            {
-                kinds |= crate::downstream::change::PROMPTS;
-            }
-        }
-        kinds
+        self.servers
+            .iter()
+            .fold(0, |kinds, slot| kinds | slot.expired_cache_kinds())
     }
 
     /// The lists (as `change` bits) a forced refresh could clean of a secret
