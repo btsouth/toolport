@@ -1215,5 +1215,10 @@
   "Remote servers don't read environment variables, so Toolport would send {value0} to this server as its bearer token. Remove it, or name it Authorization if it is this server's token.": "远程服务器不读取环境变量，因此 Toolport 会把 {value0} 作为 Bearer 令牌发送给此服务器。请删除它；如果它就是此服务器的令牌，请将其命名为 Authorization。",
   "Remote servers have no environment. When this server has no other token, Toolport sends the first stored value to it as its bearer token.": "远程服务器没有环境。如果此服务器没有其他令牌，Toolport 会把第一个保存的值作为 Bearer 令牌发送给它。",
   "Not imported: {value0}. Remote servers don't read environment variables, so Toolport leaves them out rather than send one as the bearer token.": "未导入：{value0}。远程服务器不读取环境变量，因此 Toolport 会将其排除，而不是将其作为 Bearer 令牌发送。",
-  "{value0} has no saved value to send as this server's bearer token. Remove it and add the token again.": "{value0} 没有可作为此服务器 Bearer 令牌发送的已保存值。请删除它，然后重新添加令牌。"
+  "{value0} has no saved value to send as this server's bearer token. Remove it and add the token again.": "{value0} 没有可作为此服务器 Bearer 令牌发送的已保存值。请删除它，然后重新添加令牌。",
+  "Cannot move disabled ForgeCode server '{name}'. Keep it in ForgeCode or turn it on first.": "无法移动已关闭的 ForgeCode 服务器“{name}”。请将其保留在 ForgeCode 中，或先将其开启。",
+  "Disconnect applies only to the current FORGE_CONFIG directory. To disconnect another directory, select it with FORGE_CONFIG and disconnect again.": "断开连接仅适用于当前的 FORGE_CONFIG 目录。要断开其他目录，请先用 FORGE_CONFIG 选择该目录，然后再次断开连接。",
+  "ForgeCode server '{name}' changed since detection. Refresh the client list and retry.": "ForgeCode 服务器“{name}”自检测后已发生变化。请刷新客户端列表并重试。",
+  "Qoder CLI has a server named conduit that is not a Toolport gateway. Rename that server before connecting. Settings unchanged.": "Qoder CLI 中有一个名为 conduit 的服务器，但它不是 Toolport 网关。请先重命名该服务器，然后再连接。设置未更改。",
+  "Qoder CLI is connected in another directory. Restore the original QODER_CONFIG_DIR and disconnect there before switching directories.": "Qoder CLI 已在另一个目录中连接。切换目录前，请恢复原来的 QODER_CONFIG_DIR，并在那里断开连接。"
 }

@@ -1215,5 +1215,10 @@
   "Remote servers don't read environment variables, so Toolport would send {value0} to this server as its bearer token. Remove it, or name it Authorization if it is this server's token.": "リモートサーバーは環境変数を読み取らないため、Toolport は {value0} をこのサーバーへの Bearer トークンとして送信してしまいます。削除するか、このサーバーのトークンであれば名前を Authorization にしてください。",
   "Remote servers have no environment. When this server has no other token, Toolport sends the first stored value to it as its bearer token.": "リモートサーバーには環境がありません。このサーバーにほかのトークンがない場合、Toolport は最初に保存された値を Bearer トークンとして送信します。",
   "Not imported: {value0}. Remote servers don't read environment variables, so Toolport leaves them out rather than send one as the bearer token.": "インポートされません: {value0}。リモートサーバーは環境変数を読み取らないため、Toolport はそれを Bearer トークンとして送信せず、除外します。",
-  "{value0} has no saved value to send as this server's bearer token. Remove it and add the token again.": "{value0} には、このサーバーの Bearer トークンとして送信できる保存済みの値がありません。削除してから、トークンをもう一度追加してください。"
+  "{value0} has no saved value to send as this server's bearer token. Remove it and add the token again.": "{value0} には、このサーバーの Bearer トークンとして送信できる保存済みの値がありません。削除してから、トークンをもう一度追加してください。",
+  "Cannot move disabled ForgeCode server '{name}'. Keep it in ForgeCode or turn it on first.": "オフになっている ForgeCode サーバー '{name}' は移動できません。ForgeCode に残すか、先にオンにしてください。",
+  "Disconnect applies only to the current FORGE_CONFIG directory. To disconnect another directory, select it with FORGE_CONFIG and disconnect again.": "切断は現在の FORGE_CONFIG ディレクトリにのみ適用されます。別のディレクトリを切断するには、FORGE_CONFIG で選択してからもう一度切断してください。",
+  "ForgeCode server '{name}' changed since detection. Refresh the client list and retry.": "ForgeCode サーバー '{name}' は検出後に変更されました。クライアントの一覧を更新してから再試行してください。",
+  "Qoder CLI has a server named conduit that is not a Toolport gateway. Rename that server before connecting. Settings unchanged.": "Qoder CLI に、Toolport ゲートウェイではない conduit という名前のサーバーがあります。接続する前にそのサーバーの名前を変更してください。設定は変更されていません。",
+  "Qoder CLI is connected in another directory. Restore the original QODER_CONFIG_DIR and disconnect there before switching directories.": "Qoder CLI は別のディレクトリで接続されています。ディレクトリを切り替える前に、元の QODER_CONFIG_DIR に戻し、そこで切断してください。"
 }

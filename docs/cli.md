@@ -48,9 +48,10 @@ Checks every agent on this machine and prints one screen:
   (such as custom headers, `env_http_headers`, or non-bearer `Authorization`) are still
   flagged; `toolport fix` skips them, so replace those literal values with env var
   references in the agent config. The project folder's `.mcp.json`, `.cursor/mcp.json`
-  and `.vscode/mcp.json` are checked the same way. `toolport fix` doesn't edit those
-  files, so replace the value with an env var reference there and rotate the key if the
-  file was ever committed.
+  and `.vscode/mcp.json` are checked the same way. `toolport fix --only project-secrets`
+  replaces env values and Bearer tokens in `.mcp.json` and `.vscode/mcp.json` with env
+  var references. Replace any others by hand, and rotate the key if the file was ever
+  committed.
 - **MCP drift**: servers configured separately in several agents (duplicates), and
   servers with the same name but a different command, arguments or URL (conflicts).
 - **Skills and rules**: broken skill links, Codex entries that turn off a missing skill,
