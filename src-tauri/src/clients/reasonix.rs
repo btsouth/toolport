@@ -11,6 +11,9 @@
 //!
 //! The rest of the client code sees the file through [`normalized`]:
 //! `{"mcpServers": {name: table}, "rest": {...}}`.
+//!
+//! Mistral Vibe keeps its `[[mcp_servers]]` the same way, so the editing below
+//! takes the [`Tables`] it works on and `vibe` reuses it with its own key.
 
 use serde_json::Value as Json;
 use toml_edit::{ArrayOfTables, DocumentMut, InlineTable, Item, Table, Value};
@@ -21,6 +24,36 @@ pub(super) const KEY: &str = "mcpServers";
 
 const UNTOUCHED: &str = "leaving the Reasonix config untouched";
 
+/// One client's `[[key]]` list of tables, each naming its server with `name`.
+pub(super) struct Tables {
+    /// The list's key in the file.
+    pub(super) key: &'static str,
+    /// How messages name the client, one table and several.
+    pub(super) client: &'static str,
+    pub(super) item: &'static str,
+    pub(super) items: &'static str,
+    /// The keys a new or changed table lists first, in this order.
+    pub(super) order: &'static [&'static str],
+    /// Folds an earlier table into a later one with the same name, for clients
+    /// that read both. `None` keeps the last one as it is.
+    pub(super) merge: Option<fn(previous: &Json, config: &mut Json)>,
+}
+
+impl Tables {
+    fn untouched(&self) -> String {
+        format!("leaving the {} config untouched", self.client)
+    }
+}
+
+const PLUGINS: Tables = Tables {
+    key: "plugins",
+    client: "Reasonix",
+    item: "plugin",
+    items: "plugins",
+    order: &ORDER,
+    merge: Some(keep_disabled_tools),
+};
+
 fn document(text: &str) -> Result<DocumentMut, String> {
     if text.trim().is_empty() {
         return Ok(DocumentMut::new());
@@ -29,17 +62,23 @@ fn document(text: &str) -> Result<DocumentMut, String> {
         .map_err(|e| super::diagnostics::offset("TOML", text, e.span()))
 }
 
-/// The `[[plugins]]` tables, or `None` when the key holds something else.
-fn plugins(doc: &DocumentMut) -> Result<Option<&ArrayOfTables>, String> {
-    match doc.get("plugins") {
+/// The `[[key]]` tables, or `None` when the key holds something else.
+fn server_tables<'a>(
+    spec: &Tables,
+    doc: &'a DocumentMut,
+) -> Result<Option<&'a ArrayOfTables>, String> {
+    let (key, client) = (spec.key, spec.client);
+    match doc.get(key) {
         None => Ok(None),
         Some(Item::ArrayOfTables(list)) => Ok(Some(list)),
         Some(Item::Value(Value::Array(list))) if list.is_empty() => Ok(None),
         Some(Item::Value(Value::Array(_))) => Err(format!(
-            "This Reasonix config lists plugins inline; edit it by hand, {UNTOUCHED}."
+            "This {client} config lists {key} inline; edit it by hand, {}.",
+            spec.untouched()
         )),
         Some(_) => Err(format!(
-            "'plugins' in the Reasonix config must be a list of [[plugins]] tables; {UNTOUCHED}."
+            "'{key}' in the {client} config must be a list of [[{key}]] tables; {}.",
+            spec.untouched()
         )),
     }
 }
@@ -68,44 +107,29 @@ fn config_json(table: &Table) -> Json {
     value
 }
 
-/// Everything in the file except the plugin tables.
-fn rest(text: &str) -> Result<Json, String> {
+/// Everything in the file except the server tables.
+fn rest(spec: &Tables, text: &str) -> Result<Json, String> {
     if text.trim().is_empty() {
         return Ok(Json::Object(serde_json::Map::new()));
     }
     let mut value: toml::Value =
         toml::from_str(text).map_err(|e| super::diagnostics::offset("TOML", text, e.span()))?;
     if let Some(table) = value.as_table_mut() {
-        table.remove("plugins");
+        table.remove(spec.key);
     }
     serde_json::to_value(value).map_err(|e| e.to_string())
 }
 
-fn servers_map(doc: &DocumentMut) -> Result<serde_json::Map<String, Json>, String> {
+fn servers_map(spec: &Tables, doc: &DocumentMut) -> Result<serde_json::Map<String, Json>, String> {
     let mut out = serde_json::Map::new();
-    for table in plugins(doc)?.into_iter().flat_map(ArrayOfTables::iter) {
+    for table in server_tables(spec, doc)?
+        .into_iter()
+        .flat_map(ArrayOfTables::iter)
+    {
         if let Some(name) = name_of(table) {
             let mut config = config_json(table);
-            if let Some(previous) = out.get(name) {
-                // The last command wins, but earlier disabled-tool policies survive.
-                let mut disabled = previous
-                    .get("disabled_tools")
-                    .and_then(Json::as_array)
-                    .cloned()
-                    .unwrap_or_default();
-                for tool in config
-                    .get("disabled_tools")
-                    .and_then(Json::as_array)
-                    .into_iter()
-                    .flatten()
-                {
-                    if !disabled.contains(tool) {
-                        disabled.push(tool.clone());
-                    }
-                }
-                if !disabled.is_empty() {
-                    config["disabled_tools"] = Json::Array(disabled);
-                }
+            if let (Some(previous), Some(merge)) = (out.get(name), spec.merge) {
+                merge(previous, &mut config);
             }
             out.insert(name.to_string(), config);
         }
@@ -113,22 +137,55 @@ fn servers_map(doc: &DocumentMut) -> Result<serde_json::Map<String, Json>, Strin
     Ok(out)
 }
 
+/// The last command wins, but earlier disabled-tool policies survive.
+fn keep_disabled_tools(previous: &Json, config: &mut Json) {
+    let mut disabled = previous
+        .get("disabled_tools")
+        .and_then(Json::as_array)
+        .cloned()
+        .unwrap_or_default();
+    for tool in config
+        .get("disabled_tools")
+        .and_then(Json::as_array)
+        .into_iter()
+        .flatten()
+    {
+        if !disabled.contains(tool) {
+            disabled.push(tool.clone());
+        }
+    }
+    if !disabled.is_empty() {
+        config["disabled_tools"] = Json::Array(disabled);
+    }
+}
+
 /// `{"mcpServers": {name: fields}, "rest": everything else}`.
 pub(super) fn normalized(text: &str) -> Result<Json, String> {
-    let doc = document(text)?;
-    let servers = servers_map(&doc)?;
+    normalized_in(&PLUGINS, text)
+}
+
+pub(super) fn normalized_in(spec: &Tables, text: &str) -> Result<Json, String> {
+    let servers = entries_in(spec, text)?;
     let mut root = serde_json::Map::new();
     if !servers.is_empty() {
         root.insert(KEY.into(), Json::Object(servers));
     }
-    let rest = rest(text)?;
+    let rest = rest(spec, text)?;
     if rest.as_object().is_some_and(|map| !map.is_empty()) {
         root.insert("rest".into(), rest);
     }
     Ok(Json::Object(root))
 }
 
-fn strings(value: Option<&Json>) -> Vec<String> {
+/// The file's servers, name -> fields.
+pub(super) fn entries_in(
+    spec: &Tables,
+    text: &str,
+) -> Result<serde_json::Map<String, Json>, String> {
+    servers_map(spec, &document(text)?)
+}
+
+pub(super) fn strings(value: Option<&Json>) -> Vec<String> {
     value
         .and_then(Json::as_array)
         .map(|list| {
@@ -146,8 +203,7 @@ fn strings(value: Option<&Json>) -> Vec<String> {
 
 /// The servers in the file, for import and the client list.
 pub(super) fn servers(text: &str) -> Result<Vec<McpServer>, String> {
-    let doc = document(text)?;
-    Ok(servers_map(&doc)?
+    Ok(entries_in(&PLUGINS, text)?
         .into_iter()
         .map(|(name, config)| {
             let text = |key: &str| config.get(key).and_then(Json::as_str).map(str::to_string);
@@ -251,19 +307,24 @@ fn edit_value(value: &Json) -> Option<Value> {
 /// The documented keys first, the way Reasonix's own `mcp add` writes them.
 const ORDER: [&str; 7] = ["type", "command", "args", "env", "url", "headers", "load"];
 
-fn new_table(name: &str, config: &Json) -> Result<Table, String> {
+fn new_table(spec: &Tables, name: &str, config: &Json) -> Result<Table, String> {
     let mut table = Table::new();
     table.insert("name", Item::Value(Value::from(name)));
-    fill(&mut table, config)?;
+    fill(spec, &mut table, config)?;
     Ok(table)
 }
 
 /// Set `table`'s fields to `config`, keeping the place and comments of keys that
 /// stay. `name` is never touched.
-fn fill(table: &mut Table, config: &Json) -> Result<(), String> {
-    let map = config
-        .as_object()
-        .ok_or_else(|| format!("A Reasonix plugin must be a table; {UNTOUCHED}."))?;
+fn fill(spec: &Tables, table: &mut Table, config: &Json) -> Result<(), String> {
+    let client = spec.client;
+    let map = config.as_object().ok_or_else(|| {
+        format!(
+            "A {client} {} must be a table; {}.",
+            spec.item,
+            spec.untouched()
+        )
+    })?;
     let stale: Vec<String> = table
         .iter()
         .map(|(key, _)| key.to_string())
@@ -273,7 +334,12 @@ fn fill(table: &mut Table, config: &Json) -> Result<(), String> {
         table.remove(&key);
     }
     let mut keys: Vec<&String> = map.keys().collect();
-    keys.sort_by_key(|key| ORDER.iter().position(|k| k == key).unwrap_or(ORDER.len()));
+    keys.sort_by_key(|key| {
+        spec.order
+            .iter()
+            .position(|k| k == key)
+            .unwrap_or(spec.order.len())
+    });
     for key in keys {
         if key == "name" {
             continue;
@@ -288,7 +354,7 @@ fn fill(table: &mut Table, config: &Json) -> Result<(), String> {
             continue;
         }
         let item = edit_value(value)
-            .ok_or_else(|| format!("Reasonix can't store a null '{key}'; {UNTOUCHED}."))?;
+            .ok_or_else(|| format!("{client} can't store a null '{key}'; {}.", spec.untouched()))?;
         table.insert(key, Item::Value(item));
     }
     Ok(())
@@ -301,17 +367,29 @@ pub(super) fn sync(
     desired: &serde_json::Map<String, Json>,
     raw: &std::collections::BTreeMap<String, String>,
 ) -> Result<String, String> {
+    sync_in(&PLUGINS, text, desired, raw)
+}
+
+pub(super) fn sync_in(
+    spec: &Tables,
+    text: Option<&str>,
+    desired: &serde_json::Map<String, Json>,
+    raw: &std::collections::BTreeMap<String, String>,
+) -> Result<String, String> {
     let text = text.unwrap_or("");
     let mut doc = document(text)?;
-    let before_rest = rest(text)?;
-    plugins(&doc)?;
-    let current = servers_map(&doc)?;
+    let before_rest = rest(spec, text)?;
+    server_tables(spec, &doc)?;
+    let current = servers_map(spec, &doc)?;
     if current == *desired {
         return Ok(text.to_string());
     }
     let mut names = std::collections::BTreeSet::new();
     let mut duplicates = std::collections::BTreeSet::new();
-    for table in plugins(&doc)?.into_iter().flat_map(ArrayOfTables::iter) {
+    for table in server_tables(spec, &doc)?
+        .into_iter()
+        .flat_map(ArrayOfTables::iter)
+    {
         if let Some(name) = name_of(table) {
             if !names.insert(name.to_string()) {
                 duplicates.insert(name.to_string());
@@ -323,15 +401,18 @@ pub(super) fn sync(
     for name in &duplicates {
         if desired.get(name) != current.get(name) {
             return Err(format!(
-                "Reasonix has duplicate plugins named '{name}'; resolve that name before moving or replacing it, {UNTOUCHED}."
+                "{} has duplicate {} named '{name}'; resolve that name before moving or replacing it, {}.",
+                spec.client,
+                spec.items,
+                spec.untouched()
             ));
         }
     }
-    if !matches!(doc.get("plugins"), Some(Item::ArrayOfTables(_))) {
-        doc.remove("plugins");
-        doc.insert("plugins", Item::ArrayOfTables(ArrayOfTables::new()));
+    if !matches!(doc.get(spec.key), Some(Item::ArrayOfTables(_))) {
+        doc.remove(spec.key);
+        doc.insert(spec.key, Item::ArrayOfTables(ArrayOfTables::new()));
     }
-    let list = doc["plugins"]
+    let list = doc[spec.key]
         .as_array_of_tables_mut()
         .expect("set to an array of tables above");
     let mut seen = std::collections::BTreeSet::new();
@@ -344,7 +425,7 @@ pub(super) fn sync(
             Some(want) => {
                 seen.insert(name.clone());
                 if !duplicates.contains(&name) && config_json(table) != *want {
-                    fill(table, want)?;
+                    fill(spec, table, want)?;
                 }
             }
             None => drop.push(i),
@@ -366,14 +447,14 @@ pub(super) fn sync(
         }
         let recorded = raw
             .get(name)
-            .filter(|text| definition(text).ok().as_ref() == Some(config))
-            .and_then(|text| recorded_tables(text).ok());
+            .filter(|text| definition_in(spec, text).ok().as_ref() == Some(config))
+            .and_then(|text| recorded_tables(spec, text).ok());
         match recorded {
             Some(tables) => {
                 let anchor = raw.get(name).and_then(|text| recorded_anchor(text));
                 put_back.extend(tables.into_iter().map(|table| (table, anchor.clone())));
             }
-            None => list.push(new_table(name, config)?),
+            None => list.push(new_table(spec, name, config)?),
         }
     }
     // Latest first, so notes from adjacent removed tables keep their order.
@@ -401,18 +482,18 @@ pub(super) fn sync(
         .sort_by_key(|(_, anchor)| std::cmp::Reverse(anchor.as_ref().map_or(0, |a| a.position)));
     let note_headers: Vec<_> = headers(&doc).into_iter().map(|(_, key)| key).collect();
     for (table, anchor) in put_back {
-        push_recorded(&mut doc, table, anchor.as_ref(), &note_headers);
+        push_recorded(spec, &mut doc, table, anchor.as_ref(), &note_headers);
     }
     if doc
-        .get("plugins")
+        .get(spec.key)
         .and_then(Item::as_array_of_tables)
         .is_some_and(ArrayOfTables::is_empty)
     {
-        doc.remove("plugins");
+        doc.remove(spec.key);
     }
     let records: Vec<_> = raw.values().map(|text| recorded_body(text)).collect();
     let out = preserve_newlines(text, &doc.to_string(), &records);
-    verify(&out, &before_rest, desired)?;
+    verify(spec, &out, &before_rest, desired)?;
     Ok(out)
 }
 
@@ -477,10 +558,20 @@ fn table_at(table: &mut Table, position: usize) -> Option<&mut Table> {
 /// table and its leading comments, with stable neighboring section anchors.
 /// Older records without anchors still append safely.
 pub(super) fn raw_entries(text: &str) -> Result<Vec<(String, String, Json)>, String> {
+    raw_entries_in(&PLUGINS, text)
+}
+
+pub(super) fn raw_entries_in(
+    spec: &Tables,
+    text: &str,
+) -> Result<Vec<(String, String, Json)>, String> {
     let doc = document(text)?;
-    let effective = servers_map(&doc)?;
+    let effective = servers_map(spec, &doc)?;
     let mut grouped: Vec<(String, Vec<Table>, Json)> = Vec::new();
-    for table in plugins(&doc)?.into_iter().flat_map(ArrayOfTables::iter) {
+    for table in server_tables(spec, &doc)?
+        .into_iter()
+        .flat_map(ArrayOfTables::iter)
+    {
         let Some(name) = name_of(table) else {
             continue;
         };
@@ -500,7 +591,7 @@ pub(super) fn raw_entries(text: &str) -> Result<Vec<(String, String, Json)>, Str
             let mut list = ArrayOfTables::new();
             let anchor = anchor_for(&doc, &tables[0]);
             tables.into_iter().for_each(|table| list.push(table));
-            one.insert("plugins", Item::ArrayOfTables(list));
+            one.insert(spec.key, Item::ArrayOfTables(list));
             let body = preserve_newlines(text, &one.to_string(), &[]);
             let raw = format!(
                 "{ANCHOR_PREFIX}{}\n{body}",
@@ -512,10 +603,10 @@ pub(super) fn raw_entries(text: &str) -> Result<Vec<(String, String, Json)>, Str
 }
 
 /// The tables of an unambiguous recorded document.
-fn recorded_tables(raw: &str) -> Result<Vec<Table>, String> {
+fn recorded_tables(spec: &Tables, raw: &str) -> Result<Vec<Table>, String> {
     let doc = document(recorded_body(raw))?;
-    servers_map(&doc)?;
-    let tables: Vec<Table> = plugins(&doc)?
+    servers_map(spec, &doc)?;
+    let tables: Vec<Table> = server_tables(spec, &doc)?
         .into_iter()
         .flat_map(ArrayOfTables::iter)
         .cloned()
@@ -533,9 +624,13 @@ fn recorded_tables(raw: &str) -> Result<Vec<Table>, String> {
 
 /// The effective fields of a recorded name, including merged disabled tools.
 pub(super) fn definition(raw: &str) -> Result<Json, String> {
-    let tables = recorded_tables(raw)?;
+    definition_in(&PLUGINS, raw)
+}
+
+pub(super) fn definition_in(spec: &Tables, raw: &str) -> Result<Json, String> {
+    let tables = recorded_tables(spec, raw)?;
     let doc = document(recorded_body(raw))?;
-    Ok(servers_map(&doc)?[name_of(&tables[0]).expect("validated name")].clone())
+    Ok(servers_map(spec, &doc)?[name_of(&tables[0]).expect("validated name")].clone())
 }
 
 // Metadata stays inside the native raw record, never in the client's config.
@@ -742,6 +837,7 @@ fn strip_note<'a>(mut prefix: &'a str, note: &str) -> Option<&'a str> {
 /// Restore beside a surviving neighbor, falling back to after the last plugin
 /// or the end of the file. Renumber subtable headers together to retain ownership.
 fn push_recorded(
+    spec: &Tables,
     doc: &mut DocumentMut,
     mut table: Table,
     anchor: Option<&Anchor>,
@@ -771,7 +867,7 @@ fn push_recorded(
         all.into_iter().flatten().max()
     };
     let list = doc
-        .get("plugins")
+        .get(spec.key)
         .and_then(Item::as_array_of_tables)
         .filter(|list| !list.is_empty());
     // New tables have no position yet, so a list of only those counts as empty.
@@ -865,11 +961,11 @@ fn push_recorded(
     each_table(&mut table, &mut |t| {
         t.set_position(after + next.next().expect("one rank per table"));
     });
-    if !matches!(doc.get("plugins"), Some(Item::ArrayOfTables(_))) {
-        doc.remove("plugins");
-        doc.insert("plugins", Item::ArrayOfTables(ArrayOfTables::new()));
+    if !matches!(doc.get(spec.key), Some(Item::ArrayOfTables(_))) {
+        doc.remove(spec.key);
+        doc.insert(spec.key, Item::ArrayOfTables(ArrayOfTables::new()));
     }
-    doc["plugins"]
+    doc[spec.key]
         .as_array_of_tables_mut()
         .expect("set to an array of tables above")
         .push(table);
@@ -877,45 +973,59 @@ fn push_recorded(
 
 /// Put recorded tables back into the file. Names already there stay as they are.
 pub(super) fn append_raw(text: Option<&str>, entries: &[String]) -> Result<String, String> {
+    append_raw_in(&PLUGINS, text, entries)
+}
+
+pub(super) fn append_raw_in(
+    spec: &Tables,
+    text: Option<&str>,
+    entries: &[String],
+) -> Result<String, String> {
     let text = text.unwrap_or("");
     let mut doc = document(text)?;
-    let before_rest = rest(text)?;
-    plugins(&doc)?;
-    let mut desired = servers_map(&doc)?;
+    let before_rest = rest(spec, text)?;
+    server_tables(spec, &doc)?;
+    let mut desired = servers_map(spec, &doc)?;
     let records: Vec<_> = entries.iter().map(|text| recorded_body(text)).collect();
     let note_headers: Vec<_> = headers(&doc).into_iter().map(|(_, key)| key).collect();
     let mut entries: Vec<_> = entries.iter().collect();
     entries.sort_by_key(|raw| std::cmp::Reverse(recorded_anchor(raw).map_or(0, |a| a.position)));
     for raw in entries {
-        let tables = recorded_tables(raw)?;
+        let tables = recorded_tables(spec, raw)?;
         let name = name_of(&tables[0])
             .expect("checked by recorded_tables")
             .to_string();
         if desired.contains_key(&name) {
             continue;
         }
-        desired.insert(name, definition(raw)?);
+        desired.insert(name, definition_in(spec, raw)?);
         let anchor = recorded_anchor(raw);
         for table in tables {
-            push_recorded(&mut doc, table, anchor.as_ref(), &note_headers);
+            push_recorded(spec, &mut doc, table, anchor.as_ref(), &note_headers);
         }
     }
     let out = preserve_newlines(text, &doc.to_string(), &records);
-    verify(&out, &before_rest, &desired)?;
+    verify(spec, &out, &before_rest, &desired)?;
     Ok(out)
 }
 
 fn verify(
+    spec: &Tables,
     out: &str,
     before_rest: &Json,
     desired: &serde_json::Map<String, Json>,
 ) -> Result<(), String> {
     let doc = document(out).map_err(|e| {
-        format!("Toolport produced an unreadable Reasonix config ({e}); {UNTOUCHED}.")
+        format!(
+            "Toolport produced an unreadable {} config ({e}); {}.",
+            spec.client,
+            spec.untouched()
+        )
     })?;
-    if servers_map(&doc)? != *desired || rest(out)? != *before_rest {
+    if servers_map(spec, &doc)? != *desired || rest(spec, out)? != *before_rest {
         return Err(format!(
-            "Toolport could not apply this change exactly; {UNTOUCHED}."
+            "Toolport could not apply this change exactly; {}.",
+            spec.untouched()
         ));
     }
     Ok(())

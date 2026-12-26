@@ -36,6 +36,7 @@ mod reasonix;
 pub(crate) mod reasonix_paths;
 mod synced;
 mod t3code;
+mod vibe;
 pub use discovery::{chosen_mode as chosen_discovery_mode, DiscoveryCapabilities};
 pub(crate) use locations::folder_key as claude_profile_key;
 #[cfg(feature = "test-support")]
@@ -263,6 +264,9 @@ enum Format {
     /// Reasonix's global `config.toml`: `[[plugins]]` tables named by `name`,
     /// edited with `toml_edit`; see `reasonix`.
     TomlReasonixPlugins,
+    /// Mistral Vibe's `config.toml`: `[[mcp_servers]]` tables named by `name`,
+    /// each with a `transport`, edited like Reasonix's; see `vibe`.
+    TomlVibeMcpServers,
     /// Codewhale's strict JSON `mcp.json`, servers under `servers` or the
     /// `mcpServers` alias (never both); see `codewhale`.
     JsonCodewhaleServers,
@@ -1191,6 +1195,8 @@ fn resolve_client_config_path(
             Platform::Windows => config.join("reasonix").join("config.toml"),
             Platform::MacOs | Platform::Linux => home.join(".reasonix").join("config.toml"),
         },
+        // Mistral Vibe uses `~/.vibe` on every platform.
+        "mistral-vibe" => home.join(".vibe").join("config.toml"),
         "zcode" => home.join(".zcode").join("cli").join("config.json"),
         // OpenClaw resolves `~/.openclaw` from the user's home on every platform.
         "openclaw" => home.join(".openclaw").join("openclaw.json"),
@@ -1910,6 +1916,7 @@ fn resolve_client_config_path_linux_in(
         // Codewhale resolves `~/.codewhale` from HOME/USERPROFILE on every platform.
         "codewhale" => home.join(".codewhale").join("mcp.json"),
         "reasonix" => home.join(".reasonix").join("config.toml"),
+        "mistral-vibe" => home.join(".vibe").join("config.toml"),
         "zcode" => home.join(".zcode").join("cli").join("config.json"),
         // OpenClaw resolves `~/.openclaw` from the user's home on every platform.
         "openclaw" => home.join(".openclaw").join("openclaw.json"),
@@ -2532,6 +2539,21 @@ fn reasonix_home_dir() -> Option<PathBuf> {
 
 fn reasonix_home_from(raw: Option<std::ffi::OsString>) -> Option<PathBuf> {
     trimmed_env_dir(raw)
+}
+
+/// Mistral Vibe reads `config.toml` from `VIBE_HOME` when set (`~` expanded), else
+/// `~/.vibe` on every platform (`get_vibe_home` in `vibe/utils/vibe_home.py`). An empty
+/// value counts as unset. A relative one resolves against Vibe's own working
+/// directory, which Toolport cannot know, so it falls back to the default.
+fn vibe_path() -> Option<PathBuf> {
+    if let Some(dir) = vibe_home_from(client_path_env("VIBE_HOME")) {
+        return Some(dir.join("config.toml"));
+    }
+    client_config_path("mistral-vibe")
+}
+
+fn vibe_home_from(raw: Option<std::ffi::OsString>) -> Option<PathBuf> {
+    absolute_env_dir(expand_leading_tilde(raw))
 }
 
 /// A path setting that is trimmed and `~` expanded, kept only when absolute.
@@ -3883,6 +3905,20 @@ fn defs() -> Vec<ClientDef> {
             // `<Reasonix home>/config.toml`, shared by the CLI and Reasonix Studio.
             // Project `reasonix.toml` and `.mcp.json` files are left alone.
             path: reasonix_path,
+            plugin_scan: None,
+        },
+        ClientDef {
+            location: None,
+            id: "mistral-vibe",
+            discovery: discovery::capabilities("mistral-vibe"),
+            tool_names: None,
+            name: "Mistral Vibe",
+            format: Format::TomlVibeMcpServers,
+            uses_connectors: false,
+            // The user `config.toml` in the Vibe home (mistral-vibe 3.2.9,
+            // `vibe/core/config/layers/user.py`). Vibe never writes its read-only
+            // `config.d/` fragments, and project `.vibe/config.toml` files are left alone.
+            path: vibe_path,
             plugin_scan: None,
         },
         ClientDef {
@@ -6496,11 +6532,12 @@ fn parse_client_content(format: Format, content: &str) -> Result<Vec<McpServer>,
         Format::YamlExtensions => parse_yaml_extensions(content),
         Format::YamlMcpServers => parse_hermes_yaml_servers(content),
         Format::YamlMcpServersList => parse_continue_yaml_servers(content),
-        Format::YamlDshPatch | Format::TomlReasonixPlugins | Format::JsonCodewhaleServers => {
-            synced::Synced::of(format)
-                .expect("synced format")
-                .servers(content)
-        }
+        Format::YamlDshPatch
+        | Format::TomlReasonixPlugins
+        | Format::TomlVibeMcpServers
+        | Format::JsonCodewhaleServers => synced::Synced::of(format)
+            .expect("synced format")
+            .servers(content),
     }
 }
 
@@ -9848,9 +9885,10 @@ fn write_format(
         Format::YamlExtensions => write_yaml_extensions(path, servers)?,
         Format::YamlMcpServers => write_hermes_yaml_servers(path, servers)?,
         Format::YamlMcpServersList => write_continue_yaml_servers(path, servers)?,
-        Format::YamlDshPatch | Format::TomlReasonixPlugins | Format::JsonCodewhaleServers => {
-            write_synced_servers(format, path, servers)?
-        }
+        Format::YamlDshPatch
+        | Format::TomlReasonixPlugins
+        | Format::TomlVibeMcpServers
+        | Format::JsonCodewhaleServers => write_synced_servers(format, path, servers)?,
     }
     Ok(())
 }
@@ -10789,6 +10827,7 @@ fn config_is_whole_app_state(client_id: &str) -> bool {
             | "qoder-cli"
             | "deepseek-harness"
             | "reasonix"
+            | "mistral-vibe"
             | "openclaw"
             | "nanobot"
             | "picoclaw"
@@ -10899,9 +10938,10 @@ fn edit_format(
         Format::YamlExtensions => edit_yaml_gateway(path, entry)?,
         Format::YamlMcpServers => edit_hermes_yaml_gateway(path, entry)?,
         Format::YamlMcpServersList => edit_continue_yaml_gateway(path, entry)?,
-        Format::YamlDshPatch | Format::TomlReasonixPlugins | Format::JsonCodewhaleServers => {
-            edit_synced_gateway(format, path, entry)?
-        }
+        Format::YamlDshPatch
+        | Format::TomlReasonixPlugins
+        | Format::TomlVibeMcpServers
+        | Format::JsonCodewhaleServers => edit_synced_gateway(format, path, entry)?,
     }
     Ok(())
 }
@@ -12492,6 +12532,7 @@ fn isolated_client_env(root: &Path) -> Vec<EnvRestore> {
         "DSH_HOME",
         "REASONIX_HOME",
         "REASONIX_STATE_HOME",
+        "VIBE_HOME",
         "CODEWHALE_HOME",
         "CODEWHALE_CONFIG_PATH",
         "DEEPSEEK_CONFIG_PATH",
@@ -17615,6 +17656,136 @@ command = "mcp-server-memory"   # keep this note
         assert_eq!(names, ["memory"]);
 
         drop(_restore);
+        drop(_home);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn mistral_vibe_is_registered_with_its_user_config() {
+        let def = find_def("mistral-vibe").unwrap();
+        assert_eq!(def.name, "Mistral Vibe");
+        assert!(matches!(def.format, Format::TomlVibeMcpServers));
+        assert!(!def.uses_connectors);
+        assert!(def.plugin_scan.is_none());
+        assert!(config_is_whole_app_state("mistral-vibe"));
+    }
+
+    #[test]
+    fn mistral_vibe_follows_vibe_home() {
+        let home = home().unwrap();
+        let default = client_config_path("mistral-vibe");
+        assert_eq!(default, Some(home.join(".vibe").join("config.toml")));
+        assert_eq!(vibe_path(), default);
+        let root = home.join("vibe-elsewhere");
+        let _root = EnvRestore::set("VIBE_HOME", &root);
+        assert_eq!(vibe_path(), Some(root.join("config.toml")));
+        drop(_root);
+        // Vibe expands a leading `~` itself (`Path.expanduser`).
+        for (value, under) in [("~", ""), ("~/work/vibe", "work/vibe")] {
+            let _value = EnvRestore::set("VIBE_HOME", Path::new(value));
+            let dir = if under.is_empty() {
+                home.clone()
+            } else {
+                home.join(under)
+            };
+            assert_eq!(vibe_path(), Some(dir.join("config.toml")), "{value}");
+        }
+        // Empty is unset to Vibe; a relative value depends on Vibe's working folder.
+        for value in ["", "relative/vibe", "~work"] {
+            let _value = EnvRestore::set("VIBE_HOME", Path::new(value));
+            assert_eq!(vibe_path(), default, "{value:?}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn mistral_vibe_home_takes_windows_paths() {
+        let home = home().unwrap();
+        let _value = EnvRestore::set("VIBE_HOME", Path::new(r"D:\Vibe Home"));
+        assert_eq!(
+            vibe_path(),
+            Some(PathBuf::from(r"D:\Vibe Home\config.toml"))
+        );
+        drop(_value);
+        // Python's `ntpath.expanduser` takes `~\` as well as `~/`.
+        let _value = EnvRestore::set("VIBE_HOME", Path::new(r"~\work\vibe"));
+        assert_eq!(
+            vibe_path(),
+            Some(home.join("work").join("vibe").join("config.toml"))
+        );
+    }
+
+    const VIBE_CONFIG: &str = r#"# Mistral Vibe configuration.
+active_model = "devstral"
+
+[[mcp_servers]]
+name = "fetch_server"
+transport = "stdio"
+command = "uvx"   # keep this note
+args = ["mcp-server-fetch"]
+
+[[mcp_servers]]
+name = "docs"
+transport = "streamable-http"
+url = "https://docs.example.test/mcp"
+
+[mcp_servers.auth]
+type = "oauth"
+scopes = []
+"#;
+
+    #[test]
+    fn mistral_vibe_connect_and_disconnect_round_trip_in_a_temp_home() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let home = std::env::temp_dir().join(format!("toolport-vibe-rt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let dir = home.join(".vibe");
+        std::fs::create_dir_all(&dir).unwrap();
+        let _home = TestHome::set(&home);
+        let def = find_def("mistral-vibe").unwrap();
+        let path = resolved_definition_path(&def).unwrap();
+        assert_eq!(path, dir.join("config.toml"));
+        let lenient = config_is_whole_app_state("mistral-vibe");
+
+        let missing = read_client(&def);
+        assert!(!missing.config_exists);
+        assert!(missing.error.is_none());
+        assert!(!missing.gateway_installed);
+
+        std::fs::write(&path, VIBE_CONFIG).unwrap();
+        let entry = gateway_entry(Some("Work"), "mistral-vibe").unwrap();
+        edit_format(def.format, &path, Some(&entry), lenient).unwrap();
+        let content = std::fs::read_to_string(&path).unwrap();
+        assert!(content.starts_with(VIBE_CONFIG), "{content}");
+        let connected = read_client(&def);
+        assert!(connected.error.is_none(), "{:?}", connected.error);
+        assert!(connected.gateway_installed);
+        let gateway = connected
+            .servers
+            .iter()
+            .find(|s| s.name == GATEWAY_ENTRY_NAME)
+            .unwrap();
+        assert_eq!(gateway.transport, "stdio");
+        assert_eq!(gateway.command, entry.command);
+        assert_eq!(gateway.args, entry.args);
+        let normalized = vibe::normalized(&content).unwrap();
+        let written = &normalized[reasonix::KEY][GATEWAY_ENTRY_NAME];
+        assert_eq!(written["transport"], "stdio");
+        assert_eq!(written["env"][crate::brand::CLIENT_ID], "mistral-vibe");
+        assert_eq!(written["env"][crate::brand::PROFILE], "Work");
+
+        edit_format(def.format, &path, None, lenient).unwrap();
+        let content = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(content, VIBE_CONFIG);
+        let disconnected = read_client(&def);
+        assert!(!disconnected.gateway_installed);
+        let names: Vec<_> = disconnected
+            .servers
+            .iter()
+            .map(|s| s.name.as_str())
+            .collect();
+        assert_eq!(names, ["docs", "fetch_server"]);
+
         drop(_home);
         let _ = std::fs::remove_dir_all(&home);
     }
