@@ -6,50 +6,71 @@ Entries before the rename below shipped under the project's former name, Conduit
 
 ## [Unreleased]
 
-### Fixed
+## [2.5.0] - 2026-12-25
 
-- Add server no longer reports "Servers changed during import" when a client
-  points at an access set that was deleted. That client still gets no
-  servers (#1556).
-- When a server that runs per project folder fails to answer the refresh after a
-  new secret is saved, Toolport tries again after 30 seconds. Before, it could
-  wait for the next request and leave tool names that did not work.
-- Approvals work in Antigravity CLI's terminal. It cannot answer the approval
-  form Toolport sends, so its approvals now open in the Toolport app, which has
-  to be running. The Antigravity app and `agy --hub` still ask in place (#1557).
-- Sign-in works for servers that describe themselves by a parent address, such
-  as Namecheap, whose server at `/mcp` gives its address as the whole site. When
-  sign-in is still refused over a mismatch, the message shows both addresses
-  (#1563).
+Toolport 2.5.0 connects nine more AI clients, adds a `toolport status` command,
+can move plaintext secrets out of project MCP files, and fixes sign-in, Add
+server and approval problems.
 
 ### Added
 
-- Support for ForgeCode user MCP servers in `.mcp.json`, including the legacy
-  `~/forge` directory and absolute `FORGE_CONFIG` overrides (#1481).
-- Support for Qoder CLI MCP servers in `~/.qoder/settings.json`, including the
-  `QODER_CONFIG_DIR` override (#1479).
-- Support for Atlassian Rovo Dev CLI and standalone Rovo CLI MCP files, including
-  custom file paths and disabled servers in `config.yml`.
-- Read-only `toolport status [--json] [--check]` CLI command and authenticated
-  `GET /host/status` daemon endpoint to inspect live gateway daemons and
-  per-server runtime state without taking registry locks, reading the OS
-  keychain, waking idle servers, or keeping an idle daemon alive.
-- Support for Deep Agents Code (`dcode`), managing its strict JSON user MCP
-  configuration at `~/.deepagents/.mcp.json` or `$DEEPAGENTS_HOME/.mcp.json`.
-  Invalid relative `DEEPAGENTS_HOME` values fall back to the default, and
-  Disconnect never leaves an empty `mcpServers` file behind. (#1480)
-- Support for NullClaw's stdio and HTTP MCP servers in `~/.nullclaw/config.json`
-  or the directory selected by `NULLCLAW_HOME` (#1488).
-- Support for PicoClaw's MCP servers under `tools.mcp.servers` in
-  `~/.picoclaw/config.json`, `$PICOCLAW_HOME/config.json` or `$PICOCLAW_CONFIG`.
-  Connect turns on `tools.mcp.enabled` and refuses, leaving the file untouched,
-  when that would also start another server. A reconnect or the launch repair
-  leaves MCP off if you turned it off (#1487).
-- Support for Visual Studio 2022 (17.14+) and Visual Studio 2026 on Windows,
-  managing `%USERPROFILE%\.mcp.json` when a `17.*` or `18.*` install folder is
-  present under `%LOCALAPPDATA%\Microsoft\VisualStudio` (#1478).
-- Support for GitHub Copilot for Xcode on macOS, managing
-  `~/.config/github-copilot/xcode/mcp.json` (#1482).
+- Nine more clients:
+  - **Visual Studio** 2022 (17.14 or later) and 2026, on Windows (#1478).
+  - **GitHub Copilot for Xcode**, on macOS (#1482).
+  - **ForgeCode**, including the older `~/forge` folder and `FORGE_CONFIG`
+    (#1481).
+  - **Qoder CLI**, including `QODER_CONFIG_DIR` (#1479).
+  - **Rovo Dev CLI** and the standalone **Rovo CLI** from Atlassian, including
+    custom file paths and servers disabled in `config.yml` (#1485).
+  - **Deep Agents Code** (`dcode`), including `DEEPAGENTS_HOME` (#1480).
+  - **NullClaw**, including `NULLCLAW_HOME` (#1488).
+  - **PicoClaw**. Connect also turns on PicoClaw's MCP setting. If that would
+    start another server too, Connect stops and leaves the file alone (#1487).
+- `toolport status` shows whether the gateway is running and the state of each
+  server, without waking idle servers or asking for your keychain. Add `--json`
+  for scripts, or `--check` to exit with an error when something is wrong
+  (#1545).
+- `toolport fix --only project-secrets` replaces plaintext keys in a project's
+  `.mcp.json` and `.vscode/mcp.json` with environment variable references. It
+  shows the changes first and keeps an encrypted backup that
+  `toolport fix --restore-project` puts back. Plain `toolport fix` never edits
+  project files (#1547).
+
+### Changed
+
+- When a server can't connect, Toolport says why and what to do next: a missing
+  or rejected key, a locked keychain, a command that isn't installed, an address
+  that can't be reached, and more. A server that rejects its saved key now asks
+  for a new one instead of retrying (#1543).
+
+### Fixed
+
+- Sign-in works for servers that describe themselves by a parent address, such
+  as Namecheap. When sign-in is still refused over a mismatch, the message shows
+  both addresses (#1563).
+- Add server no longer reports "Servers changed during import" when a client
+  points at an access set that was deleted. That client still gets no servers
+  (#1556).
+- Approvals work in Antigravity CLI's terminal. It can't answer the approval
+  form Toolport sends, so its approvals now open in the Toolport app, which has
+  to be running. The Antigravity app and `agy --hub` still ask in place (#1557).
+- If saving a new sign-in or token fails, your previous sign-in is kept (#1541).
+- When a server that runs per project folder fails to answer the refresh after a
+  new secret is saved, Toolport tries again after 30 seconds. Before, it could
+  wait for the next request and leave tool names that did not work (#1565).
+- `toolport scan` finds plaintext keys on agent servers that use custom headers,
+  and no longer suggests `toolport fix` for servers it can't move (#1540).
+- The session-start check counts plaintext keys in project MCP files, so it
+  matches `toolport scan` (#1539).
+- On Linux, security notices in Activity match the Windows and macOS app and are
+  fully translated. Long tool names wrap in narrow windows on every platform
+  (#1542).
+
+### Thanks
+
+- New clients came from @enezmeric (GitHub Copilot for Xcode), @sraizada42
+  (ForgeCode, Rovo Dev CLI and Rovo CLI), @galaxywk223 (Qoder CLI), @erSpell
+  (Deep Agents Code), @memtomem (NullClaw) and @dirtyvanity (PicoClaw).
 
 ## [2.4.8] - 2026-12-10
 
