@@ -14,6 +14,10 @@ Entries before the rename below shipped under the project's former name, Conduit
 - Approvals work in Antigravity CLI's terminal. It cannot answer the approval
   form Toolport sends, so its approvals now open in the Toolport app, which has
   to be running. The Antigravity app and `agy --hub` still ask in place (#1557).
+- Sign-in works for servers that describe themselves by a parent address, such
+  as Namecheap, whose server at `/mcp` gives its address as the whole site. When
+  sign-in is still refused over a mismatch, the message shows both addresses
+  (#1563).
 
 ### Added
 
