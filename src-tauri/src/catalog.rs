@@ -67,6 +67,7 @@ fn category_for(name: &str) -> &'static str {
         "GitHub"
         | "Vercel"
         | "Sentry"
+        | "Depot"
         | "Cloudflare Docs"
         | "AWS"
         | "Kubernetes"
@@ -192,8 +193,8 @@ fn credentials_for(name: &str) -> Option<(&'static str, &'static str)> {
             "Requires Node.js 24+. Initialize a project and configure its model credentials and browser or mobile dependencies. Enter the absolute path to agent-qa.config.yaml in Launch setup.",
         ),
         // OAuth: authorize in the browser, no manual token.
-        "GitHub" | "Vercel" | "Sentry" | "Notion" | "Linear" | "Stripe" | "Postman" | "Trello"
-        | "Airtable" | "Todoist" | "Apify" => (
+        "GitHub" | "Vercel" | "Sentry" | "Depot" | "Notion" | "Linear" | "Stripe" | "Postman"
+        | "Trello" | "Airtable" | "Todoist" | "Apify" => (
             "",
             "OAuth: click Authenticate when prompted; no manual token needed.",
         ),
@@ -280,6 +281,7 @@ pub fn curated() -> Vec<CatalogEntry> {
         http("Vercel", "Projects, deployments, and logs on Vercel.", "https://mcp.vercel.com", "https://vercel.com/docs/mcp/vercel-mcp"),
         cmd("Vercel (Full API)", "Toolport overlay: 333 Vercel endpoints including the writes the official MCP omits (env vars, domains/DNS, the deploy lifecycle).", "npx", &["-y", "toolport-mcp-servers@0.3.0", "vercel"], &["VERCEL_TOKEN"], "https://github.com/btsouth/toolport-mcp-servers"),
         http("Sentry", "Errors, issues, and releases from Sentry.", "https://mcp.sentry.dev/mcp", "https://docs.sentry.io"),
+        http("Depot", "Failed container builds, CI runs, and usage on Depot.", "https://mcp.depot.dev/mcp", "https://depot.dev/docs/mcp"),
         http("Cloudflare Docs", "Search Cloudflare's documentation.", "https://docs.mcp.cloudflare.com/mcp", "https://developers.cloudflare.com/agents/model-context-protocol/"),
         cmd("Cloudflare (Full API)", "Toolport overlay: 357 Cloudflare control-plane endpoints as named tools (DNS, email routing, zones, WAF, SSL, cache, R2, Access) for per-tool approval.", "npx", &["-y", "toolport-mcp-servers@0.3.0", "cloudflare"], &["CLOUDFLARE_API_TOKEN"], "https://github.com/btsouth/toolport-mcp-servers"),
         cmd("Clerk (Full API)", "Toolport overlay: 224 Clerk Backend API endpoints (users, orgs, sessions, invitations), vs the official 2-tool docs server.", "npx", &["-y", "toolport-mcp-servers@0.3.0", "clerk"], &["CLERK_SECRET_KEY"], "https://github.com/btsouth/toolport-mcp-servers"),
