@@ -148,9 +148,29 @@ fn shell_words(line: &str) -> Option<Vec<String>> {
     Some(words)
 }
 
+/// The header `api_key_env` fills from Vibe's environment and the variable it
+/// names, unless a header of that name is set outright, which wins in Vibe.
+/// `true` when that is a plain `Authorization: Bearer` token.
+fn api_key(auth: &Json) -> Option<(String, String, bool)> {
+    let text = |key: &str| auth.get(key).and_then(Json::as_str);
+    let var = text("api_key_env").filter(|var| !var.is_empty())?;
+    let header = text("api_key_header").unwrap_or("Authorization");
+    let set = auth
+        .get("headers")
+        .and_then(Json::as_object)
+        .is_some_and(|headers| headers.keys().any(|key| key.eq_ignore_ascii_case(header)));
+    if set {
+        return None;
+    }
+    let bearer = header.eq_ignore_ascii_case("authorization")
+        && text("api_key_format").unwrap_or("Bearer {token}") == "Bearer {token}";
+    Some((header.to_string(), var.to_string(), bearer))
+}
+
 /// The env vars a local server gets, or the headers a remote one sends: its
 /// `auth` table's `headers` (top-level `headers` in Vibe's older layout, which it
-/// still reads), plus the header `api_key_env` fills from Vibe's environment.
+/// still reads), plus the one `api_key_env` fills. A bearer token is listed by
+/// its variable, as Kimi Code's `bearerTokenEnvVar` is.
 fn env_keys(config: &Json) -> Vec<String> {
     let auth = config.get("auth").unwrap_or(config);
     let mut keys: Vec<String> = [config.get("env"), auth.get("headers")]
@@ -159,26 +179,17 @@ fn env_keys(config: &Json) -> Vec<String> {
         .filter_map(Json::as_object)
         .flat_map(|map| map.keys().cloned())
         .collect();
-    if auth
-        .get("api_key_env")
-        .and_then(Json::as_str)
-        .is_some_and(|name| !name.is_empty())
-    {
-        let header = auth
-            .get("api_key_header")
-            .and_then(Json::as_str)
-            .unwrap_or("Authorization");
-        if !keys.iter().any(|key| key.eq_ignore_ascii_case(header)) {
-            keys.push(header.to_string());
-        }
+    if let Some((header, var, bearer)) = api_key(auth) {
+        keys.push(if bearer { var } else { header });
     }
     keys.sort_unstable();
     keys.dedup();
     keys
 }
 
-/// Imports consume top-level headers. Leave OAuth and environment-backed
-/// authentication in Vibe unless a saved header already overrides the variable.
+/// Imports consume top-level headers. A bearer token `api_key_env` names
+/// becomes the server's bearer variable; OAuth and any other header from the
+/// environment stay in Vibe. Each refusal is that server's alone.
 pub(super) fn import_definition(mut definition: Json) -> Result<Json, String> {
     if definition
         .pointer("/auth/type")
@@ -188,26 +199,18 @@ pub(super) fn import_definition(mut definition: Json) -> Result<Json, String> {
             "Keep this server in Mistral Vibe. Toolport cannot import Vibe OAuth settings.".into(),
         );
     }
-    let auth = definition.get("auth").unwrap_or(&definition);
-    let headers = auth.get("headers");
-    if auth
-        .get("api_key_env")
-        .and_then(Json::as_str)
-        .is_some_and(|key| !key.is_empty())
-    {
-        let name = auth
-            .get("api_key_header")
-            .and_then(Json::as_str)
-            .unwrap_or("Authorization");
-        if !headers
-            .and_then(Json::as_object)
-            .is_some_and(|map| map.keys().any(|key| key.eq_ignore_ascii_case(name)))
-        {
+    let bearer = match api_key(definition.get("auth").unwrap_or(&definition)) {
+        None => None,
+        Some((_, var, true)) => Some(var),
+        Some((_, _, false)) => {
             return Err("Keep this server in Mistral Vibe. Toolport cannot import Vibe environment-backed headers.".into());
         }
-    }
+    };
     if let Some(headers) = definition.pointer("/auth/headers").cloned() {
         definition["headers"] = headers;
+    }
+    if let Some(var) = bearer {
+        definition["bearerTokenEnvVar"] = Json::String(var);
     }
     Ok(definition)
 }

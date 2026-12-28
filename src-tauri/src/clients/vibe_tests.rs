@@ -116,8 +116,8 @@ fn reads_the_documented_examples() {
     let http = find(&listed, "my_http_server");
     assert_eq!(http.transport, "http");
     assert_eq!(http.url.as_deref(), Some("http://localhost:8000"));
-    // The static header, and the one `api_key_env` fills.
-    assert_eq!(http.env_keys, ["Authorization", "X-Client"]);
+    // The static header, and the bearer token `api_key_env` names.
+    assert_eq!(http.env_keys, ["MY_API_KEY_ENV_VAR", "X-Client"]);
     assert_eq!(
         find(&listed, "my_streamable_server").env_keys,
         ["X-API-Key"]
@@ -225,7 +225,7 @@ fn connect_appends_one_table_and_disconnect_restores_the_bytes() {
     assert_eq!(find(&listed, "toolport").env_keys, ["TOOLPORT_CLIENT_ID"]);
     assert_eq!(
         find(&listed, "my_http_server").env_keys,
-        ["Authorization", "X-Client"]
+        ["MY_API_KEY_ENV_VAR", "X-Client"]
     );
     assert_eq!(without(&added, "toolport"), CONFIG);
 }
@@ -514,4 +514,15 @@ fn import_preserves_static_bearer_and_refuses_unrepresentable_auth() {
     assert!(custom.err().unwrap().contains("custom HTTP headers"));
     assert!(prepare("[mcp_servers.auth]\ntype = 'oauth'").is_err());
     assert!(prepare("api_key_env = 'KEY'\napi_key_header = 'X-API-Key'").is_err());
+    // A bearer token `api_key_env` names is imported as the bearer variable.
+    for auth in [
+        "[mcp_servers.auth]\ntype = 'static'\napi_key_env = 'VIBE_TOKEN'",
+        "api_key_env = 'VIBE_TOKEN'\napi_key_format = 'Bearer {token}'",
+    ] {
+        let bearer = prepare(auth).unwrap();
+        let rows: Vec<_> = bearer.entry.env.iter().map(|e| e.key.as_str()).collect();
+        assert_eq!(rows, ["VIBE_TOKEN"], "{auth}");
+    }
+    let other = prepare("[mcp_servers.auth]\ntype = 'static'\napi_key_env = 'KEY'\napi_key_format = 'Token {token}'");
+    assert!(other.err().unwrap().contains("environment-backed"));
 }

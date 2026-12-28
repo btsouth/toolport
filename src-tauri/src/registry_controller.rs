@@ -730,15 +730,18 @@ fn preview_client_imports_scoped(
                         server.source.as_deref() == Some(format!("imported:{}", client.id).as_str())
                     })
                     .ok_or("Missing import client")?;
-                let definition = clients::import_definition(client, &server.name)?;
+                // A server whose native settings can't be imported is refused
+                // on its own row, as preparation refuses it; the rest still list.
+                let definition = clients::import_definition(client, &server.name);
+                let reviewed = definition.as_ref().ok().and_then(Option::as_ref);
                 let key = if client_id.is_some() {
-                    scoped_import_key(&client.id, &server, &name, definition.as_ref())?
+                    scoped_import_key(&client.id, &server, &name, reviewed)?
                 } else {
                     import_review_key(&server, &name)
                 };
-                let prepared = match unknown {
-                    Some(reason) => Err(reason),
-                    None => crate::import_credentials::Import::prepare(
+                let prepared = match (unknown, definition) {
+                    (Some(reason), _) | (None, Err(reason)) => Err(reason),
+                    (None, Ok(definition)) => crate::import_credentials::Import::prepare(
                         server.clone(),
                         definition.as_ref(),
                     ),
@@ -4018,11 +4021,14 @@ pub(crate) fn preview_client_setup_for_profile(
         .iter()
         .filter(|s| !clients::detected_is_gateway(s))
         .map(|s| {
-            let definition = clients::import_definition(&client, &s.name)?;
-            let prepared = crate::import_credentials::Import::prepare(
-                server_from_detected(s, &client.id),
-                definition.as_ref(),
-            );
+            // Like preparation, a definition that can't be imported marks only its
+            // own server as staying in the client.
+            let prepared = clients::import_definition(&client, &s.name).and_then(|definition| {
+                crate::import_credentials::Import::prepare(
+                    server_from_detected(s, &client.id),
+                    definition.as_ref(),
+                )
+            });
             let updates = prepared
                 .as_ref()
                 .ok()
@@ -13173,6 +13179,89 @@ API_KEY = "synthetic-first-origin"
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.root);
         }
+    }
+
+    #[test]
+    fn mistral_vibe_previews_refuse_oauth_and_env_headers_one_server_at_a_time() {
+        let fixture = MoveFixture::new(&Registry::default());
+        let _home = clients::TestHome::set(&fixture.root);
+        let vibe = fixture.root.join("vibe");
+        std::fs::create_dir_all(&vibe).unwrap();
+        let _vibe_home = clients::EnvRestore::set("VIBE_HOME", &vibe);
+        // Vibe's documented `linear` and `my_streamable_server` examples, next to
+        // a local server and a bearer token read from Vibe's environment.
+        std::fs::write(
+            vibe.join("config.toml"),
+            r#"[[mcp_servers]]
+name = "fetch_server"
+transport = "stdio"
+command = "uvx"
+args = ["mcp-server-fetch"]
+
+[[mcp_servers]]
+name = "linear"
+transport = "streamable-http"
+url = "https://mcp.linear.app/mcp"
+
+[mcp_servers.auth]
+type = "oauth"
+scopes = []
+
+[[mcp_servers]]
+name = "my_streamable_server"
+transport = "streamable-http"
+url = "http://localhost:8001"
+
+[mcp_servers.auth]
+type = "static"
+api_key_env = "MY_API_KEY_ENV_VAR"
+api_key_header = "X-API-Key"
+api_key_format = "{token}"
+
+[[mcp_servers]]
+name = "bearer"
+transport = "http"
+url = "https://api.example.test/mcp"
+
+[mcp_servers.auth]
+type = "static"
+api_key_env = "VIBE_TOKEN"
+"#,
+        )
+        .unwrap();
+        type Row = (String, Option<String>, Vec<String>);
+        let check = |rows: Vec<Row>| {
+            let row = |name: &str| rows.iter().find(|row| row.0 == name).unwrap();
+            assert!(row("fetch_server").1.is_none());
+            let linear = row("linear").1.clone().unwrap();
+            assert!(linear.contains("OAuth"), "{linear}");
+            let streamable = row("my_streamable_server").1.clone().unwrap();
+            assert!(streamable.contains("environment-backed"), "{streamable}");
+            let bearer = row("bearer");
+            assert!(bearer.1.is_none(), "{:?}", bearer.1);
+            assert_eq!(bearer.2, ["VIBE_TOKEN"]);
+        };
+        let keys = |credentials: Vec<CredentialReview>| {
+            credentials.into_iter().map(|c| c.key).collect::<Vec<_>>()
+        };
+        let imports = preview_client_imports_for("mistral-vibe").unwrap();
+        check(
+            imports
+                .into_iter()
+                .map(|item| (item.name, item.unsupported, keys(item.credentials)))
+                .collect(),
+        );
+        // The list of every client's servers opens too.
+        let all = preview_client_imports().unwrap();
+        assert!(all.iter().any(|item| item.name == "linear"));
+        let review = preview_client_setup("mistral-vibe").unwrap();
+        check(
+            review
+                .items
+                .into_iter()
+                .map(|item| (item.name, item.unsupported, keys(item.credentials)))
+                .collect(),
+        );
     }
 
     #[test]

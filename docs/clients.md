@@ -257,7 +257,16 @@ has no SSE transport, so an SSE server is not written to its config. Vibe also
 refuses a config with two servers of one name: you can connect the gateway
 while those tables stay intact, but resolve the name before moving or replacing
 that server. Tables in the `[mcp_servers.<name>]` form and inline lists
-(`mcp_servers = [{ ... }]`) are left untouched.
+(`mcp_servers = [{ ... }]`) are left untouched. Vibe reads every character in a
+name other than a letter, digit, `_` or `-` as `_` and trims `_` and `-` from
+the ends, so Toolport also refuses a change that leaves two names Vibe would
+read as one, such as `my server` and `my_server`.
+
+Import reads the headers in a server's static `auth` table. A token that
+`api_key_env` names for `Authorization: Bearer` becomes that server's bearer
+token variable in Toolport. Servers that sign in with OAuth, send other headers,
+or fill another header from the environment stay in Vibe; the import and
+Connect reviews mark each one and list the rest as usual.
 
 ### Codewhale setup
 
