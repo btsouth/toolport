@@ -65,7 +65,7 @@ pub(super) fn servers(text: &str) -> Result<Vec<McpServer>, String> {
 
 /// The program and its arguments. Vibe takes `command` as a list, or as a string
 /// it splits like a shell; `args` follow either way.
-fn argv(config: &Json) -> (Option<String>, Vec<String>) {
+pub(super) fn argv(config: &Json) -> (Option<String>, Vec<String>) {
     let mut words = match config.get("command") {
         Some(Json::String(command)) => split_command(command),
         Some(list @ Json::Array(_)) => reasonix::strings(Some(list)),
@@ -177,6 +177,66 @@ fn env_keys(config: &Json) -> Vec<String> {
     keys
 }
 
+/// Imports consume top-level headers. Leave OAuth and environment-backed
+/// authentication in Vibe unless a saved header already overrides the variable.
+pub(super) fn import_definition(mut definition: Json) -> Result<Json, String> {
+    if definition
+        .pointer("/auth/type")
+        .is_some_and(|kind| kind != "static")
+    {
+        return Err(
+            "Keep this server in Mistral Vibe. Toolport cannot import Vibe OAuth settings.".into(),
+        );
+    }
+    let auth = definition.get("auth").unwrap_or(&definition);
+    let headers = auth.get("headers");
+    if auth
+        .get("api_key_env")
+        .and_then(Json::as_str)
+        .is_some_and(|key| !key.is_empty())
+    {
+        let name = auth
+            .get("api_key_header")
+            .and_then(Json::as_str)
+            .unwrap_or("Authorization");
+        if !headers
+            .and_then(Json::as_object)
+            .is_some_and(|map| map.keys().any(|key| key.eq_ignore_ascii_case(name)))
+        {
+            return Err("Keep this server in Mistral Vibe. Toolport cannot import Vibe environment-backed headers.".into());
+        }
+    }
+    if let Some(headers) = definition.pointer("/auth/headers").cloned() {
+        definition["headers"] = headers;
+    }
+    Ok(definition)
+}
+
+/// Vibe's normalize_mcp_server_name replaces each non-identifier character,
+/// trims separators and keeps the first 256 characters. Keep the original
+/// spelling on disk, but reject names Vibe would consider identical.
+fn checked(text: String) -> Result<String, String> {
+    let mut seen = std::collections::HashSet::new();
+    for name in reasonix::entries_in(&MCP_SERVERS, &text)?.keys() {
+        let clean: String = name
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let mut normalized = clean.trim_matches(['_', '-']).to_owned();
+        normalized.truncate(256);
+        if normalized.is_empty() || !seen.insert(normalized) {
+            return Err(format!("Mistral Vibe needs distinct, non-empty MCP server names after normalization; {UNTOUCHED}."));
+        }
+    }
+    Ok(text)
+}
+
 /// A Toolport server as a Vibe table's fields (without `name`).
 pub(super) fn config_of(entry: &ServerEntry) -> Result<Json, String> {
     // Vibe turns every other character into `_` and refuses a name left empty,
@@ -244,7 +304,7 @@ pub(super) fn sync(
     desired: &serde_json::Map<String, Json>,
     raw: &BTreeMap<String, String>,
 ) -> Result<String, String> {
-    reasonix::sync_in(&MCP_SERVERS, text, desired, raw)
+    reasonix::sync_in(&MCP_SERVERS, text, desired, raw).and_then(checked)
 }
 
 /// Each server's table as a small document, for the move record.
@@ -259,7 +319,7 @@ pub(super) fn definition(raw: &str) -> Result<Json, String> {
 
 /// Put recorded tables back into the file. Names already there stay as they are.
 pub(super) fn append_raw(text: Option<&str>, entries: &[String]) -> Result<String, String> {
-    reasonix::append_raw_in(&MCP_SERVERS, text, entries)
+    reasonix::append_raw_in(&MCP_SERVERS, text, entries).and_then(checked)
 }
 
 #[cfg(test)]

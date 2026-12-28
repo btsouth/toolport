@@ -310,13 +310,13 @@ const ORDER: [&str; 7] = ["type", "command", "args", "env", "url", "headers", "l
 fn new_table(spec: &Tables, name: &str, config: &Json) -> Result<Table, String> {
     let mut table = Table::new();
     table.insert("name", Item::Value(Value::from(name)));
-    fill(spec, &mut table, config)?;
+    fill(spec, &mut table, config, true)?;
     Ok(table)
 }
 
 /// Set `table`'s fields to `config`, keeping the place and comments of keys that
-/// stay. `name` is never touched.
-fn fill(spec: &Tables, table: &mut Table, config: &Json) -> Result<(), String> {
+/// stay. Preserve the server name, but treat nested `name` like any other key.
+fn fill(spec: &Tables, table: &mut Table, config: &Json, server: bool) -> Result<(), String> {
     let client = spec.client;
     let map = config.as_object().ok_or_else(|| {
         format!(
@@ -328,7 +328,7 @@ fn fill(spec: &Tables, table: &mut Table, config: &Json) -> Result<(), String> {
     let stale: Vec<String> = table
         .iter()
         .map(|(key, _)| key.to_string())
-        .filter(|key| key != "name" && !map.contains_key(key))
+        .filter(|key| (!server || key != "name") && !map.contains_key(key))
         .collect();
     for key in stale {
         table.remove(&key);
@@ -341,20 +341,27 @@ fn fill(spec: &Tables, table: &mut Table, config: &Json) -> Result<(), String> {
             .unwrap_or(spec.order.len())
     });
     for key in keys {
-        if key == "name" {
+        if server && key == "name" {
             continue;
         }
         let value = &map[key];
         let current = table.get(key).map(|item| {
             let mut one = Table::new();
             one.insert(key, item.clone());
-            config_json(&one).get(key).cloned()
+            to_json(&one).get(key).cloned()
         });
         if current.flatten().as_ref() == Some(value) {
             continue;
         }
-        let item = edit_value(value)
+        if let (Some(Item::Table(child)), Json::Object(_)) = (table.get_mut(key), value) {
+            fill(spec, child, value, false)?;
+            continue;
+        }
+        let mut item = edit_value(value)
             .ok_or_else(|| format!("{client} can't store a null '{key}'; {}.", spec.untouched()))?;
+        if let Some(old) = table.get(key).and_then(Item::as_value) {
+            *item.decor_mut() = old.decor().clone();
+        }
         table.insert(key, Item::Value(item));
     }
     Ok(())
@@ -425,7 +432,7 @@ pub(super) fn sync_in(
             Some(want) => {
                 seen.insert(name.clone());
                 if !duplicates.contains(&name) && config_json(table) != *want {
-                    fill(spec, table, want)?;
+                    fill(spec, table, want, true)?;
                 }
             }
             None => drop.push(i),

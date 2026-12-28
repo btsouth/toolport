@@ -403,3 +403,115 @@ fn crlf_configs_keep_their_line_endings() {
         text.replace("'devstral'", "'other'")
     );
 }
+
+#[test]
+fn changing_child_tables_preserves_boundary_comments_and_updates_name() {
+    let text = r#"[[mcp_servers]]
+name = "local"
+transport = "stdio"
+command = "run"
+# settings
+[mcp_servers.env] # keep this
+name = "old" # changed value
+stable = "yes" # leave alone
+"#;
+    let mut want = desired(text);
+    want["local"]["env"]["name"] = "new".into();
+    let out = sync(Some(text), &want, &Default::default()).unwrap();
+    assert!(
+        out.contains("# settings\n[mcp_servers.env] # keep this"),
+        "{out}"
+    );
+    assert!(out.contains("# changed value"));
+    assert!(out.contains("stable = \"yes\" # leave alone"));
+    assert_eq!(desired(&out), want);
+    want["local"]["env"].as_object_mut().unwrap().remove("name");
+    let edited = out.replace("# keep this", "# edited");
+    let out = sync(Some(&edited), &want, &Default::default()).unwrap();
+    assert_eq!(desired(&out), want);
+    assert!(out.contains("[mcp_servers.env] # edited"));
+}
+
+#[test]
+fn normalized_name_collisions_block_sync_and_restore() {
+    let gateway = with("", &stdio("toolport"));
+    let other = with("", &stdio("toolport-"));
+    let raw = raw_entries(&other).unwrap().remove(0).1;
+    assert!(append_raw(Some(&gateway), &[raw]).is_err());
+    for (a, b) in [("toolport", "toolport-"), ("a b", "a_b"), ("-foo", "foo_")] {
+        let mut want = desired(&with("", &stdio(a)));
+        want.insert(b.into(), config_of(&stdio(b)).unwrap());
+        assert!(sync(None, &want, &Default::default()).is_err());
+    }
+    let prefix = "x".repeat(256);
+    let mut want = desired(&with("", &stdio(&prefix)));
+    want.insert(format!("{prefix}y"), config_of(&stdio("other")).unwrap());
+    assert!(sync(None, &want, &Default::default()).is_err());
+}
+
+#[test]
+fn connecting_does_not_write_a_normalized_name_collision() {
+    use super::super::{edit_synced_gateway, paths_tests, Format};
+    let fixture = paths_tests::Fixture::new("vibe-collision");
+    let path = fixture.home.join("config.toml");
+    let text = "[[mcp_servers]]\nname = 'toolport-'\ntransport = 'stdio'\ncommand = 'other'\n";
+    std::fs::write(&path, text).unwrap();
+    let result = edit_synced_gateway(Format::TomlVibeMcpServers, &path, Some(&stdio("toolport")));
+    assert!(result.unwrap_err().contains("normalization"));
+    assert_eq!(std::fs::read_to_string(path).unwrap(), text);
+}
+
+#[test]
+fn renamed_gateway_is_neither_moved_nor_duplicated_on_reconnect() {
+    use super::super::{edit_synced_gateway, moved, mutation, Format};
+    let fixture = super::super::paths_tests::Fixture::new("vibe-renamed");
+    let dir = fixture.home.join(".vibe");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("config.toml");
+    let format = Format::TomlVibeMcpServers;
+    let entry = stdio("toolport");
+    std::fs::write(&path, with("", &stdio("my-toolport"))).unwrap();
+    let moved = moved::definition(format, &path, "my-toolport").unwrap();
+    mutation::without_receipt(|| {
+        mutation::run("mistral-vibe", &path, format, || {
+            edit_synced_gateway(format, &path, Some(&entry))
+        })
+    })
+    .unwrap();
+    let result = std::fs::read_to_string(&path).unwrap();
+    std::fs::remove_file(path).unwrap();
+    assert_eq!(desired(&result).len(), 1, "{result}");
+    assert!(desired(&result).contains_key("toolport"));
+    assert!(moved.is_none());
+}
+
+#[test]
+fn import_preserves_static_bearer_and_refuses_unrepresentable_auth() {
+    use super::super::{detect_client, import_definition, paths_tests};
+    let fixture = paths_tests::Fixture::new("vibe-import");
+    let dir = fixture.home.join(".vibe");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("config.toml");
+    let prepare = |auth: &str| {
+        std::fs::write(&path, format!("[[mcp_servers]]\nname = 'remote'\ntransport = 'http'\nurl = 'https://example.test/mcp'\n{auth}\n")).unwrap();
+        let client = detect_client("mistral-vibe").unwrap();
+        let definition = import_definition(&client, "remote")?;
+        crate::import_credentials::Import::prepare(
+            crate::registry_controller::server_from_detected(&client.servers[0], "mistral-vibe"),
+            definition.as_ref(),
+        )
+    };
+    let saved = prepare(
+        "[mcp_servers.auth]\ntype = 'static'\nheaders = { Authorization = 'Bearer sample' }",
+    )
+    .unwrap();
+    assert_eq!(saved.value(crate::secrets::HTTP_AUTH_KEY), Some("sample"));
+    let legacy = prepare("headers = { Authorization = 'Bearer legacy' }").unwrap();
+    assert_eq!(legacy.value(crate::secrets::HTTP_AUTH_KEY), Some("legacy"));
+    let explicit = prepare("[mcp_servers.auth]\ntype = 'static'\napi_key_env = 'KEY'\nheaders = { authorization = 'Bearer saved' }").unwrap();
+    assert_eq!(explicit.value(crate::secrets::HTTP_AUTH_KEY), Some("saved"));
+    let custom = prepare("[mcp_servers.auth]\ntype = 'static'\nheaders = { X-API-Key = 'sample' }");
+    assert!(custom.err().unwrap().contains("custom HTTP headers"));
+    assert!(prepare("[mcp_servers.auth]\ntype = 'oauth'").is_err());
+    assert!(prepare("api_key_env = 'KEY'\napi_key_header = 'X-API-Key'").is_err());
+}

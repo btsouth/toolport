@@ -6400,6 +6400,9 @@ pub(crate) fn import_definition(
             .map(|definition| picoclaw::normalized_server(name, &definition))
             .transpose();
     }
+    if matches!(def.format, Format::TomlVibeMcpServers) {
+        return definition.map(vibe::import_definition).transpose();
+    }
     Ok(definition.map(lift_request_init_headers))
 }
 
@@ -9583,9 +9586,7 @@ fn edit_synced_gateway(
         .then(|| read_config_file(path))
         .transpose()?;
     let mut desired = kind.servers_map(original.as_deref().unwrap_or(""))?;
-    desired.retain(|name, config| {
-        !gateway_edit_matches(name, config.get("command").and_then(|value| value.as_str()))
-    });
+    desired.retain(|name, config| !gateway_edit_matches(name, kind.command(config).as_deref()));
     if let Some(entry) = entry {
         desired.insert(GATEWAY_ENTRY_NAME.into(), kind.config_of(entry)?);
     }

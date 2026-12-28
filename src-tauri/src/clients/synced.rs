@@ -38,6 +38,15 @@ impl Synced {
         }
     }
 
+    /// Match the executable seen during discovery, including Vibe's argv form.
+    pub(super) fn command(self, config: &Json) -> Option<String> {
+        if self == Self::Vibe {
+            vibe::argv(config).0
+        } else {
+            config.get("command")?.as_str().map(str::to_owned)
+        }
+    }
+
     pub(super) fn normalized(self, text: &str) -> Result<Json, String> {
         match self {
             Synced::Dsh => dsh::normalized(text),
