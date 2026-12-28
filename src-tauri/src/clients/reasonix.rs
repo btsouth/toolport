@@ -177,6 +177,23 @@ pub(super) fn normalized_in(spec: &Tables, text: &str) -> Result<Json, String> {
     Ok(Json::Object(root))
 }
 
+/// Keep repeated names visible to clients that reject duplicate tables.
+pub(super) fn table_name_counts(
+    spec: &Tables,
+    text: &str,
+) -> Result<std::collections::BTreeMap<String, usize>, String> {
+    let doc = document(text)?;
+    let mut counts = std::collections::BTreeMap::new();
+    for name in server_tables(spec, &doc)?
+        .into_iter()
+        .flat_map(ArrayOfTables::iter)
+        .filter_map(name_of)
+    {
+        *counts.entry(name.to_owned()).or_default() += 1;
+    }
+    Ok(counts)
+}
+
 /// The file's servers, name -> fields.
 pub(super) fn entries_in(
     spec: &Tables,

@@ -218,9 +218,22 @@ pub(super) fn import_definition(mut definition: Json) -> Result<Json, String> {
 /// Vibe's normalize_mcp_server_name replaces each non-identifier character,
 /// trims separators and keeps the first 256 characters. Keep the original
 /// spelling on disk, but reject names Vibe would consider identical.
-fn checked(text: String) -> Result<String, String> {
+fn checked(before: Option<&str>, text: String) -> Result<String, String> {
+    // Unrelated edits preserve existing duplicate tables. A restore must not
+    // introduce any more, even when one raw record contains several tables.
+    let counts = reasonix::table_name_counts(&MCP_SERVERS, &text)?;
+    if counts.values().any(|&count| count > 1) {
+        let previous = reasonix::table_name_counts(&MCP_SERVERS, before.unwrap_or(""))?;
+        for (name, &count) in &counts {
+            if count > 1 && count > previous.get(name).copied().unwrap_or(0) {
+                return Err(format!(
+                    "Mistral Vibe needs distinct MCP server names; {UNTOUCHED}."
+                ));
+            }
+        }
+    }
     let mut seen = std::collections::HashSet::new();
-    for name in reasonix::entries_in(&MCP_SERVERS, &text)?.keys() {
+    for name in counts.keys() {
         let clean: String = name
             .chars()
             .map(|c| {
@@ -307,7 +320,7 @@ pub(super) fn sync(
     desired: &serde_json::Map<String, Json>,
     raw: &BTreeMap<String, String>,
 ) -> Result<String, String> {
-    reasonix::sync_in(&MCP_SERVERS, text, desired, raw).and_then(checked)
+    reasonix::sync_in(&MCP_SERVERS, text, desired, raw).and_then(|out| checked(text, out))
 }
 
 /// Each server's table as a small document, for the move record.
@@ -322,7 +335,7 @@ pub(super) fn definition(raw: &str) -> Result<Json, String> {
 
 /// Put recorded tables back into the file. Names already there stay as they are.
 pub(super) fn append_raw(text: Option<&str>, entries: &[String]) -> Result<String, String> {
-    reasonix::append_raw_in(&MCP_SERVERS, text, entries).and_then(checked)
+    reasonix::append_raw_in(&MCP_SERVERS, text, entries).and_then(|out| checked(text, out))
 }
 
 #[cfg(test)]

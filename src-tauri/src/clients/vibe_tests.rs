@@ -433,6 +433,20 @@ stable = "yes" # leave alone
 }
 
 #[test]
+fn restore_rejects_identical_names_in_one_record() {
+    let server = with("", &stdio("toolport"));
+    let records = raw_entries(&server.repeat(2)).unwrap();
+    assert_eq!(records.len(), 1);
+    let recorded = records
+        .iter()
+        .map(|(name, raw, _)| (name.clone(), raw.clone()))
+        .collect();
+    assert!(sync(None, &desired(&server), &recorded).is_err());
+    let error = append_raw(None, &texts(&records)).unwrap_err();
+    assert!(error.contains("distinct"), "{error}");
+}
+
+#[test]
 fn normalized_name_collisions_block_sync_and_restore() {
     let gateway = with("", &stdio("toolport"));
     let other = with("", &stdio("toolport-"));
