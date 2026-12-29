@@ -39,7 +39,6 @@ const NAME_LOGO: [RegExp, string][] = [
   [/\bn8n\b/i, "n8n"],
   [/^git\b/i, "git"],
   [/^depot\b/i, "depot"],
-  [/^mint\b/i, "mint"],
   [/apify/i, "apify"],
   [/browserbase/i, "browserbase"],
   [/composio/i, "composio"],
@@ -60,6 +59,7 @@ const NAME_LOGO: [RegExp, string][] = [
   [/^fetch\b/i, "fetch"],
   [/^filesystem\b/i, "filesystem"],
   [/^memory\b/i, "memory"],
+  [/^mint\b/i, "mint"],
   [/^sequential thinking\b/i, "sequentialthinking"],
   [/^time\b/i, "time"],
 ];
