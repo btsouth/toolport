@@ -1314,7 +1314,10 @@ fn apply_inner(
             }
             atomic_write(path, &doc.to_string())?;
         }
-        Format::YamlDshPatch | Format::TomlReasonixPlugins | Format::JsonCodewhaleServers => {
+        Format::YamlDshPatch
+        | Format::TomlReasonixPlugins
+        | Format::TomlVibeMcpServers
+        | Format::JsonCodewhaleServers => {
             let kind = super::synced::Synced::of(format).expect("synced format");
             let desired = latest
                 .get(key)
@@ -1866,6 +1869,7 @@ mod tests {
             (Format::YamlMcpServersList, "# annotation\r\nname: Example\r\nversion: 1.0.0\r\nschema: v1\r\nmcpServers:\r\n  - name: native\r\n    command: native\r\n    args: []"),
             (Format::JsonCodewhaleServers, "{\r\n  \"timeouts\": {\"connect_timeout\": 30},\r\n  \"mcpServers\": {\"native\": {\"command\": \"native\", \"args\": []}}\r\n}"),
             (Format::TomlReasonixPlugins, "# annotation\r\ndefault_model = 'deepseek-flash'\r\n[[plugins]]\r\nname = 'native'\r\ncommand = 'native' # keep\r\nargs = [ ]"),
+            (Format::TomlVibeMcpServers, "# annotation\r\nactive_model = 'devstral'\r\n[[mcp_servers]]\r\nname = 'native'\r\ntransport = 'stdio'\r\ncommand = 'native' # keep\r\nargs = [ ]"),
             (Format::YamlDshPatch, "# annotation\r\n- id: llm-pi-ai\r\n  config: {theme: dark}\r\n- insert:\r\n    - id: mcp-native\r\n      name: '@deepseek-ai/dsh-mcp-client'\r\n      config:\r\n        serverName: native\r\n        transport: stdio\r\n        command: native # keep\r\n        args: []"),
         ]
     }

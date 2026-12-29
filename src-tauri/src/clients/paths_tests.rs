@@ -131,6 +131,9 @@ const CLIENT_PATHS: &[(&str, &str, Expect)] = &[
         Platform::Windows => roaming(h, p).join("reasonix").join("config.toml"),
         _ => h.join(".reasonix/config.toml"),
     }),
+    ("mistral-vibe", "TomlVibeMcpServers", |h, _| {
+        h.join(".vibe/config.toml")
+    }),
     ("codewhale", "JsonCodewhaleServers", |h, _| {
         h.join(".codewhale/mcp.json")
     }),

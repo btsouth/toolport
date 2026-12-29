@@ -6,6 +6,10 @@ Entries before the rename below shipped under the project's former name, Conduit
 
 ## [Unreleased]
 
+### Added
+
+- **Mistral Vibe**, including `VIBE_HOME` (#1486).
+
 ## [2.5.0] - 2026-12-25
 
 Toolport 2.5.0 connects nine more AI clients, adds a `toolport status` command,

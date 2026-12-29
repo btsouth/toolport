@@ -130,7 +130,10 @@ fn container(format: Format) -> Container {
         Format::YamlExtensions => Container::YamlMap("extensions"),
         Format::YamlMcpServers => Container::YamlMap("mcp_servers"),
         Format::YamlMcpServersList => Container::YamlList("mcpServers"),
-        Format::YamlDshPatch | Format::TomlReasonixPlugins | Format::JsonCodewhaleServers => {
+        Format::YamlDshPatch
+        | Format::TomlReasonixPlugins
+        | Format::TomlVibeMcpServers
+        | Format::JsonCodewhaleServers => {
             Container::Synced(synced::Synced::of(format).expect("synced format"))
         }
     }
@@ -1151,8 +1154,8 @@ fn extract(format: Format, text: &str) -> Result<Vec<Moved>, String> {
         }
         Container::Synced(kind) => {
             for (name, raw, config) in kind.raw_entries(text)? {
-                let command = config.get("command").and_then(|value| value.as_str());
-                if !gateway_identity_matches(&name, &name, command) {
+                let command = kind.command(&config);
+                if !gateway_identity_matches(&name, &name, command.as_deref()) {
                     out.push(Moved {
                         name,
                         raw: Raw::Native { text: raw },
