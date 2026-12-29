@@ -213,10 +213,11 @@ fn server_logo_key(name: &str) -> Option<&'static str> {
     // and would otherwise wear the Git logo. `github` is matched above, by name.
     .or_else(|| name_has_word(&name, "git").then_some("git"))
     .or_else(|| name_has_word(&name, "exa").then_some("exa"))
-    // The reference servers have no brand. Match them only as the leading word,
-    // so a "Team memory" or "Showtime" server keeps its transport badge.
+    // These names are ordinary words. Match them only as the leading word, so a
+    // "Team memory" or "Home Depot" server keeps its transport badge.
     .or_else(|| {
         [
+            ("depot", "depot"),
             ("fetch", "fetch"),
             ("filesystem", "filesystem"),
             ("memory", "memory"),
@@ -283,6 +284,7 @@ pub(super) fn server_logo(name: &str, transport: &str) -> gtk::Image {
         Some("context7") => Some(include_bytes!("../../icons/server-logos/context7.png")),
         Some("dataforseo") => Some(include_bytes!("../../icons/server-logos/dataforseo.png")),
         Some("deepwiki") => Some(include_bytes!("../../icons/server-logos/deepwiki.png")),
+        Some("depot") => Some(include_bytes!("../../icons/server-logos/depot.png")),
         Some("exa") => Some(include_bytes!("../../icons/server-logos/exa.png")),
         Some("fetch") => Some(include_bytes!("../../icons/server-logos/fetch.png")),
         Some("filesystem") => Some(include_bytes!("../../icons/server-logos/filesystem.png")),
@@ -396,6 +398,8 @@ mod tests {
         );
         assert_eq!(server_logo_key("Showtime"), None);
         assert_eq!(server_logo_key("Team memory"), None);
+        assert_eq!(server_logo_key("Depot"), Some("depot"));
+        assert_eq!(server_logo_key("Home Depot"), None);
         assert_eq!(server_logo_key("Exa Search"), Some("exa"));
         assert_eq!(server_logo_key("Hexagon"), None);
     }

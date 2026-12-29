@@ -38,6 +38,7 @@ const NAME_LOGO: [RegExp, string][] = [
   [/resend/i, "resend"],
   [/\bn8n\b/i, "n8n"],
   [/^git\b/i, "git"],
+  [/^depot\b/i, "depot"],
   [/apify/i, "apify"],
   [/browserbase/i, "browserbase"],
   [/composio/i, "composio"],
