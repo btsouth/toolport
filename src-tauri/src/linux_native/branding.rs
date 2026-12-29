@@ -221,6 +221,7 @@ fn server_logo_key(name: &str) -> Option<&'static str> {
             ("fetch", "fetch"),
             ("filesystem", "filesystem"),
             ("memory", "memory"),
+            ("mint", "mint"),
             ("sequential thinking", "sequentialthinking"),
             ("time", "time"),
         ]
@@ -290,6 +291,7 @@ pub(super) fn server_logo(name: &str, transport: &str) -> gtk::Image {
         Some("filesystem") => Some(include_bytes!("../../icons/server-logos/filesystem.png")),
         Some("firecrawl") => Some(include_bytes!("../../icons/server-logos/firecrawl.png")),
         Some("keenable") => Some(include_bytes!("../../icons/server-logos/keenable.png")),
+        Some("mint") => Some(include_bytes!("../../icons/server-logos/mint.png")),
         Some("langfuse") => Some(include_bytes!("../../icons/server-logos/langfuse.png")),
         Some("linode") => Some(include_bytes!("../../icons/server-logos/linode.png")),
         Some("memory") => Some(include_bytes!("../../icons/server-logos/memory.png")),
@@ -400,6 +402,9 @@ mod tests {
         assert_eq!(server_logo_key("Team memory"), None);
         assert_eq!(server_logo_key("Depot"), Some("depot"));
         assert_eq!(server_logo_key("Home Depot"), None);
+        assert_eq!(server_logo_key("Mint"), Some("mint"));
+        assert_eq!(server_logo_key("Mintlify"), None);
+        assert_eq!(server_logo_key("Peppermint"), None);
         assert_eq!(server_logo_key("Exa Search"), Some("exa"));
         assert_eq!(server_logo_key("Hexagon"), None);
     }

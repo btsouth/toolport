@@ -81,7 +81,7 @@ fn category_for(name: &str) -> &'static str {
         | "DataForSEO" => "Search & knowledge",
         "Firecrawl" | "Apify" | "Browserbase" => "Web & automation",
         "Stripe" | "Stripe (Full API)" | "Notion" | "Composio" | "Linear" | "Atlassian"
-        | "Airtable" | "Todoist" | "Resend" | "Figma" | "Postiz" | "Twilio" | "n8n"
+        | "Airtable" | "Todoist" | "Resend" | "Figma" | "Mint" | "Postiz" | "Twilio" | "n8n"
         | "Langfuse" | "Postman" | "Trello" | "agent-inception" => "Apps & productivity",
         "Filesystem"
         | "Fetch"
@@ -199,7 +199,7 @@ fn credentials_for(name: &str) -> Option<(&'static str, &'static str)> {
             "OAuth: click Authenticate when prompted; no manual token needed.",
         ),
         // No auth at all.
-        "Fetch" | "Context7" | "Microsoft Learn" => ("", "No credential needed."),
+        "Fetch" | "Context7" | "Microsoft Learn" | "Mint" => ("", "No credential needed."),
         _ => return None,
     })
 }
@@ -325,6 +325,7 @@ pub fn curated() -> Vec<CatalogEntry> {
         cmd("Browserbase", "Cloud headless browsers agents can drive.", "npx", &["-y", "@browserbasehq/mcp@3.0.0"], &["BROWSERBASE_API_KEY", "BROWSERBASE_PROJECT_ID", "GEMINI_API_KEY"], "https://github.com/browserbase/mcp-server-browserbase"),
         // --- Email & comms already above; Design ---
         cmd("Figma", "Turn Figma designs into code (Framelink).", "npx", &["-y", "figma-developer-mcp@0.13.2", "--stdio"], &["FIGMA_API_KEY"], "https://github.com/GLips/Figma-Context-MCP"),
+        http("Mint", "Search 700+ free CC0 3D models and fetch direct GLB download links (read-only, no account needed).", "https://mcp.mint.gg/mcp/library", "https://docs.mint.gg/integrations/mcp"),
         // --- Email ---
         cmd("Resend", "Send transactional email through Resend.", "npx", &["-y", "resend-mcp@2.27.1"], &["RESEND_API_KEY"], "https://resend.com/docs"),
         // --- Self-hosted or per-world endpoint (user supplies URL) ---

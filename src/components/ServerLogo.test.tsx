@@ -7,6 +7,8 @@ describe("serverLogoKey", () => {
     expect(serverLogoKey("agent-qa")).toBe("agent-qa");
     expect(serverLogoKey("Depot")).toBe("depot");
     expect(serverLogoKey("Home Depot")).toBeNull();
+    expect(serverLogoKey("Mint")).toBe("mint");
+    expect(serverLogoKey("Mintlify")).toBeNull();
     expect(serverLogoKey("Stripe (Full API)")).toBe("stripe");
     expect(serverLogoKey("Cloudflare Docs")).toBe("cloudflare");
     expect(serverLogoKey("Linear")).toBe("linear");
