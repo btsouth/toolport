@@ -10,6 +10,12 @@ Entries before the rename below shipped under the project's former name, Conduit
 
 - **Mistral Vibe**, including `VIBE_HOME` (#1486).
 
+### Fixed
+
+- `toolport usage` prices Opus 5.6 and Sonnet 5.6 at their own rates instead of
+  those of Opus 5 and Sonnet 5, and cache reads on Fable 5.1 and Mythos 5.1 at
+  $0.25 per million tokens instead of $1.
+
 ## [2.5.0] - 2026-12-25
 
 Toolport 2.5.0 connects nine more AI clients, adds a `toolport status` command,

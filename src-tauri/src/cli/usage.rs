@@ -25,8 +25,9 @@ use serde_json::value::RawValue;
 use super::format::{self, Align, Severity, Style};
 use super::{Args, CliError, Ctx, EXIT_OK};
 
-/// Bump when [`FileSummary`] or the parsers change meaning, so old cache entries are ignored.
-const CACHE_VERSION: u32 = 7;
+/// Bump when [`FileSummary`], the parsers or the prices in [`price`] change meaning, so old
+/// cache entries are ignored. Entries hold costs already worked out for the rolling windows.
+const CACHE_VERSION: u32 = 8;
 /// A session with this many calls to one MCP server is a burst: a Code Mode candidate.
 pub const BURST_CALLS: u64 = 9;
 /// An image that stays in context this many turns is lingering.
@@ -3671,17 +3672,18 @@ pub fn read_audit(path: &Path, since_ms: u64) -> AuditStats {
 // ---------------------------------------------------------------------------------------------
 
 /// List prices in dollars per million tokens: input, output, cache read. Cache writes bill at
-/// 1.25x input (5 minute) and 2x input (1 hour). Anthropic first-party rates as of 2026-11;
+/// 1.25x input (5 minute) and 2x input (1 hour). Anthropic first-party rates as of 2026-12;
 /// other providers have no table here and show tokens only.
 pub fn price(model: &str) -> Option<(f64, f64, f64)> {
     let m = model.to_ascii_lowercase();
     let table: &[(&str, (f64, f64, f64))] = &[
         ("fable-5-2", (8.0, 40.0, 0.20)),
         ("mythos-5-2", (8.0, 40.0, 0.20)),
-        ("fable-5-1", (10.0, 50.0, 1.0)),
-        ("mythos-5-1", (10.0, 50.0, 1.0)),
+        ("fable-5-1", (10.0, 50.0, 0.25)),
+        ("mythos-5-1", (10.0, 50.0, 0.25)),
         ("fable-5", (10.0, 50.0, 1.0)),
         ("mythos-5", (10.0, 50.0, 1.0)),
+        ("opus-5-6", (4.0, 20.0, 0.20)),
         ("opus-5-5", (4.0, 20.0, 0.20)),
         ("opus-5", (5.0, 25.0, 0.50)),
         ("opus-4-8", (5.0, 25.0, 0.50)),
@@ -3689,6 +3691,7 @@ pub fn price(model: &str) -> Option<(f64, f64, f64)> {
         ("opus-4-6", (5.0, 25.0, 0.50)),
         ("opus-4-5", (5.0, 25.0, 0.50)),
         ("opus-4", (15.0, 75.0, 1.50)),
+        ("sonnet-5-6", (2.0, 10.0, 0.10)),
         ("sonnet-5-5", (2.0, 10.0, 0.10)),
         ("sonnet-5", (2.0, 10.0, 0.20)),
         ("sonnet-4", (3.0, 15.0, 0.30)),
@@ -5322,7 +5325,12 @@ mod tests {
 
     #[test]
     fn prices_cover_current_claude_models_only() {
+        assert_eq!(price("claude-opus-5-6"), Some((4.0, 20.0, 0.20)));
         assert_eq!(price("claude-opus-5-5"), Some((4.0, 20.0, 0.20)));
+        assert_eq!(price("claude-opus-5"), Some((5.0, 25.0, 0.50)));
+        assert_eq!(price("claude-sonnet-5-6"), Some((2.0, 10.0, 0.10)));
+        assert_eq!(price("claude-fable-5-1"), Some((10.0, 50.0, 0.25)));
+        assert_eq!(price("claude-mythos-5-1"), Some((10.0, 50.0, 0.25)));
         assert_eq!(price("claude-opus-4-1-20250805"), Some((15.0, 75.0, 1.5)));
         assert_eq!(price("claude-sonnet-4-6"), Some((3.0, 15.0, 0.3)));
         assert_eq!(price("gpt-6.1-sol"), None);
