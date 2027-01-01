@@ -59,7 +59,9 @@ const NAME_LOGO: [RegExp, string][] = [
   [/^fetch\b/i, "fetch"],
   [/^filesystem\b/i, "filesystem"],
   [/^memory\b/i, "memory"],
-  [/^mint\b/i, "mint"],
+  // Other servers are called "Mint Agent" and "Mint for Mac": match the whole name,
+  // or a copy such as "Mint (2)".
+  [/^mint(?: \(|$)/i, "mint"],
   [/^sequential thinking\b/i, "sequentialthinking"],
   [/^time\b/i, "time"],
 ];

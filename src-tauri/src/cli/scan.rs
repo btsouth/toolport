@@ -620,11 +620,15 @@ pub fn secret_findings(snapshot: &Snapshot) -> Vec<SecretFinding> {
                 .ok()
                 .flatten();
             let held = snapshot.in_toolport(server);
+            // A server Toolport can't move keeps its credentials where they are.
+            let movable =
+                definition.is_none() || clients::movable_definition(client, &server.name).is_ok();
             out.extend(
                 server_secrets(client, server, definition.as_ref())
                     .into_iter()
                     .map(|f| SecretFinding {
-                        in_toolport: f.fixable && held,
+                        in_toolport: f.fixable && movable && held,
+                        fixable: f.fixable && movable,
                         ..f
                     }),
             );

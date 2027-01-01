@@ -732,7 +732,7 @@ fn preview_client_imports_scoped(
                     .ok_or("Missing import client")?;
                 // A server whose native settings can't be imported is refused
                 // on its own row, as preparation refuses it; the rest still list.
-                let definition = clients::import_definition(client, &server.name);
+                let definition = clients::movable_definition(client, &server.name);
                 let reviewed = definition.as_ref().ok().and_then(Option::as_ref);
                 let key = if client_id.is_some() {
                     scoped_import_key(&client.id, &server, &name, reviewed)?
@@ -1157,7 +1157,7 @@ pub fn import_client_servers_inputs(
             .iter()
             .find(|c| c.id == client_id)
             .ok_or("Missing import client")?;
-        let definition = clients::import_definition(client, &entry.name)?;
+        let definition = clients::movable_definition(client, &entry.name)?;
         if !scoped.is_empty()
             && !reviewed.contains(&scoped_import_key(
                 client_id,
@@ -3818,7 +3818,7 @@ fn prepare_client_servers_for_migration(
             continue;
         }
         moved.push(server.name.clone());
-        let definition = clients::import_definition(client, &server.name)?;
+        let definition = clients::movable_definition(client, &server.name)?;
         let mut import = crate::import_credentials::Import::prepare_with_choices(
             server_from_detected(server, &client.id),
             definition.as_ref(),
@@ -4023,7 +4023,7 @@ pub(crate) fn preview_client_setup_for_profile(
         .map(|s| {
             // Like preparation, a definition that can't be imported marks only its
             // own server as staying in the client.
-            let prepared = clients::import_definition(&client, &s.name).and_then(|definition| {
+            let prepared = clients::movable_definition(&client, &s.name).and_then(|definition| {
                 crate::import_credentials::Import::prepare(
                     server_from_detected(s, &client.id),
                     definition.as_ref(),
@@ -13282,6 +13282,7 @@ api_key_env = "VIBE_TOKEN"
         );
         for (field, setting) in [
             ("turned-off", "disabled = true\n"),
+            ("turned-off", "disabled = 1\n"),
             (
                 "disabled_tools",
                 "disabled_tools = [\"delete_everything\"]\n",
@@ -13340,6 +13341,70 @@ api_key_env = "VIBE_TOKEN"
             let restored = std::fs::read_to_string(&path).unwrap();
             assert!(restored.contains(&kept) || restored.contains(kept.trim_end()));
             assert!(restored.contains(plain.trim_end()), "{field}: {restored}");
+        }
+    }
+
+    #[test]
+    fn added_vibe_location_keeps_servers_with_blocked_tools() {
+        let fixture = MoveFixture::new(&Registry::default());
+        let _home = clients::TestHome::set(&fixture.root);
+        let folder = fixture.root.join("second-vibe");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(
+            folder.join("config.toml"),
+            "[[mcp_servers]]\nname = \"kept\"\ntransport = \"stdio\"\ncommand = \"node\"\ndisabled_tools = [\"delete_everything\"]\n",
+        )
+        .unwrap();
+        let id = clients::add_client_location("mistral-vibe", &folder.to_string_lossy()).unwrap();
+        assert!(id.starts_with("mistral-vibe@"), "{id}");
+        let refused = |reason: &Option<String>| {
+            let reason = reason.as_deref().unwrap_or_default();
+            assert!(reason.contains("disabled_tools"), "{reason}");
+        };
+        let review = preview_client_setup(&id).unwrap();
+        refused(&review.items[0].unsupported);
+        refused(&preview_client_imports_for(&id).unwrap()[0].unsupported);
+        let error = migrate_client_reviewed_with(
+            &id,
+            None,
+            false,
+            &["kept".into()],
+            &review.revision,
+            |_, _, _, _| Ok(Vec::new().into()),
+        )
+        .err();
+        refused(&error);
+        assert!(registry::load().unwrap().servers.is_empty());
+    }
+
+    #[test]
+    fn scan_reports_credentials_in_vibe_servers_toolport_cannot_move() {
+        let fixture = MoveFixture::new(&Registry::default());
+        let _home = clients::TestHome::set(&fixture.root);
+        let vibe = fixture.root.join("vibe");
+        std::fs::create_dir_all(&vibe).unwrap();
+        let _vibe_home = clients::EnvRestore::set("VIBE_HOME", &vibe);
+        for (setting, fixable) in [
+            ("", true),
+            ("disabled = true\n", false),
+            ("disabled_tools = [\"delete\"]\n", false),
+            ("tool_timeout_sec = 600\n", false),
+        ] {
+            std::fs::write(
+                vibe.join("config.toml"),
+                format!("[[mcp_servers]]\nname = \"github\"\ntransport = \"stdio\"\ncommand = \"npx\"\n{setting}env = {{ GITHUB_TOKEN = \"ghp_vibescantoken1234567890abcdef12\" }}\n"),
+            )
+            .unwrap();
+            let snapshot = crate::cli::scan::Snapshot {
+                clients: vec![clients::detect_client("mistral-vibe").unwrap()],
+                inventory: None,
+                inventory_error: None,
+                toolport: Vec::new(),
+            };
+            let findings = crate::cli::scan::secret_findings(&snapshot);
+            assert_eq!(findings.len(), 1, "{setting}");
+            assert_eq!(findings[0].setting, "GITHUB_TOKEN");
+            assert_eq!(findings[0].fixable, fixable, "{setting}");
         }
     }
 

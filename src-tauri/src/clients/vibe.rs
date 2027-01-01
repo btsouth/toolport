@@ -217,9 +217,11 @@ pub(super) fn import_definition(mut definition: Json) -> Result<Json, String> {
 
 /// Why a server has to stay in Vibe: it is turned off there, or it has a setting
 /// Toolport would drop, which could bring back a tool the user blocked or start
-/// the server in another folder. Values equal to Vibe's defaults are fine.
+/// the server in another folder. Values equal to Vibe's defaults are fine. Vibe
+/// also reads `1` or `"true"` as true, so only a plain `false` counts as off.
 pub(super) fn keep_native(name: &str, config: &Json) -> Result<(), String> {
-    if config.get("disabled").and_then(Json::as_bool) == Some(true) {
+    let on = |key: &str| config.get(key).is_some_and(|value| *value != false);
+    if on("disabled") {
         return Err(format!(
             "Cannot move turned-off Mistral Vibe server '{name}': keep it in Mistral Vibe or turn it on first."
         ));
@@ -239,10 +241,7 @@ pub(super) fn keep_native(name: &str, config: &Json) -> Result<(), String> {
         ("cwd", config.get("cwd").is_some()),
         ("startup_timeout_sec", number("startup_timeout_sec", 10.0)),
         ("tool_timeout_sec", number("tool_timeout_sec", 60.0)),
-        (
-            "sampling_enabled",
-            config.get("sampling_enabled").and_then(Json::as_bool) == Some(true),
-        ),
+        ("sampling_enabled", on("sampling_enabled")),
     ];
     match dropped.into_iter().find(|(_, set)| *set) {
         Some((field, _)) => Err(format!(

@@ -268,7 +268,10 @@ token variable in Toolport. Servers that sign in with OAuth, send other headers,
 or fill another header from the environment stay in Vibe; the import and
 Connect reviews mark each one and list the rest as usual. So does a server that
 is turned off in Vibe, or that sets `disabled_tools`, `cwd`, `sampling_enabled`
-or its own timeouts, because Toolport can't keep those settings.
+or its own timeouts, because Toolport can't keep those settings. A moved
+server's `prompt` stays behind. Vibe's top-level `enabled_tools` and
+`disabled_tools` match tools by server name, so they no longer apply to a server
+you move; turn those tools off in Toolport instead.
 
 ### Codewhale setup
 

@@ -213,6 +213,9 @@ fn server_logo_key(name: &str) -> Option<&'static str> {
     // and would otherwise wear the Git logo. `github` is matched above, by name.
     .or_else(|| name_has_word(&name, "git").then_some("git"))
     .or_else(|| name_has_word(&name, "exa").then_some("exa"))
+    // Other servers are called "Mint Agent" and "Mint for Mac": match the whole
+    // name, or a copy such as "Mint (2)".
+    .or_else(|| (name == "mint" || name.starts_with("mint (")).then_some("mint"))
     // These names are ordinary words. Match them only as the leading word, so a
     // "Team memory" or "Home Depot" server keeps its transport badge.
     .or_else(|| {
@@ -221,7 +224,6 @@ fn server_logo_key(name: &str) -> Option<&'static str> {
             ("fetch", "fetch"),
             ("filesystem", "filesystem"),
             ("memory", "memory"),
-            ("mint", "mint"),
             ("sequential thinking", "sequentialthinking"),
             ("time", "time"),
         ]
@@ -403,7 +405,9 @@ mod tests {
         assert_eq!(server_logo_key("Depot"), Some("depot"));
         assert_eq!(server_logo_key("Home Depot"), None);
         assert_eq!(server_logo_key("Mint"), Some("mint"));
+        assert_eq!(server_logo_key("Mint (2)"), Some("mint"));
         assert_eq!(server_logo_key("Mintlify"), None);
+        assert_eq!(server_logo_key("Mint Agent"), None);
         assert_eq!(server_logo_key("Peppermint"), None);
         assert_eq!(server_logo_key("Exa Search"), Some("exa"));
         assert_eq!(server_logo_key("Hexagon"), None);
