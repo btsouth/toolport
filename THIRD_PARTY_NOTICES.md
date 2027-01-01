@@ -87,7 +87,7 @@ and this permission notice appear in all copies.
 
 ## Vendor marks
 
-The Apify, Browserbase, Composio, Context7, DataForSEO, Depot, Keenable, Parallel and
+The Apify, Browserbase, Composio, Context7, DataForSEO, Depot, Keenable, Mint, Parallel and
 Playwright marks are taken from each project's own website. They are used only
 to identify the corresponding server and remain the property of their owners.
 

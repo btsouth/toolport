@@ -59,6 +59,7 @@ const NAME_LOGO: [RegExp, string][] = [
   [/^fetch\b/i, "fetch"],
   [/^filesystem\b/i, "filesystem"],
   [/^memory\b/i, "memory"],
+  [/^mint\b/i, "mint"],
   [/^sequential thinking\b/i, "sequentialthinking"],
   [/^time\b/i, "time"],
 ];
