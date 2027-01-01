@@ -11,13 +11,16 @@ ignore = [
     # Tracked in README "Known issues". Remove when Tauri's Linux stack adopts a
     # glib-0.20 base.
     "RUSTSEC-2024-0429",
-    # zbus D-Bus denial of service, for zbus 4.4.0 only. That copy sits in
+    # zbus and zvariant D-Bus denial of service, for zbus 4.4.0 only. That copy sits in
     # Cargo.lock but is never compiled: keyring 3's `crypto-rust` feature names the
     # optional `secret-service` crate, which Toolport does not enable. Check with
     # `cargo tree --all-features --target all -i zbus@4.4.0`. The zbus Toolport does
-    # build is 5.19.1 or later, which has the fix; keep it there, because this entry
-    # hides the advisory for both. Do not drop `crypto-rust` to clear it: keyring
+    # build is 5.19.3 or later, which has the fixes; keep it there, because these entries
+    # hide the advisories for both. Do not drop `crypto-rust` to clear it: keyring
     # would then send secrets to the keychain over D-Bus unencrypted. Remove when
     # keyring 3 goes.
     "RUSTSEC-2026-0724",
+    "RUSTSEC-2026-0740",
+    "RUSTSEC-2026-0741",
+    "RUSTSEC-2026-0752",
 ]
