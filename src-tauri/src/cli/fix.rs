@@ -210,10 +210,11 @@ fn unfixable_reason(
     server: &crate::clients::McpServer,
 ) -> String {
     let entry = crate::registry_controller::server_from_detected(server, &client.id);
-    let definition = crate::clients::import_definition(client, &server.name)
-        .ok()
-        .flatten();
-    match crate::import_credentials::Import::prepare(entry, definition.as_ref()) {
+    let prepared =
+        crate::clients::movable_definition(client, &server.name).and_then(|definition| {
+            crate::import_credentials::Import::prepare(entry, definition.as_ref())
+        });
+    match prepared {
         Err(reason) => format!("{}: {reason}", server.name),
         Ok(_) => format!(
             "{}: Toolport can't import this server; replace the literal value with an env var reference",

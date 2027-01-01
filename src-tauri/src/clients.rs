@@ -6406,6 +6406,21 @@ pub(crate) fn import_definition(
     Ok(definition.map(lift_request_init_headers))
 }
 
+/// [`import_definition`] for a server about to move or be copied into Toolport. It
+/// also refuses one whose settings Toolport can't keep. `toolport scan` reads
+/// [`import_definition`] instead, so it still finds credentials in such a server.
+pub(crate) fn movable_definition(
+    client: &DetectedClient,
+    name: &str,
+) -> Result<Option<serde_json::Value>, String> {
+    let definition = import_definition(client, name)?;
+    let format = find_def(&client.id).map(|def| def.format);
+    if let (Some(Format::TomlVibeMcpServers), Some(definition)) = (format, &definition) {
+        vibe::keep_native(name, definition)?;
+    }
+    Ok(definition)
+}
+
 /// Copy `requestInit.headers` (Tabnine, Copilot for Xcode) into `headers`, where
 /// import looks for credential values.
 fn lift_request_init_headers(mut definition: serde_json::Value) -> serde_json::Value {

@@ -215,6 +215,42 @@ pub(super) fn import_definition(mut definition: Json) -> Result<Json, String> {
     Ok(definition)
 }
 
+/// Why a server has to stay in Vibe: it is turned off there, or it has a setting
+/// Toolport would drop, which could bring back a tool the user blocked or start
+/// the server in another folder. Values equal to Vibe's defaults are fine. Vibe
+/// also reads `1` or `"true"` as true, so only a plain `false` counts as off.
+pub(super) fn keep_native(name: &str, config: &Json) -> Result<(), String> {
+    let on = |key: &str| config.get(key).is_some_and(|value| *value != false);
+    if on("disabled") {
+        return Err(format!(
+            "Cannot move turned-off Mistral Vibe server '{name}': keep it in Mistral Vibe or turn it on first."
+        ));
+    }
+    let number = |key: &str, default: f64| {
+        config
+            .get(key)
+            .is_some_and(|value| value.as_f64() != Some(default))
+    };
+    let dropped = [
+        (
+            "disabled_tools",
+            config
+                .get("disabled_tools")
+                .is_some_and(|tools| tools.as_array().is_none_or(|tools| !tools.is_empty())),
+        ),
+        ("cwd", config.get("cwd").is_some()),
+        ("startup_timeout_sec", number("startup_timeout_sec", 10.0)),
+        ("tool_timeout_sec", number("tool_timeout_sec", 60.0)),
+        ("sampling_enabled", on("sampling_enabled")),
+    ];
+    match dropped.into_iter().find(|(_, set)| *set) {
+        Some((field, _)) => Err(format!(
+            "Keep '{name}' in Mistral Vibe. Toolport can't keep its '{field}' setting."
+        )),
+        None => Ok(()),
+    }
+}
+
 /// Vibe's normalize_mcp_server_name replaces each non-identifier character,
 /// trims separators and keeps the first 256 characters. Keep the original
 /// spelling on disk, but reject names Vibe would consider identical.
