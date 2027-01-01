@@ -6,8 +6,17 @@ Entries before the rename below shipped under the project's former name, Conduit
 
 ## [Unreleased]
 
+### Security
+
+- Updated `tiny_http`, which serves the gateway over HTTP, for two request
+  handling flaws (RUSTSEC-2026-0729 and RUSTSEC-2026-0730), and zbus, which the
+  Linux app uses for D-Bus, for messages from another local program that could
+  stall it or use up its memory (RUSTSEC-2026-0740, RUSTSEC-2026-0741 and
+  RUSTSEC-2026-0752).
+
 ### Added
 
+- Depot and Mint are in the server catalog. (#1570, #1572)
 - **Mistral Vibe**, including `VIBE_HOME` (#1486).
 
 ## [2.5.0] - 2026-12-25
