@@ -6,24 +6,39 @@ Entries before the rename below shipped under the project's former name, Conduit
 
 ## [Unreleased]
 
+## [2.5.1] - 2027-01-01
+
+Toolport 2.5.1 has security updates, connects Mistral Vibe, adds Depot and Mint
+to the catalog, and corrects Claude prices in `toolport usage`.
+
 ### Security
 
-- Updated `tiny_http`, which serves the gateway over HTTP, for two request
-  handling flaws (RUSTSEC-2026-0729 and RUSTSEC-2026-0730), and zbus, which the
-  Linux app uses for D-Bus, for messages from another local program that could
-  stall it or use up its memory (RUSTSEC-2026-0740, RUSTSEC-2026-0741 and
-  RUSTSEC-2026-0752).
+- Updated `tiny_http`, which serves the gateway over HTTP, for two flaws in how
+  it reads requests and headers (RUSTSEC-2026-0729 and RUSTSEC-2026-0730). They
+  matter most if you run the gateway on a network or behind a proxy (#1575).
+- Updated zbus, which the Linux app uses to talk to the desktop, because another
+  program on the same computer could stall it or use up its memory
+  (RUSTSEC-2026-0724, RUSTSEC-2026-0740, RUSTSEC-2026-0741 and
+  RUSTSEC-2026-0752) (#1571, #1575).
 
 ### Added
 
-- Depot and Mint are in the server catalog. (#1570, #1572)
-- **Mistral Vibe**, including `VIBE_HOME` (#1486).
+- **Mistral Vibe** support, including `VIBE_HOME`. Your comments, settings and
+  other servers in its `config.toml` stay as they are (#1486).
+- **Depot** and **Mint** are in the server catalog (#1570, #1572).
 
 ### Fixed
 
 - `toolport usage` prices Opus 5.6 and Sonnet 5.6 at their own rates instead of
   those of Opus 5 and Sonnet 5, and cache reads on Fable 5.1 and Mythos 5.1 at
-  $0.25 per million tokens instead of $1.
+  $0.25 per million tokens instead of $1 (#1574).
+- When you import servers or review a connection, one server Toolport can't
+  import is marked on its own row instead of stopping the whole review (#1569).
+
+### Thanks
+
+- Mistral Vibe support came from @sraizada42, Depot from @garrett-serviss, Mint
+  from @carrabre, and the price fixes from @davidcelekli.
 
 ## [2.5.0] - 2026-12-25
 
