@@ -14,8 +14,9 @@ to the catalog, and corrects Claude prices in `toolport usage`.
 ### Security
 
 - Updated `tiny_http`, which serves the gateway over HTTP, for two flaws in how
-  it reads requests and headers (RUSTSEC-2026-0729 and RUSTSEC-2026-0730). They
-  matter most if you run the gateway on a network or behind a proxy (#1575).
+  it reads requests and headers (RUSTSEC-2026-0729 and RUSTSEC-2026-0730).
+  Toolport already refused such requests itself, so this is a second layer of
+  protection (#1575).
 - Updated zbus, which the Linux app uses to talk to the desktop, because another
   program on the same computer could stall it or use up its memory
   (RUSTSEC-2026-0724, RUSTSEC-2026-0740, RUSTSEC-2026-0741 and
