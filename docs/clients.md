@@ -266,7 +266,9 @@ Import reads the headers in a server's static `auth` table. A token that
 `api_key_env` names for `Authorization: Bearer` becomes that server's bearer
 token variable in Toolport. Servers that sign in with OAuth, send other headers,
 or fill another header from the environment stay in Vibe; the import and
-Connect reviews mark each one and list the rest as usual.
+Connect reviews mark each one and list the rest as usual. So does a server that
+is turned off in Vibe, or that sets `disabled_tools`, `cwd`, `sampling_enabled`
+or its own timeouts, because Toolport can't keep those settings.
 
 ### Codewhale setup
 

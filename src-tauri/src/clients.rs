@@ -6406,6 +6406,11 @@ pub(crate) fn import_definition(
     Ok(definition.map(lift_request_init_headers))
 }
 
+/// Refuse to move a Mistral Vibe server whose settings Toolport can't keep.
+pub(crate) fn vibe_keep_native(name: &str, definition: &serde_json::Value) -> Result<(), String> {
+    vibe::keep_native(name, definition)
+}
+
 /// Copy `requestInit.headers` (Tabnine, Copilot for Xcode) into `headers`, where
 /// import looks for credential values.
 fn lift_request_init_headers(mut definition: serde_json::Value) -> serde_json::Value {

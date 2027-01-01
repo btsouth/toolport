@@ -24,7 +24,9 @@ to the catalog, and corrects Claude prices in `toolport usage`.
 ### Added
 
 - **Mistral Vibe** support, including `VIBE_HOME`. Your comments, settings and
-  other servers in its `config.toml` stay as they are (#1486).
+  other servers in its `config.toml` stay as they are. A server that is turned
+  off in Vibe, or has settings Toolport can't keep such as `disabled_tools`,
+  stays in Vibe (#1486).
 - **Depot** and **Mint** are in the server catalog (#1570, #1572).
 
 ### Fixed

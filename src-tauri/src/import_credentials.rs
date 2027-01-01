@@ -571,6 +571,9 @@ impl Import {
         }
         let bearer_env = definition.and_then(bearer_env);
         if let Some(definition) = definition {
+            if entry.source.as_deref() == Some("imported:mistral-vibe") {
+                crate::clients::vibe_keep_native(&entry.name, definition)?;
+            }
             if entry.source.as_deref() == Some("imported:dcode") {
                 if let Some(cwd) = definition.get("cwd") {
                     let cwd = cwd.as_str().filter(|cwd| !cwd.is_empty()).ok_or(

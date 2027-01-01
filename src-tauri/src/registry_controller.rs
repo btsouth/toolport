@@ -13265,6 +13265,85 @@ api_key_env = "VIBE_TOKEN"
     }
 
     #[test]
+    fn mistral_vibe_servers_with_settings_toolport_drops_stay_in_vibe() {
+        let fixture = MoveFixture::new(&Registry::default());
+        let _home = clients::TestHome::set(&fixture.root);
+        let vibe = fixture.root.join("vibe");
+        std::fs::create_dir_all(&vibe).unwrap();
+        let _vibe_home = clients::EnvRestore::set("VIBE_HOME", &vibe);
+        let path = vibe.join("config.toml");
+        let server = |name: &str, extra: &str| {
+            format!("[[mcp_servers]]\nname = \"{name}\"\ntransport = \"stdio\"\ncommand = \"node\"\nargs = [\"./{name}.js\"]\n{extra}\n")
+        };
+        // Vibe's own defaults, written out, change nothing.
+        let plain = server(
+            "plain",
+            "prompt = \"notes\"\ndisabled = false\ndisabled_tools = []\nsampling_enabled = false\nstartup_timeout_sec = 10\ntool_timeout_sec = 60.0\n",
+        );
+        for (field, setting) in [
+            ("turned-off", "disabled = true\n"),
+            (
+                "disabled_tools",
+                "disabled_tools = [\"delete_everything\"]\n",
+            ),
+            ("cwd", "cwd = \"/srv/project\"\n"),
+            ("startup_timeout_sec", "startup_timeout_sec = 90\n"),
+            ("tool_timeout_sec", "tool_timeout_sec = 600.0\n"),
+            ("sampling_enabled", "sampling_enabled = true\n"),
+        ] {
+            registry::save(&Registry::default()).unwrap();
+            let kept = server("kept", setting);
+            let text = format!("# mine\n{plain}{kept}");
+            std::fs::write(&path, &text).unwrap();
+
+            let review = preview_client_setup("mistral-vibe").unwrap();
+            let reason = |name: &str| {
+                let item = review.items.iter().find(|item| item.name == name).unwrap();
+                item.unsupported.clone()
+            };
+            assert_eq!(reason("plain"), None, "{field}");
+            assert!(reason("kept").unwrap().contains(field), "{field}");
+            let imports = preview_client_imports_for("mistral-vibe").unwrap();
+            let import = imports.iter().find(|item| item.name == "kept").unwrap();
+            assert!(import.unsupported.as_ref().unwrap().contains(field));
+
+            let connect = |names: &[String]| {
+                migrate_client_reviewed_with(
+                    "mistral-vibe",
+                    None,
+                    false,
+                    names,
+                    &review.revision,
+                    |_, _, _, _| Ok(Vec::new().into()),
+                )
+            };
+            // Asked for anyway, it is refused and nothing is written.
+            let error = connect(&["kept".into()]).err().unwrap();
+            assert!(error.contains(field), "{field}: {error}");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+
+            // The others move, and this one stays as the user wrote it.
+            assert_eq!(connect(&["plain".into()]).unwrap().moved, ["plain"]);
+            let connected = std::fs::read_to_string(&path).unwrap();
+            assert!(connected.contains(kept.trim_end()), "{field}: {connected}");
+            assert!(!connected.contains("plain.js"), "{field}: {connected}");
+            let names: Vec<_> = registry::load()
+                .unwrap()
+                .servers
+                .into_iter()
+                .map(|server| server.name)
+                .collect();
+            assert_eq!(names, ["plain"], "{field}");
+
+            let outcome = clients::uninstall_gateway("mistral-vibe").unwrap();
+            clients::finish_uninstall("mistral-vibe", &outcome).unwrap();
+            let restored = std::fs::read_to_string(&path).unwrap();
+            assert!(restored.contains(&kept) || restored.contains(kept.trim_end()));
+            assert!(restored.contains(plain.trim_end()), "{field}: {restored}");
+        }
+    }
+
+    #[test]
     fn forgecode_reviewed_connect_moves_settings_without_importing_servers() {
         let fixture = MoveFixture::new(&Registry::default());
         let _home = clients::TestHome::set(&fixture.root);
