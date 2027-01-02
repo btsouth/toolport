@@ -8,15 +8,20 @@
 // to this script (the job's secret file, outside the evidence folder), or from
 // $MOCK_EXPECTED_TOKEN_FILE.
 //
+// hold answers only once a file named release-hold exists next to this script,
+// and writes one named holding when the call arrives, so a caller can keep a
+// call open for as long as it needs and know that it got here.
+//
 // Every request is appended to $MOCK_MCP_LOG when set.
 
-import { appendFileSync, readFileSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { timingSafeEqual } from "node:crypto";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { createInterface } from "node:readline";
 import process from "node:process";
 
+const here = path.dirname(fileURLToPath(import.meta.url));
 const token = process.env.MOCK_API_TOKEN;
 const logFile = process.env.MOCK_MCP_LOG;
 const note = (entry) => {
@@ -35,10 +40,7 @@ if (!token) {
 
 function expectedTokenFile() {
   if (process.env.MOCK_EXPECTED_TOKEN_FILE) return process.env.MOCK_EXPECTED_TOKEN_FILE;
-  const pointer = path.join(
-    path.dirname(fileURLToPath(import.meta.url)),
-    "expected-token-path",
-  );
+  const pointer = path.join(here, "expected-token-path");
   try {
     return readFileSync(pointer, "utf8").trim();
   } catch {
@@ -77,7 +79,29 @@ const TOOLS = [
       required: ["message"],
     },
   },
+  {
+    name: "hold",
+    description: "Echo a message back once the call is released.",
+    inputSchema: {
+      type: "object",
+      properties: { message: { type: "string" } },
+      required: ["message"],
+    },
+  },
 ];
+
+// The timer does not keep the process alive, so it still exits with its client.
+function released() {
+  writeFileSync(path.join(here, "holding"), "");
+  return new Promise((resolve) => {
+    const timer = setInterval(() => {
+      if (!existsSync(path.join(here, "release-hold"))) return;
+      clearInterval(timer);
+      resolve();
+    }, 200);
+    timer.unref();
+  });
+}
 
 function reply(id, result) {
   process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", id, result })}\n`);
@@ -111,6 +135,11 @@ export function handle(msg) {
         content: [{ type: "text", text: String(params?.arguments?.message ?? "") }],
       };
     }
+    if (params?.name === "hold") {
+      return released().then(() => ({
+        content: [{ type: "text", text: String(params?.arguments?.message ?? "") }],
+      }));
+    }
     throw Object.assign(new Error(`unknown tool ${params?.name}`), { code: -32602 });
   }
   if (method === "ping") return {};
@@ -119,7 +148,7 @@ export function handle(msg) {
 }
 
 note({ event: "started", pid: process.pid });
-createInterface({ input: process.stdin }).on("line", (line) => {
+createInterface({ input: process.stdin }).on("line", async (line) => {
   if (!line.trim()) return;
   let msg;
   try {
@@ -132,7 +161,7 @@ createInterface({ input: process.stdin }).on("line", (line) => {
     return;
   }
   try {
-    reply(msg.id, handle(msg));
+    reply(msg.id, await handle(msg));
   } catch (e) {
     error(msg.id, e.code || -32603, e.message);
   }
