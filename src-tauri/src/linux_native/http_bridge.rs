@@ -173,6 +173,7 @@ impl BridgeController {
                 failed.push(remaining);
             }
         }
+        failed.extend(report.serving);
         let needs_restart = {
             let mut stored = self
                 .restart_advice

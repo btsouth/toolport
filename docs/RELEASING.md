@@ -208,11 +208,13 @@ On each app launch Toolport **stops obsolete gateway processes** (older versione
 binaries and stale paths), keeping the current published/resolved gateway. Clients
 that auto-respawn MCP pick up the new binary on the **next tool call** without a
 full agent restart. Settings → Connections → **Stop old gateways** runs the same
-cleanup on demand. The Tauri in-app updater asks idle shared daemons to shut
-down, then stops standalone gateway processes before installation. If a shared
-daemon still has active MCP sessions, installation is refused and the app gives
-recovery guidance. Retry after those sessions close; the updater never forces a
-live shared daemon to exit.
+cleanup on demand. An old shared daemon that still serves a connected client is
+left running and exits when that client disconnects.
+
+On macOS and AppImage the in-app updater installs while clients are connected.
+Open sessions finish on the old version and new connections use the new one; idle
+shared daemons are asked to exit first. On Windows the updater stops the gateways
+running from the install directory before it replaces them.
 
 ## Manual fallback
 

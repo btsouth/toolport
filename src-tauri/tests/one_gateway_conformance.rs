@@ -179,6 +179,8 @@ struct AdapterOptions<'a> {
     /// The gateway executable the client launches, when not the test build's own
     /// (an installed copy a test can upgrade or remove).
     exe: Option<&'a Path>,
+    /// The Toolport version the adapter and the daemon it starts pose as.
+    build_version: Option<&'a str>,
 }
 
 fn spawn_adapter(dir: &Path, options: &AdapterOptions) -> AdapterClient {
@@ -230,6 +232,9 @@ fn spawn_configured_adapter(
     }
     if let Some(grace_ms) = options.grace_ms {
         command.env("TOOLPORT_DAEMON_IDLE_GRACE_MS", grace_ms.to_string());
+    }
+    if let Some(version) = options.build_version {
+        command.env("TOOLPORT_TEST_BUILD_VERSION", version);
     }
     let mut child = command.spawn().expect("spawn the stdio adapter");
     let stdin = child.stdin.take().expect("adapter stdin");
@@ -6760,6 +6765,307 @@ fn an_upgrade_mid_call_finishes_the_call_and_the_next_client_runs_the_new_binary
             "the new daemon is not running the upgraded file"
         );
     }
+}
+
+/// Where an updatable install keeps the app and the gateway its clients launch:
+/// inside the bundle on macOS, a copy in the data directory for an AppImage.
+#[cfg(unix)]
+struct UpdatableInstall {
+    app: PathBuf,
+    gateway: PathBuf,
+}
+
+#[cfg(unix)]
+impl UpdatableInstall {
+    fn new(dir: &Path) -> Self {
+        let (app, gateway) = if cfg!(target_os = "macos") {
+            let contents = dir.join("Toolport.app/Contents");
+            (
+                contents.join("MacOS/conduit"),
+                contents.join("Helpers/ToolportGateway.app/Contents/MacOS/toolport-gateway"),
+            )
+        } else {
+            (
+                dir.join("mount/usr/bin/conduit"),
+                dir.join("bin/toolport-gateway"),
+            )
+        };
+        for path in [&app, &gateway] {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        }
+        std::fs::copy(std::env::current_exe().unwrap(), &app).unwrap();
+        std::fs::copy(env!("CARGO_BIN_EXE_toolport-gateway"), &gateway).unwrap();
+        #[cfg(target_os = "macos")]
+        std::os::unix::fs::symlink(
+            "../Helpers/ToolportGateway.app/Contents/MacOS/toolport-gateway",
+            app.with_file_name("toolport-gateway"),
+        )
+        .unwrap();
+        Self { app, gateway }
+    }
+
+    /// Put the new version in place the way the platform's updater does: macOS
+    /// swaps the whole bundle and deletes the old one, an AppImage's first launch
+    /// renames a new gateway over the published copy.
+    fn replace(&self, dir: &Path) {
+        if cfg!(target_os = "macos") {
+            let staged = dir.join("staged");
+            Self::new(&staged);
+            let retired = dir.join("retired.app");
+            std::fs::rename(dir.join("Toolport.app"), &retired).unwrap();
+            std::fs::rename(staged.join("Toolport.app"), dir.join("Toolport.app")).unwrap();
+            std::fs::remove_dir_all(&retired).unwrap();
+        } else {
+            let staged = self.gateway.with_extension("new");
+            std::fs::copy(env!("CARGO_BIN_EXE_toolport-gateway"), &staged).unwrap();
+            std::fs::rename(&staged, &self.gateway).unwrap();
+        }
+    }
+
+    /// Run one step of Toolport itself from the installed app, as `version`.
+    fn run_app(&self, dir: &Path, step: &str, version: &str) -> Value {
+        let report = dir.join(format!("{step}.json"));
+        let output = Command::new(&self.app)
+            .args(["--exact", "toolport_app_fixture", "--nocapture"])
+            .env("TOOLPORT_APP_FIXTURE_STEP", step)
+            .env("TOOLPORT_APP_FIXTURE_REPORT", &report)
+            .env("TOOLPORT_APP_FIXTURE_GATEWAY", &self.gateway)
+            .env("TOOLPORT_TEST_BUILD_VERSION", version)
+            .env("TOOLPORT_DATA_DIR", dir)
+            .env("TOOLPORT_REGISTRY", dir.join("registry.json"))
+            .output()
+            .expect("run the app fixture");
+        assert!(
+            output.status.success(),
+            "{step} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice(&std::fs::read(&report).unwrap()).unwrap()
+    }
+}
+
+/// This test executable doubles as the Toolport app: what it does right before an
+/// in-app update installs, and its gateway cleanup on the launch after it.
+#[cfg(unix)]
+#[test]
+fn toolport_app_fixture() {
+    use conduit_lib::gateway_publish;
+    let Ok(step) = std::env::var("TOOLPORT_APP_FIXTURE_STEP") else {
+        return;
+    };
+    let gateway = PathBuf::from(std::env::var_os("TOOLPORT_APP_FIXTURE_GATEWAY").unwrap());
+    let report = match step.as_str() {
+        "prepare-update" => gateway_publish::stop_spawned_gateways(),
+        "startup-cleanup" => gateway_publish::reap_stale(&[gateway]),
+        other => panic!("unknown step {other}"),
+    };
+    std::fs::write(
+        std::env::var_os("TOOLPORT_APP_FIXTURE_REPORT").unwrap(),
+        serde_json::to_vec(&report).unwrap(),
+    )
+    .unwrap();
+}
+
+#[cfg(unix)]
+fn assert_nothing_blocks_the_update(report: &Value) {
+    for field in ["failed", "remaining", "killed"] {
+        assert_eq!(report[field], json!([]), "{field}: {report}");
+    }
+}
+
+#[cfg(unix)]
+fn concurrent_mock_registry(dir: &Path) {
+    let mut server = mock_server_entry("mock", &dir.join("mock.jsonl"), None);
+    server.env.push(EnvVar {
+        key: "MOCK_MCP_CONCURRENT".to_string(),
+        value: Some("1".to_string()),
+        secret: false,
+        unknown_fields: Default::default(),
+    });
+    write_registry(dir, vec![server], vec![]);
+}
+
+/// Start a call that stays open at the server until [`finish_held_call`], and wait
+/// for it to get there, so what runs in between is certain to overlap it.
+#[cfg(unix)]
+fn hold_call(client: &mut AdapterClient, dir: &Path, tool: &str, id: i64) {
+    client.send(json!({
+        "jsonrpc": "2.0", "id": id, "method": "tools/call",
+        "params": { "name": tool, "arguments": { "gate": "update" } }
+    }));
+    wait_until(
+        || transcript_method_count(&dir.join("mock.jsonl"), "tools/call") == 1,
+        "the call reached the server",
+        Duration::from_secs(20),
+    );
+}
+
+#[cfg(unix)]
+fn finish_held_call(client: &AdapterClient, dir: &Path, id: i64) {
+    std::fs::write(dir.join("gate-update"), b"").unwrap();
+    let reply = client.response_to(id);
+    assert!(
+        reply.get("result").is_some() && reply["result"]["isError"] != true,
+        "the call in flight across the update failed: {reply}\n{}",
+        client.diagnostics()
+    );
+}
+
+/// Issue #1580: an AI client keeps its gateway open for its whole session, so an
+/// update that waits for every gateway to close never installs. Neither an idle
+/// client nor one in the middle of a call holds it back or loses its session, and
+/// the daemon leaves as soon as nobody needs it.
+#[cfg(unix)]
+#[test]
+fn an_in_app_update_goes_ahead_while_a_client_is_idle_or_mid_call() {
+    let _guard = CASE_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let (_fixture, dir) = Fixture::new("update-open-client");
+    concurrent_mock_registry(&dir);
+    let install = UpdatableInstall::new(&dir);
+    let mut client = spawn_adapter(
+        &dir,
+        &AdapterOptions {
+            exe: Some(&install.gateway),
+            grace_ms: Some(600_000),
+            ..AdapterOptions::default()
+        },
+    );
+    client.initialize("update-open-client");
+    let hold = client.wait_for_tool("__hold", Duration::from_secs(30));
+    let echo = client.wait_for_tool("__echo", Duration::from_secs(30));
+    let daemon = daemon_pid(&dir).expect("a daemon descriptor");
+
+    let idle = install.run_app(&dir, "prepare-update", env!("CARGO_PKG_VERSION"));
+    assert_nothing_blocks_the_update(&idle);
+
+    hold_call(&mut client, &dir, &hold, 9201);
+    let busy = install.run_app(&dir, "prepare-update", env!("CARGO_PKG_VERSION"));
+    assert_nothing_blocks_the_update(&busy);
+
+    finish_held_call(&client, &dir, 9201);
+    assert_eq!(
+        text_of(&client.call_tool(&echo, json!({ "text": "still here" }))),
+        "still here"
+    );
+    assert_eq!(daemon_pid(&dir), Some(daemon));
+
+    // Ten minutes of idle grace left, so only the update's request ends it.
+    client.close_stdin();
+    client.wait_exit(Duration::from_secs(20));
+    wait_for_pid_exit(daemon, Duration::from_secs(20), &dir);
+}
+
+/// The launch after an update finds the old version's daemon with a client on it.
+/// That client finishes its call and keeps working, a new client gets the new
+/// version beside it, and the old daemon exits with its last client.
+#[cfg(unix)]
+#[test]
+fn after_an_update_open_sessions_finish_on_the_old_version_beside_the_new_one() {
+    update_with_an_open_session("update-side-by-side", false);
+}
+
+/// The daemon belongs to whichever installed copy of a version started it. An
+/// AppImage client keeps its session when that was another copy than its own.
+#[cfg(target_os = "linux")]
+#[test]
+fn after_an_update_a_client_keeps_a_daemon_another_copy_started() {
+    update_with_an_open_session("update-other-copy", true);
+}
+
+#[cfg(unix)]
+fn update_with_an_open_session(label: &str, another_copy_starts_the_daemon: bool) {
+    const NEW_VERSION: &str = "99.0.0";
+    let _guard = CASE_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let (_fixture, dir) = Fixture::new(label);
+    concurrent_mock_registry(&dir);
+    let install = UpdatableInstall::new(&dir);
+    let options = AdapterOptions {
+        exe: Some(&install.gateway),
+        grace_ms: Some(600_000),
+        ..AdapterOptions::default()
+    };
+    let starter = another_copy_starts_the_daemon.then(|| {
+        let copy = dir.join("other-install/toolport-gateway");
+        std::fs::create_dir_all(copy.parent().unwrap()).unwrap();
+        std::fs::copy(&install.gateway, &copy).unwrap();
+        let mut client = spawn_adapter(
+            &dir,
+            &AdapterOptions {
+                exe: Some(&copy),
+                grace_ms: options.grace_ms,
+                ..AdapterOptions::default()
+            },
+        );
+        client.initialize("update-other-copy");
+        client.wait_for_tool("__echo", Duration::from_secs(30));
+        (client, daemon_pid(&dir).expect("a daemon descriptor"))
+    });
+    let mut old = spawn_adapter(&dir, &options);
+    old.initialize("update-old");
+    let hold = old.wait_for_tool("__hold", Duration::from_secs(30));
+    let echo = old.wait_for_tool("__echo", Duration::from_secs(30));
+    let old_daemon = daemon_pid(&dir).expect("a daemon descriptor");
+    if let Some((mut client, started)) = starter {
+        assert_eq!(
+            old_daemon, started,
+            "both copies share the first one's daemon"
+        );
+        client.close_stdin();
+        client.wait_exit(Duration::from_secs(20));
+    }
+
+    hold_call(&mut old, &dir, &hold, 9301);
+    let prepared = install.run_app(&dir, "prepare-update", env!("CARGO_PKG_VERSION"));
+    assert_nothing_blocks_the_update(&prepared);
+    install.replace(&dir);
+
+    let cleanup = install.run_app(&dir, "startup-cleanup", NEW_VERSION);
+    assert_nothing_blocks_the_update(&cleanup);
+    assert!(
+        cleanup["serving"][0]
+            .as_str()
+            .is_some_and(|label| label.contains(&format!("pid {old_daemon}"))),
+        "the old daemon is not reported as serving: {cleanup}"
+    );
+
+    finish_held_call(&old, &dir, 9301);
+
+    let mut new = spawn_adapter(
+        &dir,
+        &AdapterOptions {
+            build_version: Some(NEW_VERSION),
+            ..options
+        },
+    );
+    new.initialize("update-new");
+    let new_echo = new.wait_for_tool("__echo", Duration::from_secs(30));
+    let new_compat = CompatKey::new(NEW_VERSION, dir.display().to_string());
+    let new_daemon = conduit_lib::daemon::read_descriptor(&descriptor_path(&dir, &new_compat))
+        .expect("the new version's daemon descriptor")
+        .pid;
+    assert_ne!(new_daemon, old_daemon);
+    for (client, echo, text) in [(&mut old, &echo, "old"), (&mut new, &new_echo, "new")] {
+        assert_eq!(
+            text_of(&client.call_tool(echo, json!({ "text": text }))),
+            text,
+            "{}",
+            client.diagnostics()
+        );
+    }
+    assert!(pid_alive(u64::from(old_daemon)) && pid_alive(u64::from(new_daemon)));
+
+    old.close_stdin();
+    old.wait_exit(Duration::from_secs(20));
+    wait_for_pid_exit(old_daemon, Duration::from_secs(20), &dir);
+    assert_eq!(
+        text_of(&new.call_tool(&new_echo, json!({ "text": "after" }))),
+        "after"
+    );
+    assert!(pid_alive(u64::from(new_daemon)));
 }
 
 /// Start the shared daemon from `exe` the way the desktop HTTP service or an

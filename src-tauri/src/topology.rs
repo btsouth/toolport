@@ -91,8 +91,15 @@ pub struct CompatKey {
 
 impl CompatKey {
     pub fn new(version: impl Into<String>, data_dir: impl Into<String>) -> Self {
+        let version = version.into();
+        // Test-only hook so one build can play both versions of an upgrade.
+        #[cfg(feature = "test-support")]
+        let version = match std::env::var("TOOLPORT_TEST_BUILD_VERSION") {
+            Ok(posed) if version == env!("CARGO_PKG_VERSION") => posed,
+            _ => version,
+        };
         Self {
-            version: version.into(),
+            version,
             data_dir: data_dir.into(),
         }
     }
