@@ -126,7 +126,10 @@ func postKey(_ code: CGKeyCode, cmd: Bool = false) {
     let src = CGEventSource(stateID: .hidSystemState)
     let down = CGEvent(keyboardEventSource: src, virtualKey: code, keyDown: true)
     let up = CGEvent(keyboardEventSource: src, virtualKey: code, keyDown: false)
-    if cmd { down?.flags = .maskCommand; up?.flags = .maskCommand }
+    // Always set: an event otherwise inherits the modifiers of the one before it, so
+    // text typed after Cmd+A would be a run of shortcuts.
+    down?.flags = cmd ? .maskCommand : []
+    up?.flags = cmd ? .maskCommand : []
     down?.post(tap: .cghidEventTap)
     up?.post(tap: .cghidEventTap)
 }
@@ -258,6 +261,7 @@ case "keys":
         for down in [true, false] {
             let e = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: down)
             e?.keyboardSetUnicodeString(stringLength: 1, unicodeString: &c)
+            e?.flags = [] // see postKey
             e?.post(tap: .cghidEventTap)
         }
         usleep(15_000)
