@@ -6963,11 +6963,24 @@ fn an_in_app_update_goes_ahead_while_a_client_is_idle_or_mid_call() {
 #[cfg(unix)]
 #[test]
 fn after_an_update_open_sessions_finish_on_the_old_version_beside_the_new_one() {
+    update_with_an_open_session("update-side-by-side", false);
+}
+
+/// The daemon belongs to whichever installed copy of a version started it. An
+/// AppImage client keeps its session when that was another copy than its own.
+#[cfg(target_os = "linux")]
+#[test]
+fn after_an_update_a_client_keeps_a_daemon_another_copy_started() {
+    update_with_an_open_session("update-other-copy", true);
+}
+
+#[cfg(unix)]
+fn update_with_an_open_session(label: &str, another_copy_starts_the_daemon: bool) {
     const NEW_VERSION: &str = "99.0.0";
     let _guard = CASE_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let (_fixture, dir) = Fixture::new("update-side-by-side");
+    let (_fixture, dir) = Fixture::new(label);
     concurrent_mock_registry(&dir);
     let install = UpdatableInstall::new(&dir);
     let options = AdapterOptions {
@@ -6975,11 +6988,35 @@ fn after_an_update_open_sessions_finish_on_the_old_version_beside_the_new_one() 
         grace_ms: Some(600_000),
         ..AdapterOptions::default()
     };
+    let starter = another_copy_starts_the_daemon.then(|| {
+        let copy = dir.join("other-install/toolport-gateway");
+        std::fs::create_dir_all(copy.parent().unwrap()).unwrap();
+        std::fs::copy(&install.gateway, &copy).unwrap();
+        let mut client = spawn_adapter(
+            &dir,
+            &AdapterOptions {
+                exe: Some(&copy),
+                grace_ms: options.grace_ms,
+                ..AdapterOptions::default()
+            },
+        );
+        client.initialize("update-other-copy");
+        client.wait_for_tool("__echo", Duration::from_secs(30));
+        (client, daemon_pid(&dir).expect("a daemon descriptor"))
+    });
     let mut old = spawn_adapter(&dir, &options);
     old.initialize("update-old");
     let hold = old.wait_for_tool("__hold", Duration::from_secs(30));
     let echo = old.wait_for_tool("__echo", Duration::from_secs(30));
     let old_daemon = daemon_pid(&dir).expect("a daemon descriptor");
+    if let Some((mut client, started)) = starter {
+        assert_eq!(
+            old_daemon, started,
+            "both copies share the first one's daemon"
+        );
+        client.close_stdin();
+        client.wait_exit(Duration::from_secs(20));
+    }
 
     hold_call(&mut old, &dir, &hold, 9301);
     let prepared = install.run_app(&dir, "prepare-update", env!("CARGO_PKG_VERSION"));
