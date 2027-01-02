@@ -436,3 +436,23 @@ describe("Clients tab rescans", () => {
     await waitFor(() => expect(fullScans()).toHaveLength(2));
   });
 });
+
+describe("Add server shortcut", () => {
+  it("leaves a form opened from the toolbar alone, and opens one when none is up", async () => {
+    const user = userEvent.setup();
+    render(<App />);
+    await user.click(await screen.findByRole("button", { name: "Add server" }));
+    await user.type(await screen.findByLabelText("Name"), "typed");
+
+    await user.keyboard("{Control>}n{/Control}");
+    // `hidden` because a second modal would hide the first from the accessibility tree.
+    expect(screen.getAllByRole("dialog", { hidden: true })).toHaveLength(1);
+    expect(screen.getByLabelText("Name")).toHaveValue("typed");
+
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+    await user.keyboard("{Control>}n{/Control}");
+    expect(await screen.findByLabelText("Name")).toHaveValue("");
+    expect(screen.getAllByRole("dialog", { hidden: true })).toHaveLength(1);
+  });
+});

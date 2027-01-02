@@ -12,6 +12,8 @@ Entries before the rename below shipped under the project's former name, Conduit
   because an AI client is connected. Connected clients finish on the old version,
   and new connections use the new one. Versions up to 2.5.1 still run the old
   check once, so quit your AI clients before you install this update (#1580).
+- Pressing ⌘N or Ctrl+N while the **Add server** form is open no longer opens a
+  second, blank form on top of it.
 
 ## [2.5.1] - 2027-01-01
 
