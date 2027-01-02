@@ -2,6 +2,7 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import App from "./App";
+import { parseServerSnippet } from "@/lib/api";
 import type { DetectedClient, Registry } from "@/lib/types";
 
 const getRegistry = vi.fn();
@@ -453,6 +454,32 @@ describe("Add server shortcut", () => {
     await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
     await user.keyboard("{Control>}n{/Control}");
     expect(await screen.findByLabelText("Name")).toHaveValue("");
+    expect(screen.getAllByRole("dialog", { hidden: true })).toHaveLength(1);
+  });
+
+  it("leaves the review of several pasted servers alone", async () => {
+    const pasted = {
+      transport: "stdio" as const,
+      command: "npx",
+      args: [],
+      url: null,
+      env: [],
+    };
+    vi.mocked(parseServerSnippet).mockResolvedValueOnce([
+      { ...pasted, name: "one" },
+      { ...pasted, name: "two" },
+    ]);
+    const user = userEvent.setup();
+    render(<App />);
+    await user.click(await screen.findByRole("button", { name: "Add server" }));
+    await user.click(
+      await screen.findByRole("button", { name: "Paste from client config" }),
+    );
+    await user.type(screen.getByPlaceholderText(/Paste a config snippet/i), "pasted");
+    await user.click(screen.getByRole("button", { name: "Parse & fill" }));
+    await screen.findByRole("dialog", { name: "Review pasted servers" });
+
+    await user.keyboard("{Control>}n{/Control}");
     expect(screen.getAllByRole("dialog", { hidden: true })).toHaveLength(1);
   });
 });
