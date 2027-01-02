@@ -131,8 +131,8 @@ long_call_check() {
   if [[ "$got" == "$LONG_ANSWER" ]]; then pass "$1" "right answer"; else fail "$1" "answer: $got"; fi
 }
 
-# close_clients: disconnect one client, then the other. The gateway serves the
-# one that is left and exits after the last.
+# close_clients: disconnect one client, then the other. The gateway keeps serving
+# the one that is left.
 close_clients() {
   local want got
   session_close idle || fail "idle client disconnects cleanly" "$(tail -c 300 "$SESSIONS/idle/session.log" | tr '\n' ' ')"
@@ -144,11 +144,6 @@ close_clients() {
     fail "gateway keeps serving the client that is left" "answer: $got"
   fi
   session_close busy || fail "busy client disconnects cleanly" "$(tail -c 300 "$SESSIONS/busy/session.log" | tr '\n' ' ')"
-  if wait_for 20 bash -c "! ps -p $OLD_DAEMON"; then
-    pass "gateway exits once its last client disconnects" "pid $OLD_DAEMON"
-  else
-    fail "gateway exits once its last client disconnects" "pid $OLD_DAEMON still running after 20s"
-  fi
 }
 
 # expect_refusal <version> <app-pid>: a version with the known bug must refuse
@@ -196,6 +191,13 @@ clients_kept_check() {
   long_call_check "long call finishes with the right answer after the update"
   fresh_secret_check
   close_clients
+  # Only a gateway whose app was replaced leaves at once. Any other stays for five
+  # minutes in case a client returns, so a refused update does not check this.
+  if wait_for 20 bash -c "! ps -p $OLD_DAEMON"; then
+    pass "old gateway exits once its last client disconnects" "pid $OLD_DAEMON"
+  else
+    fail "old gateway exits once its last client disconnects" "pid $OLD_DAEMON still running after 20s"
+  fi
 }
 
 # fresh_secret_check: the old gateway, whose app is no longer on disk, reads a
