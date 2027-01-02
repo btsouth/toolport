@@ -968,7 +968,7 @@ enum ReapStop {
 
 fn stop_reap_process(process: &GatewayProcess, ctx: &ReapContext) -> ReapStop {
     if let Some(descriptor) = ctx.daemon_descriptors.iter().find(|d| d.pid == process.pid) {
-        if crate::daemon::request_shutdown_if_idle(descriptor).is_ok() {
+        if crate::daemon::asked_to_stop(descriptor) {
             let deadline = std::time::Instant::now() + REAP_GRACE;
             while std::time::Instant::now() < deadline {
                 if !list_gateway_processes()
@@ -993,23 +993,16 @@ fn stop_reap_process(process: &GatewayProcess, ctx: &ReapContext) -> ReapStop {
     }
 }
 
-/// Whether `process` connects an AppImage client to one of the `serving` daemons.
-/// Those clients run the copy in our data directory, so the same image means the
-/// same version, and stopping it would end the session the daemon stays up for.
-/// Other Linux installs keep moving their clients to the new version here, and
-/// macOS clients are never in this reaper's scope.
+/// Whether `process` is an AppImage client's gateway that one of the `serving`
+/// daemons may be staying up for. Those clients run the copy in our data directory,
+/// but any installed copy of their version can have started the daemon they share,
+/// so its executable says nothing. Other Linux installs keep moving their clients
+/// to the new version here, and macOS clients are never in this reaper's scope.
 #[cfg(target_os = "linux")]
 fn connects_serving_daemon(process: &GatewayProcess, serving: &[u32]) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    let image = |pid: u32| {
-        let file = std::fs::metadata(format!("/proc/{pid}/exe")).ok()?;
-        Some((file.dev(), file.ino()))
-    };
     !serving.is_empty()
         && process.is_host_daemon == Some(false)
         && gateway_bin_dir().is_some_and(|bin| in_explicit_reap_scope(process, Some(&bin)))
-        && image(process.pid)
-            .is_some_and(|own| serving.iter().any(|daemon| image(*daemon) == Some(own)))
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -1030,7 +1023,7 @@ fn reap_listed(ctx: &ReapContext, list: impl Fn() -> Vec<GatewayProcess>) -> Rea
             plan.to_kill
                 .iter()
                 .any(|process| process.pid == descriptor.pid)
-                && crate::daemon::request_shutdown_if_idle(descriptor).is_ok()
+                && crate::daemon::asked_to_stop(descriptor)
         })
         .map(|descriptor| descriptor.pid)
         .collect();
@@ -4444,6 +4437,29 @@ mod tests {
             "the keep-path gateway appears in the killed list: {:?}",
             report.killed
         );
+    }
+
+    /// Any installed copy can have started the daemon an AppImage client uses, so the
+    /// client is spared whichever executable that daemon runs. deb, rpm and Arch
+    /// clients still move to the new version.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_appimage_client_is_spared_while_an_old_daemon_still_serves() {
+        let _data = crate::registry::DataDirTestEnv::new("spared-appimage-client");
+        let bin = gateway_bin_dir().unwrap();
+        let appimage = proc(
+            10,
+            "toolport-gateway",
+            bin.join("toolport-gateway").to_str(),
+        );
+        let installed = proc(11, "toolport-gateway", Some("/usr/bin/toolport-gateway"));
+        let mut daemon = appimage.clone();
+        daemon.is_host_daemon = Some(true);
+
+        assert!(connects_serving_daemon(&appimage, &[20]));
+        assert!(!connects_serving_daemon(&appimage, &[]));
+        assert!(!connects_serving_daemon(&installed, &[20]));
+        assert!(!connects_serving_daemon(&daemon, &[20]));
     }
 
     /// A daemon that accepts the shutdown request can leave the process list while

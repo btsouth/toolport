@@ -666,6 +666,31 @@ pub fn request_shutdown_if_idle(descriptor: &DaemonDescriptor) -> Result<(), Str
     if !is_loopback_endpoint(&descriptor.endpoint) {
         return Err("daemon endpoint must be a loopback address".to_string());
     }
+    send_shutdown_if_idle(descriptor)
+        .map_err(|error| format!("could not request idle daemon shutdown: {error}"))
+}
+
+/// Ask an old daemon to exit for startup cleanup. True when it took the request or
+/// is too busy to read it, so what it does next decides whether it is stopped.
+pub(crate) fn asked_to_stop(descriptor: &DaemonDescriptor) -> bool {
+    is_loopback_endpoint(&descriptor.endpoint)
+        && match send_shutdown_if_idle(descriptor) {
+            Ok(()) => true,
+            Err(crate::http_client::Error::Status(503, _)) => at_connection_limit(descriptor),
+            Err(_) => false,
+        }
+}
+
+/// At its connection limit a daemon answers 503 to everything but the identity
+/// probe. One that still proves who it is there is serving, not broken.
+fn at_connection_limit(descriptor: &DaemonDescriptor) -> bool {
+    attempt_identity_probe(descriptor).is_ok_and(|identity| {
+        identity.pid == descriptor.pid && identity.compat == descriptor.compat
+    })
+}
+
+#[allow(clippy::result_large_err)]
+fn send_shutdown_if_idle(descriptor: &DaemonDescriptor) -> Result<(), crate::http_client::Error> {
     crate::http_client::agent()
         .post(&format!(
             "http://{}{}",
@@ -678,7 +703,6 @@ pub fn request_shutdown_if_idle(descriptor: &DaemonDescriptor) -> Result<(), Str
         .send_empty()
         .retain_status_body()
         .map(|_| ())
-        .map_err(|error| format!("could not request idle daemon shutdown: {error}"))
 }
 
 /// What [`stop_when_idle`] found for one advertised daemon.
@@ -1055,15 +1079,22 @@ fn verified_purge_descriptor(path: &Path) -> Result<Option<DaemonDescriptor>, St
     }
 }
 
-fn probe_topology(descriptor: &DaemonDescriptor) -> Result<serde_json::Value, String> {
-    let topology: serde_json::Value = crate::http_client::agent()
+fn request_topology(descriptor: &DaemonDescriptor) -> Result<crate::http_client::Response, String> {
+    crate::http_client::agent()
         .get(&format!("http://{}{}", descriptor.endpoint, TOPOLOGY_PATH))
         .config()
         .timeout_global(Some(CONTROL_TIMEOUT))
         .build()
         .set_header("Authorization", &format!("Bearer {}", descriptor.token))
         .call()
-        .map_err(|error| error.to_string())?
+        .map_err(|error| error.to_string())
+}
+
+fn read_topology(
+    descriptor: &DaemonDescriptor,
+    mut response: crate::http_client::Response,
+) -> Result<serde_json::Value, String> {
+    let topology: serde_json::Value = response
         .body_mut()
         .read_json()
         .map_err(|error| error.to_string())?;
@@ -1078,11 +1109,18 @@ fn probe_topology(descriptor: &DaemonDescriptor) -> Result<serde_json::Value, St
 /// Whether a daemon still answers and does not report itself idle. One that
 /// stopped answering is not serving anyone.
 pub(crate) fn still_serving(descriptor: &DaemonDescriptor) -> bool {
-    probe_topology(descriptor).is_ok_and(|topology| topology["purgeIdle"].as_bool() != Some(true))
+    let Ok(response) = request_topology(descriptor) else {
+        return false;
+    };
+    if response.status() == 503 {
+        return at_connection_limit(descriptor);
+    }
+    read_topology(descriptor, response)
+        .is_ok_and(|topology| topology["purgeIdle"].as_bool() != Some(true))
 }
 
 fn probe_purge_idle(descriptor: &DaemonDescriptor) -> Result<(), String> {
-    let topology = probe_topology(descriptor)?;
+    let topology = read_topology(descriptor, request_topology(descriptor)?)?;
     if topology["purgeIdle"].as_bool() != Some(true) {
         return Err("Daemon has active requests, listeners or a service lease, or cannot prove it is idle. Close sessions and retry using the current gateway.".into());
     }

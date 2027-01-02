@@ -6885,6 +6885,32 @@ fn concurrent_mock_registry(dir: &Path) {
     write_registry(dir, vec![server], vec![]);
 }
 
+/// Start a call that stays open at the server until [`finish_held_call`], and wait
+/// for it to get there, so what runs in between is certain to overlap it.
+#[cfg(unix)]
+fn hold_call(client: &mut AdapterClient, dir: &Path, tool: &str, id: i64) {
+    client.send(json!({
+        "jsonrpc": "2.0", "id": id, "method": "tools/call",
+        "params": { "name": tool, "arguments": { "gate": "update" } }
+    }));
+    wait_until(
+        || transcript_method_count(&dir.join("mock.jsonl"), "tools/call") == 1,
+        "the call reached the server",
+        Duration::from_secs(20),
+    );
+}
+
+#[cfg(unix)]
+fn finish_held_call(client: &AdapterClient, dir: &Path, id: i64) {
+    std::fs::write(dir.join("gate-update"), b"").unwrap();
+    let reply = client.response_to(id);
+    assert!(
+        reply.get("result").is_some() && reply["result"]["isError"] != true,
+        "the call in flight across the update failed: {reply}\n{}",
+        client.diagnostics()
+    );
+}
+
 /// Issue #1580: an AI client keeps its gateway open for its whole session, so an
 /// update that waits for every gateway to close never installs. Neither an idle
 /// client nor one in the middle of a call holds it back or loses its session, and
@@ -6907,27 +6933,18 @@ fn an_in_app_update_goes_ahead_while_a_client_is_idle_or_mid_call() {
         },
     );
     client.initialize("update-open-client");
-    let sleep = client.wait_for_tool("__sleep", Duration::from_secs(30));
+    let hold = client.wait_for_tool("__hold", Duration::from_secs(30));
     let echo = client.wait_for_tool("__echo", Duration::from_secs(30));
     let daemon = daemon_pid(&dir).expect("a daemon descriptor");
 
     let idle = install.run_app(&dir, "prepare-update", env!("CARGO_PKG_VERSION"));
     assert_nothing_blocks_the_update(&idle);
 
-    client.send(json!({
-        "jsonrpc": "2.0", "id": 9201, "method": "tools/call",
-        "params": { "name": sleep, "arguments": { "ms": 4000 } }
-    }));
-    std::thread::sleep(Duration::from_millis(500));
+    hold_call(&mut client, &dir, &hold, 9201);
     let busy = install.run_app(&dir, "prepare-update", env!("CARGO_PKG_VERSION"));
     assert_nothing_blocks_the_update(&busy);
 
-    let reply = client.response_to(9201);
-    assert!(
-        reply.get("result").is_some() && reply["result"]["isError"] != true,
-        "the call in flight failed: {reply}\n{}",
-        client.diagnostics()
-    );
+    finish_held_call(&client, &dir, 9201);
     assert_eq!(
         text_of(&client.call_tool(&echo, json!({ "text": "still here" }))),
         "still here"
@@ -6960,16 +6977,11 @@ fn after_an_update_open_sessions_finish_on_the_old_version_beside_the_new_one() 
     };
     let mut old = spawn_adapter(&dir, &options);
     old.initialize("update-old");
-    let sleep = old.wait_for_tool("__sleep", Duration::from_secs(30));
+    let hold = old.wait_for_tool("__hold", Duration::from_secs(30));
     let echo = old.wait_for_tool("__echo", Duration::from_secs(30));
     let old_daemon = daemon_pid(&dir).expect("a daemon descriptor");
 
-    // Longer than the cleanup's two drain windows together.
-    old.send(json!({
-        "jsonrpc": "2.0", "id": 9301, "method": "tools/call",
-        "params": { "name": sleep, "arguments": { "ms": 12000 } }
-    }));
-    std::thread::sleep(Duration::from_millis(500));
+    hold_call(&mut old, &dir, &hold, 9301);
     let prepared = install.run_app(&dir, "prepare-update", env!("CARGO_PKG_VERSION"));
     assert_nothing_blocks_the_update(&prepared);
     install.replace(&dir);
@@ -6983,12 +6995,7 @@ fn after_an_update_open_sessions_finish_on_the_old_version_beside_the_new_one() 
         "the old daemon is not reported as serving: {cleanup}"
     );
 
-    let reply = old.response_to(9301);
-    assert!(
-        reply.get("result").is_some() && reply["result"]["isError"] != true,
-        "the call in flight across the update failed: {reply}\n{}",
-        old.diagnostics()
-    );
+    finish_held_call(&old, &dir, 9301);
 
     let mut new = spawn_adapter(
         &dir,
