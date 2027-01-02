@@ -733,7 +733,10 @@ function App() {
           break;
         case "addServer":
           e.preventDefault();
-          setAddServerOpen(true);
+          // The toolbar's form keeps its own open state, so look for the form itself, or
+          // the review that replaces it after pasting several servers.
+          if (!document.querySelector('#srv-name, [data-slot="review-list"]'))
+            setAddServerOpen(true);
           break;
         case "refresh":
           e.preventDefault();
