@@ -3705,8 +3705,9 @@ fn http_bridge_alive(bridge: &mut HttpBridge) -> bool {
     crate::http_bridge::alive(bridge)
 }
 
-/// Stop client-spawned gateway processes before an in-app update (all platforms).
-/// MCP clients stay open; only `toolport-gateway` / `conduit-gateway` children exit.
+/// Get client-spawned gateways out of the way of an in-app update. Windows stops
+/// the ones its installer replaces. Elsewhere open sessions keep running on the
+/// old version, and only idle daemons are asked to exit. MCP clients stay open.
 ///
 /// The supervised HTTP endpoint is the one gateway Toolport can recreate itself.
 /// Capture its port before reaping so a failed install can explicitly recover it;
@@ -4051,6 +4052,7 @@ fn reap_stale_and_restore_bridge(bridge: &HttpBridgeState, advice: &RestartAdvic
             failed.push(remaining.clone());
         }
     }
+    failed.extend(report.serving);
     let outcome = ReapOutcome {
         killed: report.killed.clone(),
         // Include the final alive set in the existing failure surface so Settings

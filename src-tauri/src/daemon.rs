@@ -1055,7 +1055,7 @@ fn verified_purge_descriptor(path: &Path) -> Result<Option<DaemonDescriptor>, St
     }
 }
 
-fn probe_purge_idle(descriptor: &DaemonDescriptor) -> Result<(), String> {
+fn probe_topology(descriptor: &DaemonDescriptor) -> Result<serde_json::Value, String> {
     let topology: serde_json::Value = crate::http_client::agent()
         .get(&format!("http://{}{}", descriptor.endpoint, TOPOLOGY_PATH))
         .config()
@@ -1072,6 +1072,17 @@ fn probe_purge_idle(descriptor: &DaemonDescriptor) -> Result<(), String> {
     {
         return Err("Daemon topology does not match its descriptor".into());
     }
+    Ok(topology)
+}
+
+/// Whether a daemon still answers and does not report itself idle. One that
+/// stopped answering is not serving anyone.
+pub(crate) fn still_serving(descriptor: &DaemonDescriptor) -> bool {
+    probe_topology(descriptor).is_ok_and(|topology| topology["purgeIdle"].as_bool() != Some(true))
+}
+
+fn probe_purge_idle(descriptor: &DaemonDescriptor) -> Result<(), String> {
+    let topology = probe_topology(descriptor)?;
     if topology["purgeIdle"].as_bool() != Some(true) {
         return Err("Daemon has active requests, listeners or a service lease, or cannot prove it is idle. Close sessions and retry using the current gateway.".into());
     }

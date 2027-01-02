@@ -306,7 +306,7 @@ fn live_host_daemons_in(data_dir: &Path) -> Vec<crate::daemon::DaemonDescriptor>
 // Two modes:
 //   * stop_stale_gateways — every launch; keep current/resolved paths, kill obsolete
 //   * stop_spawned_gateways — in-app updater; stop owned Windows sessions as in
-//     1.x, otherwise defer; request authenticated idle shutdown first
+//     1.x, otherwise leave open sessions running and ask idle daemons to exit
 //
 // Parent agent apps (Cursor, Claude, …) are never touched. Clients that auto-respawn
 // MCP on a dead stdio pipe pick up the repointed binary on the next tool call.
@@ -393,6 +393,9 @@ pub struct ReapReport {
     /// A successful OS kill call is not proof that the process exited, so updater
     /// callers must gate installation on this final observation too.
     pub remaining: Vec<String>,
+    /// Old daemons left running because a client still uses them. Each has been
+    /// asked to exit and does so when its last client disconnects.
+    pub serving: Vec<String>,
     /// Apps still launching an obsolete gateway, from this pass's pre-kill snapshot.
     pub needs_restart: Vec<ClientNeedingRestart>,
     /// External client applications whose gateway accepted a stop request. When an
@@ -955,7 +958,15 @@ fn record_restart_client(report: &mut ReapReport, proc: &GatewayProcess) {
 
 const REAP_GRACE: std::time::Duration = std::time::Duration::from_secs(3);
 
-fn stop_reap_process(process: &GatewayProcess, ctx: &ReapContext) -> bool {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReapStop {
+    Stopped,
+    /// An old daemon that took the shutdown request and still has a client.
+    Serving,
+    Failed,
+}
+
+fn stop_reap_process(process: &GatewayProcess, ctx: &ReapContext) -> ReapStop {
     if let Some(descriptor) = ctx.daemon_descriptors.iter().find(|d| d.pid == process.pid) {
         if crate::daemon::request_shutdown_if_idle(descriptor).is_ok() {
             let deadline = std::time::Instant::now() + REAP_GRACE;
@@ -964,13 +975,46 @@ fn stop_reap_process(process: &GatewayProcess, ctx: &ReapContext) -> bool {
                     .iter()
                     .any(|p| p.pid == process.pid)
                 {
-                    return true;
+                    return ReapStop::Stopped;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(50));
             }
+            // Killing it would strand its clients: they keep a live adapter that
+            // can only start a daemon of the new version, which it refuses.
+            if crate::daemon::still_serving(descriptor) {
+                return ReapStop::Serving;
+            }
         }
     }
-    kill_gateway_process(process)
+    if kill_gateway_process(process) {
+        ReapStop::Stopped
+    } else {
+        ReapStop::Failed
+    }
+}
+
+/// Whether `process` connects an AppImage client to one of the `serving` daemons.
+/// Those clients run the copy in our data directory, so the same image means the
+/// same version, and stopping it would end the session the daemon stays up for.
+/// Other Linux installs keep moving their clients to the new version here, and
+/// macOS clients are never in this reaper's scope.
+#[cfg(target_os = "linux")]
+fn connects_serving_daemon(process: &GatewayProcess, serving: &[u32]) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let image = |pid: u32| {
+        let file = std::fs::metadata(format!("/proc/{pid}/exe")).ok()?;
+        Some((file.dev(), file.ino()))
+    };
+    !serving.is_empty()
+        && process.is_host_daemon == Some(false)
+        && gateway_bin_dir().is_some_and(|bin| in_explicit_reap_scope(process, Some(&bin)))
+        && image(process.pid)
+            .is_some_and(|own| serving.iter().any(|daemon| image(*daemon) == Some(own)))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn connects_serving_daemon(_process: &GatewayProcess, _serving: &[u32]) -> bool {
+    false
 }
 
 /// Reap only the scoped PIDs, including during verification of the stop plan.
@@ -998,17 +1042,50 @@ fn reap_listed(ctx: &ReapContext, list: impl Fn() -> Vec<GatewayProcess>) -> Rea
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
     }
+    let after_drain: Vec<u32> = list().iter().map(|process| process.pid).collect();
+    let undrained: Vec<u32> = ctx
+        .daemon_descriptors
+        .iter()
+        .filter(|descriptor| {
+            draining.contains(&descriptor.pid)
+                && after_drain.contains(&descriptor.pid)
+                && crate::daemon::still_serving(descriptor)
+        })
+        .map(|descriptor| descriptor.pid)
+        .collect();
     report.kept = plan.kept;
     report.needs_restart = plan.needs_restart;
+    // Left running on purpose, so the verification below must not stop them either.
+    let mut spared: Vec<u32> = Vec::new();
     for proc in plan.to_kill {
         let label = label_process(&proc);
-        if stop_reap_process(&proc, ctx) {
-            report.killed.push(label);
-            if ctx.kill_all {
-                record_restart_client(&mut report, &proc);
-            }
+        // It took the request and is gone. Signalling the pid now would fail, or
+        // reach whatever reused it.
+        let exited = draining.contains(&proc.pid) && !after_drain.contains(&proc.pid);
+        if !exited && connects_serving_daemon(&proc, &undrained) {
+            spared.push(proc.pid);
+            report.kept.push(label);
+            continue;
+        }
+        let stop = if exited {
+            ReapStop::Stopped
         } else {
-            report.failed.push(label);
+            stop_reap_process(&proc, ctx)
+        };
+        match stop {
+            ReapStop::Stopped => {
+                report.killed.push(label);
+                if ctx.kill_all {
+                    record_restart_client(&mut report, &proc);
+                }
+            }
+            ReapStop::Serving => {
+                spared.push(proc.pid);
+                report.serving.push(format!(
+                    "{label} is still serving a connected client and stops when it disconnects"
+                ));
+            }
+            ReapStop::Failed => report.failed.push(label),
         }
     }
     // Verify: anything still present that should be gone?
@@ -1016,9 +1093,9 @@ fn reap_listed(ctx: &ReapContext, list: impl Fn() -> Vec<GatewayProcess>) -> Rea
         std::thread::sleep(std::time::Duration::from_millis(150));
         let still = list();
         for proc in still {
-            if decide_reap(&proc, ctx) == ReapDecision::Kill {
+            if !spared.contains(&proc.pid) && decide_reap(&proc, ctx) == ReapDecision::Kill {
                 let label = label_process(&proc);
-                if stop_reap_process(&proc, ctx) {
+                if stop_reap_process(&proc, ctx) == ReapStop::Stopped {
                     // A first termination attempt may fail transiently. Once the
                     // retry is accepted, do not leave a stale failure that would
                     // incorrectly block the updater; the final observation below
@@ -1042,7 +1119,9 @@ fn reap_listed(ctx: &ReapContext, list: impl Fn() -> Vec<GatewayProcess>) -> Rea
         std::thread::sleep(std::time::Duration::from_millis(150));
         report.remaining = list()
             .into_iter()
-            .filter(|proc| decide_reap(proc, ctx) == ReapDecision::Kill)
+            .filter(|proc| {
+                !spared.contains(&proc.pid) && decide_reap(proc, ctx) == ReapDecision::Kill
+            })
             .map(|proc| label_process(&proc))
             .collect();
 
@@ -1074,6 +1153,13 @@ fn log_reap_report(kind: &str, report: &ReapReport) {
             "toolport: {kind} still sees {} gateway process(es) alive: {}",
             report.remaining.len(),
             report.remaining.join("; ")
+        );
+    }
+    if !report.serving.is_empty() {
+        eprintln!(
+            "toolport: {kind} left {} old gateway daemon(s) running: {}",
+            report.serving.len(),
+            report.serving.join("; ")
         );
     }
 }
@@ -1377,7 +1463,24 @@ fn windows_stop_installer_gateway(process: &GatewayProcess) -> Result<(), Vec<St
     }
 }
 
-/// In-app updates use the same platform-specific policy as manual installers.
+/// Prepare for an in-app update. macOS and AppImage updates rename the new app
+/// into place, which never needs a running gateway to exit: open sessions finish
+/// on the old version, and its daemon leaves with its last client. Only ask the
+/// idle ones to go now.
+#[cfg(not(windows))]
+pub fn stop_spawned_gateways() -> ReapReport {
+    if let Some(data_dir) = crate::registry::conduit_dir() {
+        let outcomes = crate::daemon::stop_when_idle(&data_dir, std::time::Duration::ZERO);
+        for line in crate::daemon::describe_idle_stops(&outcomes) {
+            eprintln!("toolport: in-app update: {line}");
+        }
+    }
+    ReapReport::default()
+}
+
+/// Windows locks a running image, so in-app updates stop the gateways in the
+/// install directory first, like the manual installer.
+#[cfg(windows)]
 pub fn stop_spawned_gateways() -> ReapReport {
     let result = std::env::current_exe()
         .ok()
@@ -3149,6 +3252,7 @@ mod tests {
             kept: vec![],
             failed: vec!["toolport-gateway.exe (pid 11)".into()],
             remaining: vec!["toolport-gateway.exe (pid 11)".into()],
+            serving: vec![],
             needs_restart: vec![],
             restart_clients: vec![client],
             unattributed_external_stopped: vec!["toolport-gateway.exe (pid 12)".into()],
@@ -4339,6 +4443,70 @@ mod tests {
                 .any(|label| label.contains(&keep_exe.display().to_string())),
             "the keep-path gateway appears in the killed list: {:?}",
             report.killed
+        );
+    }
+
+    /// A daemon that accepts the shutdown request can leave the process list while
+    /// its pid still exists, or is already someone else's. That is a clean stop: it
+    /// is not reported as a failure and the pid is not signalled.
+    #[cfg(unix)]
+    #[test]
+    fn a_daemon_that_exits_when_asked_is_stopped_without_a_signal() {
+        use std::io::{Read as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = listener.local_addr().unwrap().to_string();
+        let accepts_once = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = Vec::new();
+            while !request.windows(4).any(|chunk| chunk == b"\r\n\r\n") {
+                let mut chunk = [0; 1024];
+                let count = stream.read(&mut chunk).unwrap();
+                assert!(count > 0, "the shutdown request was cut short");
+                request.extend_from_slice(&chunk[..count]);
+            }
+            stream
+                .write_all(
+                    b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .unwrap();
+        });
+        let mut owner_of_the_pid = std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        let mut daemon = proc(
+            owner_of_the_pid.id(),
+            "toolport-gateway",
+            Some("/opt/toolport/toolport-gateway"),
+        );
+        daemon.is_host_daemon = Some(true);
+        let old = crate::topology::CompatKey::new("2.0.0", "/data/toolport");
+        let mut descriptor = crate::daemon::DaemonDescriptor::new(endpoint, "fixture", &old);
+        descriptor.pid = daemon.pid;
+        let mut context = ctx("2.1.0", &["/opt/toolport/toolport-gateway"], false);
+        context.eligible_processes = Some(vec![daemon.clone()]);
+        context.daemon_descriptors = vec![descriptor];
+        context.current_compat =
+            Some(crate::topology::CompatKey::new("2.1.0", "/data/toolport").fingerprint());
+
+        let listed = std::cell::Cell::new(false);
+        let report = reap_listed(&context, || {
+            if listed.replace(true) {
+                Vec::new()
+            } else {
+                vec![daemon.clone()]
+            }
+        });
+
+        accepts_once.join().unwrap();
+        let untouched = matches!(owner_of_the_pid.try_wait(), Ok(None));
+        let _ = owner_of_the_pid.kill();
+        let _ = owner_of_the_pid.wait();
+        assert!(untouched, "the pid was signalled: {report:?}");
+        assert_eq!(report.killed.len(), 1, "{report:?}");
+        assert!(
+            report.failed.is_empty() && report.remaining.is_empty(),
+            "{report:?}"
         );
     }
 
