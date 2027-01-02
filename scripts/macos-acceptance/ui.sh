@@ -125,6 +125,30 @@ ui_fill() {
   return 1
 }
 
+# ui_add_mock_server <name> <node> <script> <token> <shot-label>: add a server
+# through the Add server form, with its token as a keychain secret.
+ui_add_mock_server() {
+  local name="$1" node="$2" script="$3" token="$4" label="$5" filled=0
+  ui_press "Servers" && ui_press "Add server" && ui_wait "Add MCP server" 15 || return 1
+  shot "$label-add-server-empty" >/dev/null
+  ui_fill "Server name" "$name" &&
+    ui_fill "npx" "$node" &&
+    ui_fill "-y @scope/package" "$script" &&
+    ui_press "Add variable" &&
+    ui_fill "ENV_NAME" "MOCK_API_TOKEN" &&
+    ui_fill "value" "$token" secure &&
+    filled=1
+  shot "$label-add-server-filled" >/dev/null
+  if [[ $filled -eq 1 ]] && ui_press "Add" && ui_gone "Add MCP server" 30; then
+    sleep 2
+    shot "$label-add-server-done" >/dev/null
+    return 0
+  fi
+  shot "$label-add-server-not-closed" >/dev/null
+  tpui key 53 >/dev/null 2>&1 # Escape so later steps see the main window
+  return 1
+}
+
 # ui_gone <text> [seconds]: wait until no element labelled <text> exists.
 # Only tpui's "not found" exit (2) counts as gone; a probe error never does.
 ui_gone() {

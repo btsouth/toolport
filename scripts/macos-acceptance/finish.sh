@@ -24,9 +24,10 @@ if [[ -n "$(ls -A "$EVIDENCE/crash-reports")" ]]; then
 else
   printf 'crash reports\tPASS\tno Toolport crash reports\t%s\n' "searched ~/Library/Logs/DiagnosticReports and /Library/Logs/DiagnosticReports" >>"$EVIDENCE/results.tsv"
 fi
-# The throwaway token must never reach the uploaded evidence.
+# The throwaway tokens (updater.sh makes a second one) must never reach the
+# uploaded evidence.
 if [[ -n "${SECRET_FILE:-}" && -s "$SECRET_FILE" ]]; then
-  grep -rIlF -- "$(cat "$SECRET_FILE")" "$EVIDENCE" >"$EVIDENCE/logs/secret-in-evidence.txt" 2>"$EVIDENCE/logs/secret-in-evidence.err"
+  grep -rIlF -f <(awk 1 "$SECRET_FILE"*) -- "$EVIDENCE" >"$EVIDENCE/logs/secret-in-evidence.txt" 2>"$EVIDENCE/logs/secret-in-evidence.err"
   rc=$?
   if [[ $rc -eq 0 ]]; then
     printf 'evidence\tFAIL\ttest token kept out of logs\t%s\n' "$(tr '\n' ' ' <"$EVIDENCE/logs/secret-in-evidence.txt")" >>"$EVIDENCE/results.tsv"

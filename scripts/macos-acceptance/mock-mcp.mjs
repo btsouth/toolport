@@ -8,14 +8,18 @@
 // to this script (the job's secret file, outside the evidence folder), or from
 // $MOCK_EXPECTED_TOKEN_FILE.
 //
+// hold is an echo that first writes a file named holding next to this script, then
+// waits for one named release-hold.
+//
 // Every request is appended to $MOCK_MCP_LOG when set.
 
-import { appendFileSync, readFileSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { timingSafeEqual } from "node:crypto";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { createInterface } from "node:readline";
 import process from "node:process";
+import { setTimeout as sleep } from "node:timers/promises";
 
 const token = process.env.MOCK_API_TOKEN;
 const logFile = process.env.MOCK_MCP_LOG;
@@ -77,6 +81,15 @@ const TOOLS = [
       required: ["message"],
     },
   },
+  {
+    name: "hold",
+    description: "Echo a message back once the call is released.",
+    inputSchema: {
+      type: "object",
+      properties: { message: { type: "string" } },
+      required: ["message"],
+    },
+  },
 ];
 
 function reply(id, result) {
@@ -89,7 +102,7 @@ function error(id, code, message) {
   );
 }
 
-export function handle(msg) {
+export async function handle(msg) {
   const { id, method, params } = msg;
   note({ event: "request", method, tool: params?.name });
   if (method === "initialize") {
@@ -106,7 +119,13 @@ export function handle(msg) {
         content: [{ type: "text", text: compareToken(token, expectedTokenFile()) }],
       };
     }
-    if (params?.name === "echo") {
+    if (params?.name === "hold") {
+      const file = (name) =>
+        path.join(path.dirname(fileURLToPath(import.meta.url)), name);
+      writeFileSync(file("holding"), "");
+      while (!existsSync(file("release-hold"))) await sleep(200);
+    }
+    if (params?.name === "echo" || params?.name === "hold") {
       return {
         content: [{ type: "text", text: String(params?.arguments?.message ?? "") }],
       };
@@ -119,7 +138,7 @@ export function handle(msg) {
 }
 
 note({ event: "started", pid: process.pid });
-createInterface({ input: process.stdin }).on("line", (line) => {
+createInterface({ input: process.stdin }).on("line", async (line) => {
   if (!line.trim()) return;
   let msg;
   try {
@@ -132,7 +151,7 @@ createInterface({ input: process.stdin }).on("line", (line) => {
     return;
   }
   try {
-    reply(msg.id, handle(msg));
+    reply(msg.id, await handle(msg));
   } catch (e) {
     error(msg.id, e.code || -32603, e.message);
   }

@@ -199,7 +199,9 @@ pass, fail or untested with a reason. The Homebrew and in-app update legs only
 run for the latest release, since that is all the tap and the updater offer.
 The five jobs run in parallel and take 10 to 25 minutes. Screenshots, logs and leftover lists are in the
 run's artifacts; the job summary lists every check and what the runner could
-not test. `-f build_ref=true` builds the current ref unsigned instead (about 20
+not test. The in-app update runs with two clients connected, which must survive it.
+Versions up to 2.5.1 refuse to update then, so for those the job checks the
+refusal and lists the rest as untested. `-f build_ref=true` builds the current ref unsigned instead (about 20
 minutes; keychain checks are skipped because they need the signed entitlements).
 
 ## After users upgrade

@@ -107,25 +107,7 @@ else
 # ── A server with a secret in the keychain ────────────────────────────────
 log "Adding a server with a keychain secret"
 added=0
-if ui_press "Servers" && ui_press "Add server" && ui_wait "Add MCP server" 15; then
-  shot "$LABEL-add-server-empty" >/dev/null
-  ui_fill "Server name" "Mock" &&
-    ui_fill "npx" "$NODE" &&
-    ui_fill "-y @scope/package" "$MOCK" &&
-    ui_press "Add variable" &&
-    ui_fill "ENV_NAME" "MOCK_API_TOKEN" &&
-    ui_fill "value" "$SECRET" secure &&
-    added=1
-  shot "$LABEL-add-server-filled" >/dev/null
-  if [[ $added -eq 1 ]] && ui_press "Add" && ui_gone "Add MCP server" 30; then
-    sleep 2
-    shot "$LABEL-add-server-done" >/dev/null
-  else
-    added=0
-    shot "$LABEL-add-server-not-closed" >/dev/null
-    tpui key 53 >/dev/null 2>&1 # Escape so later steps see the main window
-  fi
-fi
+ui_add_mock_server "Mock" "$NODE" "$MOCK" "$SECRET" "$LABEL" && added=1
 if [[ -s "$EVIDENCE/logs/ui-input-methods.txt" ]]; then
   info "text input method that reached the web view" "$(cut -f2 "$EVIDENCE/logs/ui-input-methods.txt" | sort | uniq -c | tr -s ' \n' ' ')"
 fi

@@ -1,10 +1,11 @@
-// Tests for mcp-call.mjs against mock-mcp.mjs. Run: node --test scripts/macos-acceptance/mcp-call.test.mjs
+// Tests for mcp-call.mjs and mcp-clients.mjs against mock-mcp.mjs. Run: node --test scripts/macos-acceptance/mcp-call.test.mjs
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { execFileSync, spawnSync } from "node:child_process";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
+import { copyFileSync, existsSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -140,4 +141,40 @@ test("passes arguments through", () => {
     { encoding: "utf8" },
   );
   assert.equal(JSON.parse(out).result, "hi");
+});
+
+test("connected clients get answers while one call is held", async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "mcp-clients-"));
+  copyFileSync(mock, path.join(dir, "mock.mjs")); // hold keeps its files beside it
+  const file = path.join(dir, "entry.json");
+  writeFileSync(
+    file,
+    JSON.stringify({
+      command: process.execPath,
+      args: [path.join(dir, "mock.mjs")],
+      env: { MOCK_API_TOKEN: "abc" },
+    }),
+  );
+  const port = 20_000 + (process.pid % 20_000);
+  const clients = spawn(process.execPath, [
+    path.join(here, "mcp-clients.mjs"),
+    String(port),
+    file,
+    file,
+  ]);
+  const ask = async (call) => (await fetch(`http://127.0.0.1:${port}/${call}`)).text();
+  const until = async (ready) => {
+    for (let i = 0; i < 400 && !(await ready()); i++) await sleep(50);
+  };
+  try {
+    await until(() => ask("0/echo?message=hi").catch(() => false));
+    const held = ask("1/hold?message=held");
+    await until(() => existsSync(path.join(dir, "holding")));
+    assert.equal(await ask("0/echo?message=idle"), "idle");
+    assert.equal(await ask("1/missing"), "unknown tool missing");
+    writeFileSync(path.join(dir, "release-hold"), "");
+    assert.equal(await held, "held");
+  } finally {
+    clients.kill();
+  }
 });
